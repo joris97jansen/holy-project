@@ -1,9 +1,11 @@
-- name: Setup SSH for local machine
+---
+- name: Guard retired local infrastructure execution
   hosts: localhost
-  vars_files:
-    - vars/local.yml
-  vars:
-    ssh_folder: "./.ssh"
-    dest_ssh_folder: "{{ lookup('env', 'HOME') }}/.ssh"
+  connection: local
+  gather_facts: false
   tasks:
-    - include_tasks: tasks/ssh_local.yml
+    - name: Refuse deployment during RD1
+      ansible.builtin.fail:
+        msg: local.yml is retired during RD1. See docs/runbooks/offline-validation.md.
+      tags:
+        - always

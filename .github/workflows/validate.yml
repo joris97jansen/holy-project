@@ -1,0 +1,67 @@
+---
+name: RD1 offline validation
+'on':
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  rd1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Acquire locked public artifacts
+        run: |
+          set -euo pipefail
+          rd1_setup=$(mktemp -d /tmp/rd1-gh.XXXXXXXX)
+          /usr/bin/python3 -I scripts/rd1_tools.py acquire --root "$rd1_setup/tools"
+          printf 'RD1_SETUP=%s\n' "$rd1_setup" >> "$GITHUB_ENV"
+      - name: Validate in an isolated Ubuntu root
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          jail="$RD1_SETUP/jail"
+          mkdir -p "$jail"/{usr,etc,dev,proc,tmp,source,tools}
+          cp -a -- . "$jail/source/"
+          mv -- "$RD1_SETUP/tools/bundle" "$jail/tools/bundle"
+          cp -L /etc/os-release "$jail/etc/os-release"
+          for path in bin sbin lib lib64; do
+            ln -s "usr/$path" "$jail/$path"
+          done
+          runner_uid=$(id -u)
+          runner_gid=$(id -g)
+          printf 'rd1:x:%s:%s:RD1 fixture:/home/rd1:/bin/sh\n' "$runner_uid" "$runner_gid" > "$jail/etc/passwd"
+          touch "$jail/dev/null" "$jail/dev/urandom"
+          chmod 700 "$jail/tools"
+          sudo /usr/bin/unshare --mount --net --pid --fork /bin/bash -euc '
+            jail=$1
+            uid=$2
+            gid=$3
+            commit=$4
+            mount --make-rprivate /
+            mount --bind /usr "$jail/usr"
+            mount -o remount,bind,ro "$jail/usr"
+            mount -t proc -o ro,nosuid,nodev,noexec proc "$jail/proc"
+            mount -t tmpfs -o mode=1777,nosuid,nodev,size=512M tmpfs "$jail/tmp"
+            mount --bind /dev/null "$jail/dev/null"
+            mount --bind /dev/urandom "$jail/dev/urandom"
+            chown root:root "$jail" "$jail/etc" "$jail/etc/"* "$jail/dev"
+            chmod 755 "$jail"
+            mount --bind "$jail/source" "$jail/source"
+            mount -o remount,bind,ro "$jail/source"
+            mount --bind "$jail/tools/bundle" "$jail/tools/bundle"
+            mount -o remount,bind,ro "$jail/tools/bundle"
+            as_runner() {
+              chroot --userspec="$uid:$gid" --groups="$gid" "$jail" \
+                /usr/bin/setpriv --no-new-privs /usr/bin/env -i PATH=/usr/bin:/bin "$@"
+            }
+            as_runner /usr/bin/python3 -I /source/scripts/rd1_tools.py install --root /tools
+            mount --bind "$jail/tools" "$jail/tools"
+            mount -o remount,bind,ro "$jail/tools"
+            as_runner /tools/venv/bin/python -I -B /source/scripts/validate.py suite --root /tools --commit "$commit"
+          ' rd1 "$jail" "$runner_uid" "$runner_gid" "$GITHUB_SHA"

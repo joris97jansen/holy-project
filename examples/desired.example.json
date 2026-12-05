@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "project": "holy-project",
+  "local": {
+    "ssh_alias": "holy-server"
+  },
+  "cloud": {
+    "provider": "hetzner-cloud",
+    "server_name": "holy-server",
+    "firewall_name": "holy-firewall",
+    "location": "nbg1",
+    "server_type": "cx33",
+    "image": "ubuntu-24.04",
+    "architecture": "x86_64",
+    "data_volume_gb": 100
+  }
+}
