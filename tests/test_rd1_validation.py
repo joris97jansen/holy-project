@@ -5,10 +5,12 @@ import io
 import json
 from pathlib import Path
 import os
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -119,6 +121,18 @@ class SourceContracts(unittest.TestCase):
             with self.subTest(requirement=original):
                 self.assert_rejected_workflow_body(2, lambda body: body.replace(original, replacement, 1))
 
+    def test_workflow_rejects_weakened_linux_ipc(self):
+        for original, replacement in (
+            ('--ipc ', ''),
+            ('test "$(readlink /proc/self/ns/ipc)" != "$5"', 'true'),
+            ('mount -t tmpfs -o mode=1777,uid=0,gid=0,nosuid,nodev,noexec,size=64M tmpfs "$jail/dev/shm"',
+             'mount --bind /dev/shm "$jail/dev/shm"'),
+            ('mode=1777,uid=0,gid=0,nosuid,nodev,noexec,size=64M', 'mode=1777,size=64M'),
+            ('size=64M', 'size=256M'),
+        ):
+            with self.subTest(requirement=original):
+                self.assert_rejected_workflow_body(2, lambda body: body.replace(original, replacement, 1))
+
     def test_workflow_rejects_missing_installer_validation_or_failure_propagation(self):
         for mandatory in ('rd1_tools.py install', 'scripts/validate.py suite'):
             self.assert_rejected_workflow_body(2, lambda body: ''.join(
@@ -195,13 +209,95 @@ class ToolContracts(unittest.TestCase):
         with tarfile.open(fileobj=buffer, mode='r') as archive:
             return tools.safe_members(archive, 'python', allow_symlinks=True)
 
-    def test_checked_preserves_unexpected_status_without_echoing_child_content(self):
+class CommandDiagnostics(unittest.TestCase):
+    def run_child(self, data, status, expected=0, message=None):
+        code = f'import sys; sys.stderr.buffer.write({data!r}); sys.exit({status})'
+        command = [sys.executable, '-I', '-B', '-c', code]
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as output:
+            try:
+                validation.checked('fixture', command, tools.environment(folder), folder, expected, message)
+            except subprocess.CalledProcessError as error:
+                return error.returncode, output.getvalue()
+        return None, output.getvalue()
+
+    def test_deliberate_guard_needs_both_refusal_status_and_message(self):
+        message = validation.guard_message('local.yml')
+        status, output = self.run_child(message.encode(), 2, 2, message)
+        self.assertIsNone(status)
+        self.assertEqual(output, 'fixture: status 2 (expected 2)\n')
+        with self.assertRaisesRegex(tools.ToolError, 'did not emit the expected diagnostic'):
+            self.run_child(b'unrelated synthetic diagnostic', 2, 2, message)
+        self.assertEqual(self.run_child(message.encode(), 1, 2, message)[0], 1)
+        self.assertEqual(self.run_child(message.encode(), 0, 2, message)[0], 1)
+
+    def test_recognized_initialization_and_permission_errors_are_sanitized(self):
+        secret_fixture = b'ghp_' + b'X' * 36
+        for data, diagnostic in (
+            (validation.ANSIBLE_MULTIPROCESSING_ERROR + b'[Errno 2] No such file or directory: ',
+             'multiprocessing initialization failed; shared-memory access may be unavailable (errno 2)'),
+            (validation.ANSIBLE_MULTIPROCESSING_ERROR,
+             'multiprocessing initialization failed; shared-memory access may be unavailable'),
+            (b'[Errno 13] Permission denied: ', 'permission denied (errno 13)'),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                status, output = self.run_child(data + b'/fixture/private/path ' + secret_fixture, 1, 2)
+                self.assertEqual(status, 1)
+                self.assertEqual(output, f'fixture: status 1 (expected 2)\nfixture: {diagnostic}\n')
+
+    def test_unclassified_malformed_diagnostic_withholds_bytes_and_preserves_status(self):
+        secret_fixture = b'ghp_' + b'X' * 36
+        status, output = self.run_child(b'\xff\x00[Errno 2] /fixture/private/path ' + secret_fixture, 47)
+        self.assertEqual(status, 47)
+        self.assertEqual(output, 'fixture: status 47 (expected 0)\nfixture: unclassified subprocess failure\n')
+
+    def test_oversized_output_is_drained_with_bounded_capture(self):
+        cmd = [sys.executable, '-I', '-B', '-c',
+               'import sys; sys.stdout.buffer.write(b"A" * 131072); '
+               'sys.stderr.buffer.write(b"withheld fixture" * 16384); sys.exit(47)']
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as output:
+            env = tools.environment(folder)
+            status, diagnostic, truncated = validation.capture_command(cmd, env, folder, 10)
+            self.assertEqual((status, len(diagnostic), truncated), (47, validation.DIAGNOSTIC_LIMIT, True))
             with self.assertRaises(subprocess.CalledProcessError) as raised:
-                validation.checked('expected-failure-fixture', ['/bin/sh', '-c', 'exit 47'],
-                                   tools.environment(folder), folder)
+                validation.checked('fixture', cmd, env, folder)
         self.assertEqual(raised.exception.returncode, 47)
-        self.assertIn('status 47 (expected 0)', output.getvalue())
+        self.assertEqual(output.getvalue(), 'fixture: status 47 (expected 0)\n'
+                         'fixture: unclassified subprocess failure (diagnostic capture capped)\n')
+
+
+class LinuxIPCContracts(unittest.TestCase):
+    MOUNT = '42 1 0:27 / /dev/shm rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=65536k\n'
+
+    def check_mount(self, mount, mode=stat.S_IFDIR | 0o1777, uid=0, gid=0, blocks=16384):
+        with (patch.object(Path, 'read_text', return_value=mount),
+              patch.object(os, 'lstat', return_value=SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid)),
+              patch.object(os, 'statvfs', return_value=SimpleNamespace(f_blocks=blocks, f_frsize=4096))):
+            validation.verify_linux_shm()
+
+    def test_effective_private_shm_mount_and_size(self):
+        self.check_mount(self.MOUNT)
+        for fields in ({'mode': stat.S_IFDIR | 0o777}, {'mode': stat.S_IFLNK | 0o1777}, {'uid': 1000},
+                       {'gid': 1000}, {'blocks': 32768}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(tools.ToolError, 'ownership, mode or capacity'):
+                self.check_mount(self.MOUNT, **fields)
+
+    def test_missing_or_weakened_shm_fails_before_queue_probe(self):
+        with (patch.object(Path, 'read_text', return_value=''), patch.object(validation, 'checked') as command,
+              self.assertRaisesRegex(tools.ToolError, 'exactly one private /dev/shm')):
+            validation.verify_linux_ipc()
+        command.assert_not_called()
+        for mount in (self.MOUNT + self.MOUNT, self.MOUNT.replace('tmpfs tmpfs', 'ext4 fixture'),
+                      self.MOUNT.replace(' / /dev/shm', ' /host /dev/shm'),
+                      self.MOUNT.replace(' - tmpfs', ' shared:9 - tmpfs'),
+                      *(self.MOUNT.replace(option, '') for option in (',nosuid', ',nodev', ',noexec'))):
+            with self.subTest(mount=mount), self.assertRaises(tools.ToolError):
+                self.check_mount(mount)
+
+    def test_queue_probe_completes_in_bounded_child(self):
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()) as output:
+            command = [sys.executable, '-I', '-B', str(ROOT / 'scripts/validate.py'), 'ipc-probe']
+            validation.checked('queue-fixture', command, tools.environment(folder), ROOT, timeout=10)
+        self.assertEqual(output.getvalue(), 'queue-fixture: status 0 (expected 0)\n')
 
 
 class MandatoryTestContracts(unittest.TestCase):

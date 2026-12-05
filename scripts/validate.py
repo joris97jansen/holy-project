@@ -4,15 +4,20 @@ import argparse
 import errno
 import importlib.metadata
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import pwd
 import re
+import selectors
 import shlex
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -27,7 +32,7 @@ GUARDS = ('local.yml', 'cloud.yml', 'server.yml')
 WORKFLOW = '.github/workflows/validate.yml'
 CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 ACQUIRE_BODY_SHA256 = 'fd09e2b60299db7c5ca930994014088266d8ec18b15d6ef7f4559622cef1754b'
-ISOLATED_BODY_SHA256 = 'c42a9647d5de59f7f6eb57210246d5b04aa6b1f7546d4c2339e95d5352e4e479'
+ISOLATED_BODY_SHA256 = 'f793b4871cb7e61790c240a3c54c3ee699ad22fd84240d5faae42fd8c410af7f'
 RUNBOOK = 'docs/runbooks/offline-validation.md'
 ANSIBLE_CFG = b'[defaults]\nhost_key_checking = True\nretry_files_enabled = False\ncollections_scan_sys_path = False\n'
 YAML_FILES = ('.pre-commit-config.yaml', '.yamllint', WORKFLOW, *GUARDS)
@@ -118,20 +123,73 @@ def check_workflow(raw):
                       secrets.sha(step['run'].encode('utf-8')) == digest, 'unexpected workflow execution policy')
 
 
-def checked(label, command, env, cwd, expected=0, message=None):
-    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=180, check=False)
-    print(f'{label}: status {result.returncode} (expected {expected})', flush=True)
-    if result.returncode != expected:
-        raise subprocess.CalledProcessError(result.returncode or 1, command)
+DIAGNOSTIC_LIMIT = 64 * 1024
+ANSIBLE_MULTIPROCESSING_ERROR = b'Unable to use multiprocessing, this is normally caused by lack of access to /dev/shm: '
+LINUX_SHM_BYTES = 64 * 1024 * 1024
+
+
+def capture_command(command, env, cwd, timeout):
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    truncated = False
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=True) as process, selectors.DefaultSelector() as selector:
+        try:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(command, timeout)
+                chunk = os.read(process.stdout.fileno(), 8192)
+                if not chunk:
+                    break
+                # Drain the entire pipe without retaining the excess or changing the child's status.
+                room = DIAGNOSTIC_LIMIT - len(output)
+                output.extend(chunk[:room])
+                truncated |= len(chunk) > room
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    return status, bytes(output), truncated
+
+
+def failure_diagnostic(output, truncated):
+    if truncated:
+        return 'unclassified subprocess failure (diagnostic capture capped)'
+    _, marker, detail = output.partition(ANSIBLE_MULTIPROCESSING_ERROR)
+    if marker:
+        number = re.match(rb'\[Errno ([1-9][0-9]{0,2})\]', detail)
+        suffix = f' (errno {int(number[1])})' if number else ''
+        return 'multiprocessing initialization failed; shared-memory access may be unavailable' + suffix
+    if b'[Errno 13] Permission denied' in output:
+        return 'permission denied (errno 13)'
+    return 'unclassified subprocess failure'
+
+
+def checked(label, command, env, cwd, expected=0, message=None, *, timeout=180):
+    status, output, truncated = capture_command(command, env, cwd, timeout)
+    print(f'{label}: status {status} (expected {expected})', flush=True)
+    if status != expected:
+        print(f'{label}: {failure_diagnostic(output, truncated)}', flush=True)
+        raise subprocess.CalledProcessError(status or 1, command)
     if message is not None:
-        tools.require(message.encode() in result.stdout, f'{label} did not emit the expected diagnostic')
-    return result.stdout
+        tools.require(not truncated and message.encode() in output, f'{label} did not emit the expected diagnostic')
 
 
 TEST_OUTCOMES = ('passed', 'expected_failure', 'unexpected_success', 'skipped', 'failed', 'errored')
 # Every listed case must be discovered and actually pass. Review additions with their tests.
 MANDATORY_TESTS = frozenset('''
+test_rd1_validation.CommandDiagnostics.test_deliberate_guard_needs_both_refusal_status_and_message
+test_rd1_validation.CommandDiagnostics.test_oversized_output_is_drained_with_bounded_capture
+test_rd1_validation.CommandDiagnostics.test_recognized_initialization_and_permission_errors_are_sanitized
+test_rd1_validation.CommandDiagnostics.test_unclassified_malformed_diagnostic_withholds_bytes_and_preserves_status
+test_rd1_validation.LinuxIPCContracts.test_effective_private_shm_mount_and_size
+test_rd1_validation.LinuxIPCContracts.test_missing_or_weakened_shm_fails_before_queue_probe
+test_rd1_validation.LinuxIPCContracts.test_queue_probe_completes_in_bounded_child
 test_rd1_validation.MandatoryTestContracts.test_all_discovered_and_executed_cases_pass
 test_rd1_validation.MandatoryTestContracts.test_class_fixture_error_prevents_execution_and_qualification
 test_rd1_validation.MandatoryTestContracts.test_empty_and_incomplete_suites_are_rejected
@@ -150,9 +208,9 @@ test_rd1_validation.SourceContracts.test_valid_desired_capacity_tiers_and_bounda
 test_rd1_validation.SourceContracts.test_workflow_rejects_comments_and_successful_noops_instead_of_commands
 test_rd1_validation.SourceContracts.test_workflow_rejects_missing_installer_validation_or_failure_propagation
 test_rd1_validation.SourceContracts.test_workflow_rejects_unexpected_commands_before_acquisition_or_isolation
+test_rd1_validation.SourceContracts.test_workflow_rejects_weakened_linux_ipc
 test_rd1_validation.SourceContracts.test_workflow_rejects_weakened_privileges_network_and_read_only_mounts
 test_rd1_validation.SourceContracts.test_workflow_requires_immutable_checkout_minimal_event_and_permissions
-test_rd1_validation.ToolContracts.test_checked_preserves_unexpected_status_without_echoing_child_content
 test_rd1_validation.ToolContracts.test_extraction_rejects_escape_links_special_files_and_link_parents
 test_rd1_validation.ToolContracts.test_manifest_and_both_locks_validate
 test_rd1_validation.ToolContracts.test_missing_and_modified_artifacts_fail_digest_verification
@@ -338,6 +396,45 @@ def linux_isolation(tool_root):
     probe_ip({errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EADDRNOTAVAIL})
 
 
+def verify_linux_shm():
+    shm = '/dev/shm'
+    mounts = []
+    for line in Path('/proc/self/mountinfo').read_text(encoding='ascii').splitlines():
+        mount, _, filesystem = line.partition(' - ')
+        fields = mount.split()
+        if len(fields) >= 6 and fields[4] == shm:
+            mounts.append((fields, filesystem.split()))
+    tools.require(len(mounts) == 1, 'Linux requires exactly one private /dev/shm mount')
+    fields, filesystem = mounts[0]
+    tools.require(fields[3] == '/' and filesystem[:1] == ['tmpfs'] and
+                  {'rw', 'nosuid', 'nodev', 'noexec'} <= set(fields[5].split(',')) and
+                  not any(tag.startswith(('shared:', 'master:', 'propagate_from:')) for tag in fields[6:]),
+                  'Linux /dev/shm mount policy failed')
+    directory = os.lstat(shm)
+    size = os.statvfs(shm)
+    tools.require(directory.st_uid == directory.st_gid == 0 and stat.S_ISDIR(directory.st_mode) and
+                  stat.S_IMODE(directory.st_mode) == 0o1777 and size.f_blocks * size.f_frsize == LINUX_SHM_BYTES,
+                  'Linux /dev/shm ownership, mode or capacity policy failed')
+
+
+def probe_multiprocessing():
+    # Ansible Core constructs a fork-context SimpleQueue before executing any playbook task.
+    queue = multiprocessing.get_context('fork').SimpleQueue()
+    try:
+        payload = b'rd1-ipc-probe'
+        queue.put(payload)
+        tools.require(queue.get() == payload, 'Linux multiprocessing queue exchange failed')
+    finally:
+        queue.close()
+
+
+def verify_linux_ipc():
+    verify_linux_shm()
+    command = [sys.executable, '-I', '-B', str(Path(__file__)), 'ipc-probe']
+    checked('linux-multiprocessing-queue', command, dict(os.environ), ROOT, timeout=10)
+    print('isolation: private 64 MiB /dev/shm and multiprocessing queue round trip passed', flush=True)
+
+
 def verify_boundary(tool_root, scratch, outside):
     allowed = tools.environment(scratch, tool_root)
     if sys.platform == 'darwin':
@@ -382,6 +479,8 @@ def worker(tool_root, scratch, outside):
     verify_boundary(tool_root, scratch, outside)
     data = tools.manifest()
     verify_tools(tool_root, data)
+    if sys.platform == 'linux':
+        verify_linux_ipc()
     try:
         for name in GUARDS:
             check_guard(name, (ROOT / name).read_bytes())
@@ -509,12 +608,16 @@ def main():
         inner.add_argument('--' + name, required=True, type=Path)
     test_report = sub.add_parser('test-report', help=argparse.SUPPRESS)
     test_report.add_argument('--output', required=True, type=Path)
+    sub.add_parser('ipc-probe', help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         if args.operation == 'suite':
             suite(args.root, args.commit)
         elif args.operation == 'test-report':
             return write_test_report(args.output)
+        elif args.operation == 'ipc-probe':
+            probe_multiprocessing()
+            return 0
         else:
             worker(args.root, args.scratch, args.outside)
     except (tools.ToolError, secrets.CheckError) as error:

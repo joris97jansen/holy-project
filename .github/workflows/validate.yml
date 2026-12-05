@@ -27,6 +27,7 @@ jobs:
           test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
           jail="$RD1_SETUP/jail"
           mkdir -p "$jail"/{usr,etc,dev,proc,tmp,source,tools}
+          mkdir "$jail/dev/shm"
           cp -a -- . "$jail/source/"
           mv -- "$RD1_SETUP/tools/bundle" "$jail/tools/bundle"
           cp -L /etc/os-release "$jail/etc/os-release"
@@ -38,16 +39,20 @@ jobs:
           printf 'rd1:x:%s:%s:RD1 fixture:/home/rd1:/bin/sh\n' "$runner_uid" "$runner_gid" > "$jail/etc/passwd"
           touch "$jail/dev/null" "$jail/dev/urandom"
           chmod 700 "$jail/tools"
-          sudo /usr/bin/unshare --mount --net --pid --fork /bin/bash -euc '
+          host_ipc=$(readlink /proc/self/ns/ipc)
+          sudo /usr/bin/unshare --mount --net --pid --ipc --fork /bin/bash -euc '
             jail=$1
             uid=$2
             gid=$3
             commit=$4
+            test "$(readlink /proc/self/ns/ipc)" != "$5"
+            echo "isolation: separate IPC namespace confirmed"
             mount --make-rprivate /
             mount --bind /usr "$jail/usr"
             mount -o remount,bind,ro "$jail/usr"
             mount -t proc -o ro,nosuid,nodev,noexec proc "$jail/proc"
             mount -t tmpfs -o mode=1777,nosuid,nodev,size=512M tmpfs "$jail/tmp"
+            mount -t tmpfs -o mode=1777,uid=0,gid=0,nosuid,nodev,noexec,size=64M tmpfs "$jail/dev/shm"
             mount --bind /dev/null "$jail/dev/null"
             mount --bind /dev/urandom "$jail/dev/urandom"
             chown root:root "$jail" "$jail/etc" "$jail/etc/"* "$jail/dev"
@@ -64,4 +69,4 @@ jobs:
             mount --bind "$jail/tools" "$jail/tools"
             mount -o remount,bind,ro "$jail/tools"
             as_runner /tools/venv/bin/python -I -B /source/scripts/validate.py suite --root /tools --commit "$commit"
-          ' rd1 "$jail" "$runner_uid" "$runner_gid" "$GITHUB_SHA"
+          ' rd1 "$jail" "$runner_uid" "$runner_gid" "$GITHUB_SHA" "$host_ipc"
