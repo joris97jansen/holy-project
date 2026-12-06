@@ -1,19 +1,11 @@
-- hosts: localhost
-  vars:
-    ssh_folder: "./.ssh"
-    dest_ssh_folder: "{{ lookup('env', 'HOME') }}/.ssh"
-  pre_tasks:
-    - name: Update cache
-      apt:
-        force_apt_get: true
-        update_cache: true
-        state: present
-      tags:
-        - install
+---
+- name: Guard retired server infrastructure execution
+  hosts: localhost
+  connection: local
+  gather_facts: false
   tasks:
-    - include_tasks: tasks/ssh_server.yml
-    - include_tasks: tasks/ssh_hardening.yml
-    - include_tasks: tasks/nginx.yml
-    - include_tasks: tasks/update_packages.yml
-    # TODO
-    # - include_tasks: tasks/postgres.yml
+    - name: Refuse deployment during RD1
+      ansible.builtin.fail:
+        msg: server.yml is retired during RD1. See docs/runbooks/offline-validation.md.
+      tags:
+        - always

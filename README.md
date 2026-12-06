@@ -1,176 +1,40 @@
 # holy-project
 
-### One cheap server, pushed to its limits 🚀
+An Ansible-managed foundation for a small, reproducible remote engineering host. The first target is Borrowser. The intended names are `holy-project`, `holy-server` and `holy-firewall`. `holy-orchestrator` is reserved for later work.
 
-[![Hetzner](https://intelcorp.scene7.com/is/image/intelcorp/hetzner-article-logo-1280x720:1920-1080?wid=480\&hei=270\&fmt=webp-alpha)](https://www.hetzner.com/cloud/)
+## Current release boundary
 
-Hetzner is a datacenter operator that offers cloud servers, VPS, and bare metal machines.
-In this project we take **one cheap cloud server** and see how far we can push it.
+RD1 provides **offline repository validation**. `local.yml`, `cloud.yml`, `server.yml` and `bootstrap.sh` refuse deployment. The old web-hosting tasks are retired from the current tree. Existing servers, firewalls, workloads and credentials are outside the repository migration.
 
----
+### 1. Prepare a validation environment
 
-## The server
-
-We’re keeping it simple and cheap: **2 vCPU, 4 GB RAM, 20 GB SSD**.
-On top of that, we want this little machine to run in production, with the following stack:
-
-* PostgreSQL
-* NGINX
-* Python
-* Django project(s)
-* (and whatever else we can squeeze in)
-
-**Requirements:** secure, fast, reliable, easy to maintain, and ready for production.
-
----
-
-## How we set things up
-
-We use **Ansible** to automate the setup and configuration. This repo holds the playbooks and tasks needed to get everything installed, hardened, and running.
-
-### 1. Create your Hetzner server
-
-Settings I used:
-
-* **Location**: Nuremberg
-* **Image**: Debian 13
-* **Type**: CX22 (2 vCPU, 4 GB RAM, 20 GB SSD, Intel)
-* **Networking**: Public IPv4 only (disable IPv6)
-* **SSH keys**: none
-* Other: defaults
-
-Once created, Hetzner emails you the root password.
-You have to log in via the Hetzner dashboard → web console to get started and set a new password for the root user.
-
----
-
-### 2. Install Ansible on your local machine
-The first step after creation of the Server, is ensuring our local machine is ready to handle it.
-
-#### On your PC you’ll need:
-
-* [Ansible](https://docs.ansible.com/ansible/latest/installation_guide/index.html)
-* Ansible Vault (conmes with the Ansible installation)
-
-
-#### Create the SSH keys in the .ssh folder
-```Bash
-ssh-keygen -f ./.ssh
-```
-
-Then, we'll need to encrypt the SSH keys using Ansible Vault:
-
-```Bash
-ansible-vault encrypt ./.ssh/<NAME_OF_THE_SSH_KEY> ./.ssh/<NAME_OF_THE_SSH_KEY>.pub
-```
-Choose your password wisely, and/or store it somewhere safe, because you'll need this everytime you'll run the Ansible Playbook or when you want to encrypt/decrypt the file(s).
-
-After that, we'll also have to create a `local.yml` file inside the `vars/` folder.
-The content of that file currently looks like this:
-```yaml
-host_name: "<SERVER_IPV4_ADDRESS>"
-```
-
-We'll also encrypt this using Ansible Vault:
-```Bash
-ansible vault encrypt ./vars/local.yml
-```
-
-
-#### Installation
-Now, it's finally time to setup our local machines.
-It might look a bit cumbersome and overwhelming, but the whole idea of this setup is that you can now run this script on any machine easily.
-
-```Bash
-ansible-playbook local.yml --ask-vault-password --ask-become-pass
-```
-
-The playbooks handle things like:
-
-* SSH setup
-
----
-
-### 3. Bootstrap the server
-
-Now that our local machine is ready, we have to ensure the server is also by pushing the `bootstrap.sh` file to the server.
-This script installs Git + Ansible, then clones this repo, and runs the Ansible Playbook for the server.
-
-
-First we copy the `bootstrap.sh` file to the server:
+On a native arm64 Mac, start with Git and an available Python 3.12 or newer for the tooling helper. Use a short private directory outside the checkout and your home directory. The helper installs the exact locked controller separately from the bootstrap Python.
 
 ```bash
-scp bootstrap.sh root@<IP>:/root/bootstrap.sh
+BOOTSTRAP_PYTHON=/absolute/path/to/python3
+RD1_ENV=$(mktemp -d /private/tmp/holy-rd1.XXXXXXXX)
+export RD1_ENV
+"$BOOTSTRAP_PYTHON" -I scripts/rd1_tools.py acquire --root "$RD1_ENV"
+"$BOOTSTRAP_PYTHON" -I scripts/rd1_tools.py install --root "$RD1_ENV"
 ```
 
-Then we make the script an executable and run it on the server:
-```bash
-ssh root@<IP> 'chmod +x /root/bootstrap.sh && /root/bootstrap.sh'
-```
+Acquisition downloads public, integrity-pinned artifacts. Installation uses the verified local bundle. The [offline validation runbook](docs/runbooks/offline-validation.md) covers a transferred bundle, platform qualification, dependency refresh and recovery from an incomplete setup.
 
-The script, and therefor the playbook(s) handle things like:
-
-* SSH setup & hardening
-* Installing NGINX
-* Installing PostgreSQL
-* Installing Python and dependencies
-
----
-
-## Cloud config (Hetzner API)
-
-To automate more (like firewall setup), you’ll need an API token.
-
-1. Generate a Hetzner API token in the Hetzner Cloud dashboard → Security → API Token (read & write access).
-
-2. After that, we'll also have to create a `cloud.yml` file inside the `vars/` folder.
-The content of that file currently looks like this:
-```yaml
-host_name: "<SERVER_IPV4_ADDRESS>"
-hcloud_token: "<API_TOKEN>"
-```
-
-3. We'll also encrypt this using Ansible Vault:
-```Bash
-ansible vault encrypt ./vars/cloud.yml
-```
-
-4. Run the playbook on your local machine to configure the firewall and .....
-
+### 2. Validate a local candidate
 
 ```bash
-ansible-playbook cloud.yml --ask-vault-password
+"$RD1_ENV/venv/bin/python" -I scripts/validate.py suite --root "$RD1_ENV" --candidate
+"$RD1_ENV/venv/bin/python" -I scripts/check_secrets.py --index
 ```
 
----
+The suite checks the staged tree, unstaged work and nonignored untracked candidates. The second command checks the complete effective Git index, as the pre-commit hook does. The suite requires isolated execution and reports an unavailable platform lane as incomplete. Native Linux x86-64 uses the GitHub-hosted Ubuntu qualification definition with an isolated, credential-free filesystem and network namespace.
 
-## Updating packages
+### 3. Review boundaries before publication
 
-We’ve got a task specifically for keeping packages up-to-date on the server (nginx, postgres, etc).
-Run it with the `update` tag:
+Read the [migration record](docs/rd1-migration.md) and [runbook index](docs/runbooks/README.md). Review a source-bound candidate manifest, full diff and actual check results. Hosted qualification is a separate step on the published candidate. Publication, live provisioning, credential migration and AWS execution each require their own authorization.
 
-```bash
-ansible-playbook server.yml --tags update
-```
+## Proposed first host
 
-This way you don’t need to run the whole playbook, just the updates.
+`holy-server` starts with **Hetzner CX33**, native x86-64 Ubuntu 24.04 LTS in Nuremberg if available, four shared vCPUs, 8 GB RAM, 80 GB system disk and one 100 GB encrypted engineering volume. Start with one active implementation agent, sequential review when needed and at most one heavy workload. Actual allocation, prices and workload suitability are later acceptance evidence. The working estimate is €21.20 per month before VAT, or €25.65 including Dutch VAT, using indicative volume and backup rates.
 
----
-
-## Why this project?
-
-Because running stuff on a **tiny cheap server** is fun.
-And also because it’s a great way to learn:
-
-* Ansible
-* Hetzner Cloud
-* Server hardening & automation
-* Running Django apps in production
-
----
-
-✨ That’s it. One repo, one cheap server, fully automated setup.
-Next steps: deploying apps, adding monitoring, backups, and pushing this little box to the limit.
-
----
-
+The accepted design keeps hybrid post-quantum administrative SSH on private connectivity, strict host identity verification, operator-unlocked LUKS2 storage, independent encrypted backups and separate authority for work, review, administration and AWS. A reboot leaves the engineering volume locked until the operator unlocks it. AWS qualification retains Borrowser's existing AG4 controller. These are downstream requirements. [Migration and capacity gates](docs/rd1-migration.md)
