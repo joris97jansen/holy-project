@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "policy_revision": 1,
+  "ssh": {
+    "kex": ["sntrup761x25519-sha512@openssh.com"],
+    "host_key_algorithms": ["ssh-ed25519"],
+    "user_key_algorithms": ["ssh-ed25519"],
+    "ciphers": ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"]
+  }
+}
