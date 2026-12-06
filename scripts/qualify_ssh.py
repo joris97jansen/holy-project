@@ -84,6 +84,13 @@ VERSION = re.compile(r'[0-9][a-zA-Z0-9.:+~\-]*\Z')
 PACKAGE_PATH = re.compile(r'pool/main/(?:[a-z0-9]|lib[a-z0-9])/[a-z0-9.+-]+/[A-Za-z0-9_.+~-]+\.deb\Z')
 SAFE_ROOT = re.compile(r'/tmp/[a-zA-Z0-9._-]+\Z')
 MAX_FILE_SIZE = 64 * 1024 * 1024
+MAX_CA_CERTIFICATES = 299
+MAX_CA_CERTIFICATE_BYTES = 16384
+CA_OBSERVED_SIZE_CAP = 65536
+CA_FAILURES = frozenset('''
+symlink nonregular incorrect-owner group-writable other-writable empty oversize invalid-size
+metadata-error read-error changed-during-read invalid-pem
+'''.split())
 
 
 class QualificationError(RuntimeError):
@@ -103,7 +110,7 @@ class NativeUnavailable(QualificationError):
 
 DIAGNOSTIC_STAGES = frozenset('''
 command-line operation native-controller source-observation private-workspace docker-preflight
-frozen-projection dependency-lock registry-image-pull base-image-identity public-ca
+frozen-projection dependency-lock registry-image-pull base-image-identity public-ca public-ca-inventory public-ca-file
 acquisition-worker-preparation acquisition-container-creation acquisition-container-isolation
 acquisition-worker-execution acquisition-worker-initialization acquisition-worker-isolation
 acquisition-worker-artifact-download acquisition-worker-artifact-size acquisition-worker-artifact-output artifact-identity
@@ -126,7 +133,7 @@ public-image-acquisition registry-response-oversize registry-invalid-http-framin
 registry-premature-eof registry-incomplete-chunked-response registry-missing-operation-completion
 registry-completion-identity registry-docker-error registry-deadline-expired registry-invalid-docker-message
 base-image-identity
-public-ca-package-inventory public-ca-package-integrity public-ca-inventory public-ca-inventory-encoding public-ca-file public-ca-pem
+public-ca-package-inventory public-ca-package-version public-ca-package-integrity public-ca-inventory public-ca-inventory-encoding public-ca-file public-ca-pem
 acquisition-worker-user acquisition-worker-preparation acquisition-worker-initialization
 acquisition-worker-isolation acquisition-worker-mounts acquisition-worker-artifact-download
 acquisition-worker-artifact-size acquisition-worker-artifact-output acquisition-worker-receipt
@@ -155,7 +162,10 @@ class StageDiagnostics:
         self._reported = []
 
     def record(self, stage, status, *, classification=None, category=None, exit_status=None,
-               http_status=None, errno=None, truncated=None, artifact_ordinal=None):
+               http_status=None, errno=None, truncated=None, artifact_ordinal=None,
+               ca_package_version=None, certificate_count=None, inventory_sha256=None,
+               certificate_ordinal=None, certificate_name_sha256=None, ca_failures=None,
+               file_mode=None, root_owned=None, file_size=None, file_size_capped=None):
         if stage not in DIAGNOSTIC_STAGES or status not in ('started', 'passed', 'failed', 'pending'):
             raise ValueError('unknown diagnostic stage or status')
         row = {'operation': self.operation, 'stage': stage, 'status': status}
@@ -168,12 +178,32 @@ class StageDiagnostics:
         for name, value, low, high in (
             ('exit_status', exit_status, -255, 255), ('http_status', http_status, 100, 599),
             ('errno', errno, 1, 255), ('artifact_ordinal', artifact_ordinal, 1, 64),
+            ('certificate_ordinal', certificate_ordinal, 1, MAX_CA_CERTIFICATES),
+            ('certificate_count', certificate_count, 1, MAX_CA_CERTIFICATES),
+            ('file_mode', file_mode, 0, 0o177777), ('file_size', file_size, 0, CA_OBSERVED_SIZE_CAP),
         ):
             if type(value) is int and low <= value <= high:
                 row[name] = value
         if type(truncated) is bool:
             row['truncated'] = truncated
-        print('RD9a diagnostic ' + json.dumps(row, sort_keys=True, separators=(',', ':')), flush=True)
+        if type(root_owned) is bool:
+            row['root_owned'] = root_owned
+        if type(file_size_capped) is bool:
+            row['file_size_capped'] = file_size_capped
+        for name, value in (('inventory_sha256', inventory_sha256),
+                            ('certificate_name_sha256', certificate_name_sha256)):
+            if type(value) is str and HASH.fullmatch(value):
+                row[name] = value
+        if type(ca_package_version) is str and len(ca_package_version) <= 64 and VERSION.fullmatch(ca_package_version):
+            row['ca_package_version'] = ca_package_version
+        if (type(ca_failures) in (tuple, list) and 0 < len(ca_failures) <= 7
+                and all(type(item) is str and item in CA_FAILURES for item in ca_failures)
+                and len(set(ca_failures)) == len(ca_failures)):
+            row['ca_failures'] = list(ca_failures)
+        rendered = 'RD9a diagnostic ' + json.dumps(row, sort_keys=True, separators=(',', ':'))
+        if stage == 'public-ca-file' and len(rendered) > 512:
+            raise QualificationError('public-ca-file')
+        print(rendered, flush=True)
 
     def failure(self, stage, error):
         if any(previous is error for previous in self._reported):
@@ -628,7 +658,28 @@ def acquisition_plan(lock):
                    for name, (source, row) in sorted(entries.items()))
 
 
-def public_ca_bundle(controller):
+def ca_metadata_failures(info):
+    failures = []
+    if stat.S_ISLNK(info.st_mode):
+        failures.append('symlink')
+    elif not stat.S_ISREG(info.st_mode):
+        failures.append('nonregular')
+    if info.st_uid != 0:
+        failures.append('incorrect-owner')
+    if info.st_mode & stat.S_IWGRP:
+        failures.append('group-writable')
+    if info.st_mode & stat.S_IWOTH:
+        failures.append('other-writable')
+    if info.st_size == 0:
+        failures.append('empty')
+    elif info.st_size < 0:
+        failures.append('invalid-size')
+    elif info.st_size >= MAX_CA_CERTIFICATE_BYTES:
+        failures.append('oversize')
+    return failures
+
+
+def public_ca_bundle(controller, diagnostics):
     command = ['/usr/bin/dpkg-query', '-L', 'ca-certificates']
     status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
     command_result('public-ca-package-inventory', status, capped)
@@ -654,23 +705,118 @@ def public_ca_bundle(controller):
                 raise QualificationError('public-ca-inventory-encoding', category='invalid-data')
             certificates.append(path)
     certificates.sort()
-    require(0 < len(certificates) < 300 and len(set(certificates)) == len(certificates), 'public-ca-inventory')
+    require(0 < len(certificates) <= MAX_CA_CERTIFICATES and len(set(certificates)) == len(certificates),
+            'public-ca-inventory')
+
+    command = ['/usr/bin/dpkg-query', '-W', '--showformat=${Version}\\n', 'ca-certificates']
+    status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
+    command_result('public-ca-package-version', status, capped)
+    try:
+        version = output.decode('ascii')
+    except UnicodeDecodeError:
+        raise QualificationError('public-ca-package-version', category='invalid-data') from None
+    if not version.endswith('\n') or version.count('\n') != 1 or len(version) > 65 or not VERSION.fullmatch(version[:-1]):
+        raise QualificationError('public-ca-package-version', category='invalid-data')
+    version = version[:-1]
+    names = [os.fsencode(path) for path in certificates]
+    inventory_sha256 = hashlib.sha256(b'RD9a public CA inventory v1\0' + b'\0'.join(names) + b'\0').hexdigest()
+    diagnostics.record('public-ca-inventory', 'passed', ca_package_version=version,
+                       certificate_count=len(certificates), inventory_sha256=inventory_sha256)
+
     command = ['/usr/bin/dpkg', '--verify', 'ca-certificates']
     status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
     command_result('public-ca-package-integrity', status, capped)
     require(not any(str(PUBLIC_CA_DIRECTORY).encode() in line for line in output.splitlines()),
             'public-ca-package-integrity')
-    bundle = bytearray()
-    for path in certificates:
-        info = path.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022 and 0 < info.st_size < 16384,
-                'public-ca-file')
-        certificate = path.read_bytes()
-        require(re.fullmatch(rb'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n', certificate),
-                'public-ca-pem')
-        bundle.extend(certificate)
-    return bytes(bundle)
 
+    def report(ordinal, path, failures, info=None, error=None):
+        observed = {}
+        if info is not None:
+            observed['file_mode'] = info.st_mode
+            observed['root_owned'] = info.st_uid == 0
+            if type(info.st_size) is int and info.st_size >= 0:
+                observed['file_size'] = min(info.st_size, CA_OBSERVED_SIZE_CAP)
+                observed['file_size_capped'] = info.st_size > CA_OBSERVED_SIZE_CAP
+        diagnostics.record('public-ca-file', 'failed', classification='public-ca-file',
+                           category='verification-error', certificate_ordinal=ordinal,
+                           certificate_name_sha256=hashlib.sha256(os.fsencode(path)).hexdigest(),
+                           ca_failures=failures, errno=error.errno if error is not None else None, **observed)
+
+    admitted = []
+    metadata_failed = False
+    for ordinal, path in enumerate(certificates, 1):
+        try:
+            info = path.lstat()
+        except OSError as error:
+            report(ordinal, path, ['metadata-error'], error=error)
+            metadata_failed = True
+            continue
+        failures = ca_metadata_failures(info)
+        if failures:
+            report(ordinal, path, failures, info=info)
+            metadata_failed = True
+        else:
+            admitted.append((ordinal, path, info))
+    accepted = []
+    file_failed = metadata_failed
+    pem_failed = False
+    for ordinal, path, admitted_info in admitted:
+        descriptor = None
+        observed_info = admitted_info
+        error = None
+        failures = []
+        certificate = None
+        phase = 'open'
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+            phase = 'fstat'
+            observed_info = os.fstat(descriptor)
+            failures.extend(ca_metadata_failures(observed_info))
+            if (observed_info.st_dev, observed_info.st_ino) != (admitted_info.st_dev, admitted_info.st_ino):
+                failures.append('changed-during-read')
+            if not failures:
+                phase = 'read'
+                chunks = []
+                size = 0
+                while size < MAX_CA_CERTIFICATE_BYTES:
+                    chunk = os.read(descriptor, MAX_CA_CERTIFICATE_BYTES - size)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                certificate = b''.join(chunks)
+                if size >= MAX_CA_CERTIFICATE_BYTES:
+                    failures.append('oversize')
+                if size != observed_info.st_size:
+                    failures.append('changed-during-read')
+                if not failures and not re.fullmatch(
+                        rb'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n',
+                        certificate):
+                    failures.append('invalid-pem')
+        except OSError as caught:
+            error = caught
+            failures.append('symlink' if caught.errno == errno.ELOOP else
+                            'metadata-error' if phase == 'fstat' else 'read-error')
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError as caught:
+                    if 'read-error' not in failures:
+                        failures.append('read-error')
+                    if error is None:
+                        error = caught
+        if failures:
+            report(ordinal, path, failures, info=observed_info, error=error)
+            if 'invalid-pem' in failures:
+                pem_failed = True
+            if any(failure != 'invalid-pem' for failure in failures):
+                file_failed = True
+        else:
+            accepted.append(certificate)
+    if file_failed or pem_failed:
+        raise QualificationError('public-ca-file' if file_failed else 'public-ca-pem')
+    return b''.join(accepted)
 
 def acquisition_options(input_dir, output_dir, uid, gid):
     require(uid > 0 and gid > 0, 'acquisition-worker-user')
@@ -847,7 +993,7 @@ def download_bundle(controller, base, lock):
                 (inputs / name).write_bytes(contents)
                 (inputs / name).chmod(0o644)
         with diagnostics.stage('public-ca'):
-            ca = public_ca_bundle(controller)
+            ca = public_ca_bundle(controller, diagnostics)
             (inputs / 'public-ca.pem').write_bytes(ca)
             (inputs / 'public-ca.pem').chmod(0o644)
         with controller.container(options, base, argv, create_stage='acquisition-container-creation') as identifier:

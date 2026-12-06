@@ -258,13 +258,16 @@ class PolicyCases(unittest.TestCase):
         self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
         records = []
         for line in rendered.splitlines():
-            self.assertLessEqual(len(line), 400)
+            self.assertLessEqual(len(line), 512 if '"stage":"public-ca-file"' in line else 400)
             self.assertTrue(line.startswith('RD9a diagnostic '), 'unexpected diagnostic output')
             record = json.loads(line.removeprefix('RD9a diagnostic '))
             self.assertEqual(operation, record['operation'])
             self.assertLessEqual(set(record), {'operation', 'stage', 'status', 'classification', 'category',
                                               'exit_status', 'http_status', 'errno', 'truncated',
-                                              'artifact_ordinal'})
+                                              'artifact_ordinal', 'ca_package_version', 'certificate_count',
+                                              'inventory_sha256', 'certificate_ordinal',
+                                              'certificate_name_sha256', 'ca_failures', 'file_mode',
+                                              'root_owned', 'file_size', 'file_size_capped'})
             records.append(record)
         self.assertTrue(records)
         self.assertTrue(any(record['status'] in {'failed', 'pending'} for record in records))
@@ -495,9 +498,8 @@ class PolicyCases(unittest.TestCase):
                 self.assertFalse(receipt.exists())
 
     def check_public_ca_inventory(self, qualification):
-        # Exercise the actual package inventory, integrity and file checks with
-        # synthetic certificates. Only the fixture's lstat owner is virtualized:
-        # portable test users cannot create root-owned temporary files.
+        # Exercise the package, metadata and fd-based admission path. The fixture
+        # virtualizes root ownership because portable users cannot create it.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             approved = root / 'mozilla'
@@ -518,9 +520,26 @@ class PolicyCases(unittest.TestCase):
                 (approved / name).write_bytes(certificate)
             controller = SimpleNamespace(environment={'LC_ALL': 'C'}, root=root)
             original_lstat = Path.lstat
+            original_open = qualification.os.open
+            original_fstat = qualification.os.fstat
+            original_read = qualification.os.read
+            original_close = qualification.os.close
+            version = b'20261130ubuntu0.24.04.1\n'
 
-            def invoke(inventory, *, verification=b'', verification_status=0, owners=None):
+            def invoke(inventory, *, package_version=version, verification=b'', verification_status=0,
+                       metadata=None, metadata_errors=None, open_errors=None, read_errors=None,
+                       close_errors=None, fstat_changes=None, swap_on_open=None):
                 calls = []
+                opened = []
+                reads = []
+                descriptors = {}
+                metadata = metadata or {}
+                metadata_errors = metadata_errors or {}
+                open_errors = open_errors or {}
+                read_errors = read_errors or {}
+                close_errors = close_errors or {}
+                fstat_changes = fstat_changes or {}
+                swap_on_open = swap_on_open or {}
 
                 def capture(command, environment, cwd, timeout):
                     self.assertEqual(controller.environment, environment)
@@ -529,48 +548,137 @@ class PolicyCases(unittest.TestCase):
                     calls.append(command)
                     if command == ['/usr/bin/dpkg-query', '-L', 'ca-certificates']:
                         return 0, inventory, False
+                    if command == ['/usr/bin/dpkg-query', '-W', '--showformat=${Version}\\n', 'ca-certificates']:
+                        return 0, package_version, False
                     self.assertEqual(['/usr/bin/dpkg', '--verify', 'ca-certificates'], command)
                     return verification_status, verification, False
 
                 def fixture_lstat(path):
+                    if path in metadata_errors:
+                        raise metadata_errors[path]
                     info = original_lstat(path)
                     if path.parent == approved:
-                        owner = (owners or {}).get(path, 0)
-                        return SimpleNamespace(st_mode=info.st_mode, st_uid=owner, st_size=info.st_size)
+                        changes = metadata.get(path, {})
+                        return SimpleNamespace(**{
+                            name: changes.get(name, 0 if name == 'st_uid' else getattr(info, name))
+                            for name in ('st_mode', 'st_uid', 'st_size', 'st_dev', 'st_ino')
+                        })
                     return info
 
+                def fixture_open(path, flags, *args, **kwargs):
+                    if path in swap_on_open:
+                        path.unlink()
+                        path.symlink_to(swap_on_open[path])
+                    opened.append(path)
+                    if path in open_errors:
+                        raise open_errors[path]
+                    descriptor = original_open(path, flags, *args, **kwargs)
+                    descriptors[descriptor] = path
+                    return descriptor
+
+                def fixture_fstat(descriptor):
+                    info = original_fstat(descriptor)
+                    path = descriptors.get(descriptor)
+                    if path is None:
+                        return info
+                    changes = {**metadata.get(path, {}), **fstat_changes.get(path, {})}
+                    return SimpleNamespace(**{
+                        name: changes.get(name, 0 if name == 'st_uid' else getattr(info, name))
+                        for name in ('st_mode', 'st_uid', 'st_size', 'st_dev', 'st_ino')
+                    })
+
+                def fixture_read(descriptor, amount):
+                    path = descriptors.get(descriptor)
+                    if path is not None:
+                        reads.append(path)
+                        if path in read_errors:
+                            raise read_errors[path]
+                    return original_read(descriptor, amount)
+
+                def fixture_close(descriptor):
+                    path = descriptors.pop(descriptor, None)
+                    original_close(descriptor)
+                    if path in close_errors:
+                        raise close_errors[path]
+
+                output = io.StringIO()
+                diagnostics = qualification.StageDiagnostics('acquire')
+                result = error = None
                 with (patch.object(qualification, 'PUBLIC_CA_DIRECTORY', approved),
                       patch.object(qualification.validate, 'capture_command', side_effect=capture),
-                      patch.object(Path, 'lstat', fixture_lstat)):
-                    result = qualification.public_ca_bundle(controller)
-                return result, calls
+                      patch.object(Path, 'lstat', fixture_lstat),
+                      patch.object(qualification.os, 'open', fixture_open),
+                      patch.object(qualification.os, 'fstat', fixture_fstat),
+                      patch.object(qualification.os, 'read', fixture_read),
+                      patch.object(qualification.os, 'close', fixture_close),
+                      redirect_stdout(output)):
+                    try:
+                        with diagnostics.stage('public-ca'):
+                            result = qualification.public_ca_bundle(controller, diagnostics)
+                    except qualification.QualificationError as caught:
+                        error = caught
+                rendered = output.getvalue()
+                self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
+                self.assertNotIn(str(approved), rendered)
+                rows = []
+                for line in rendered.splitlines():
+                    self.assertLessEqual(len(line), 512 if '"stage":"public-ca-file"' in line else 400)
+                    self.assertTrue(line.startswith('RD9a diagnostic '))
+                    rows.append(json.loads(line.removeprefix('RD9a diagnostic ')))
+                self.assertLessEqual(sum(row['stage'] == 'public-ca-file' for row in rows), 299)
+                return SimpleNamespace(result=result, error=error, rows=rows, calls=calls,
+                                       opened=opened, reads=reads)
+
+            def listing_for(names):
+                return ('\n'.join(str(approved / name) for name in names) + '\n').encode('utf-8')
+
+            def expected_inventory_hash(names):
+                selected = sorted(str(approved / name).encode('utf-8') for name in names)
+                return hashlib.sha256(b'RD9a public CA inventory v1\0' + b'\0'.join(selected) + b'\0').hexdigest()
+
+            def rejected(listing, reason, *, category='verification-error', **options):
+                outcome = invoke(listing, **options)
+                self.assertIsNone(outcome.result)
+                self.assertIsInstance(outcome.error, qualification.QualificationError)
+                self.assertEqual(reason, outcome.rows[-1]['classification'])
+                self.assertEqual(category, outcome.rows[-1]['category'])
+                self.assertFalse(any(row['stage'] == 'public-ca' and row['status'] == 'passed'
+                                     for row in outcome.rows))
+                return outcome
+
+            def file_rows(outcome):
+                rows = [row for row in outcome.rows if row['stage'] == 'public-ca-file']
+                self.assertTrue(rows)
+                for row in rows:
+                    self.assertEqual('failed', row['status'])
+                    self.assertEqual('public-ca-file', row['classification'])
+                    self.assertEqual('verification-error', row['category'])
+                    self.assertTrue(1 <= row['certificate_ordinal'] <= 299)
+                    self.assertRegex(row['certificate_name_sha256'], r'^[0-9a-f]{64}$')
+                    self.assertTrue(set(row['ca_failures']) <= qualification.CA_FAILURES)
+                return rows
 
             names = list(certificates)
             listed = [str(approved / name) for name in reversed(names)]
             listed += [str(outside), str(nested / 'ignored.crt'), str(root), str(approved)]
             complete = ('\n'.join(listed) + '\n').encode('utf-8')
-            bundle, calls = invoke(complete)
-            self.assertEqual(b''.join(certificates[name] for name in sorted(names)), bundle)
+            positive = invoke(complete)
+            self.assertIsNone(positive.error)
+            self.assertEqual(b''.join(certificates[name] for name in sorted(names)), positive.result)
             self.assertEqual([['/usr/bin/dpkg-query', '-L', 'ca-certificates'],
-                              ['/usr/bin/dpkg', '--verify', 'ca-certificates']], calls)
+                              ['/usr/bin/dpkg-query', '-W', '--showformat=${Version}\\n', 'ca-certificates'],
+                              ['/usr/bin/dpkg', '--verify', 'ca-certificates']], positive.calls)
+            self.assertEqual(sorted(approved / name for name in names), positive.opened)
+            self.assertEqual(sorted(approved / name for name in names), list(dict.fromkeys(positive.reads)))
+            summary = [row for row in positive.rows if row['stage'] == 'public-ca-inventory']
+            self.assertEqual(1, len(summary))
+            self.assertEqual({'ca_package_version': version.decode('ascii').rstrip('\n'),
+                              'certificate_count': len(names),
+                              'inventory_sha256': expected_inventory_hash(names)},
+                             {key: summary[0][key] for key in
+                              ('ca_package_version', 'certificate_count', 'inventory_sha256')})
             ascii_only = (str(approved / 'ASCII_A.crt') + '\n').encode('ascii')
-            self.assertEqual(certificates['ASCII_A.crt'], invoke(ascii_only)[0])
-
-            def rejected(inventory, reason, *, category='invalid-data', verification=b'',
-                         verification_status=0, owners=None):
-                output = io.StringIO()
-                diagnostics = qualification.StageDiagnostics('acquire')
-                with (redirect_stdout(output), self.assertRaises(qualification.QualificationError)):
-                    with diagnostics.stage('public-ca'):
-                        invoke(inventory, verification=verification, verification_status=verification_status,
-                               owners=owners)
-                rendered = output.getvalue()
-                self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
-                self.assertNotIn(str(approved), rendered)
-                rows = [json.loads(line.removeprefix('RD9a diagnostic ')) for line in rendered.splitlines()]
-                self.assertEqual(['started', 'failed'], [row['status'] for row in rows])
-                self.assertEqual(reason, rows[-1]['classification'])
-                self.assertEqual(category, rows[-1]['category'])
+            self.assertEqual(certificates['ASCII_A.crt'], invoke(ascii_only).result)
 
             invalid = (
                 (complete + b'/' + _DIAGNOSTIC_CANARY.encode() + b'\xff.crt\n',
@@ -596,18 +704,36 @@ class PolicyCases(unittest.TestCase):
             rejected(non_ascii, 'public-ca-package-integrity', category='subprocess-exit',
                      verification_status=1, verification=non_ascii)
 
+            for bad_version in (b'', b'1.2', b'1.2\nextra\n', b'1.2/invalid\n',
+                                b'9' * 65 + b'\n', _DIAGNOSTIC_CANARY.encode() + b'\n',
+                                b'1.2-\xff\n'):
+                with self.subTest(package_version=hashlib.sha256(bad_version).hexdigest()[:12]):
+                    outcome = rejected(ascii_only, 'public-ca-package-version', category='invalid-data',
+                                       package_version=bad_version)
+                    self.assertFalse(any(row['stage'] == 'public-ca-inventory' for row in outcome.rows))
+
             guard = (str(approved / 'ASCII_A.crt') + '\n').encode('ascii')
             tested = approved / 'ASCII_A.crt'
             original = tested.read_bytes()
-            for condition, expected in (
-                ('directory', 'public-ca-file'), ('symlink', 'public-ca-file'),
-                ('owner', 'public-ca-file'), ('writable', 'public-ca-file'),
-                ('empty', 'public-ca-file'), ('oversize', 'public-ca-file'),
-                ('invalid-pem', 'public-ca-pem'),
+            for condition, expected, failure in (
+                ('directory', 'public-ca-file', 'nonregular'),
+                ('symlink', 'public-ca-file', 'symlink'),
+                ('owner', 'public-ca-file', 'incorrect-owner'),
+                ('group-writable', 'public-ca-file', 'group-writable'),
+                ('other-writable', 'public-ca-file', 'other-writable'),
+                ('empty', 'public-ca-file', 'empty'),
+                ('oversize', 'public-ca-file', 'oversize'),
+                ('invalid-size', 'public-ca-file', 'invalid-size'),
+                ('metadata-error', 'public-ca-file', 'metadata-error'),
+                ('open-error', 'public-ca-file', 'read-error'),
+                ('read-error', 'public-ca-file', 'read-error'),
+                ('changed-during-read', 'public-ca-file', 'changed-during-read'),
+                ('symlink-race', 'public-ca-file', 'symlink'),
+                ('invalid-pem', 'public-ca-pem', 'invalid-pem'),
             ):
                 with self.subTest(file_guard=condition):
                     tested.unlink()
-                    owners = None
+                    options = {}
                     if condition == 'directory':
                         tested.mkdir()
                     elif condition == 'symlink':
@@ -616,15 +742,143 @@ class PolicyCases(unittest.TestCase):
                         tested.write_bytes(b'' if condition == 'empty' else
                                            b'X' * 16384 if condition == 'oversize' else
                                            b'not a PEM' if condition == 'invalid-pem' else original)
-                        tested.chmod(0o666 if condition == 'writable' else 0o600)
+                        tested.chmod(0o660 if condition == 'group-writable' else
+                                     0o606 if condition == 'other-writable' else 0o600)
                         if condition == 'owner':
-                            owners = {tested: 1000}
-                    rejected(guard, expected, category='verification-error', owners=owners)
+                            options['metadata'] = {tested: {'st_uid': 1000}}
+                        if condition == 'invalid-size':
+                            options['metadata'] = {tested: {'st_size': -1}}
+                        if condition == 'metadata-error':
+                            options['metadata_errors'] = {
+                                tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)}
+                        if condition == 'open-error':
+                            options['open_errors'] = {
+                                tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)}
+                        if condition == 'read-error':
+                            options['read_errors'] = {
+                                tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)}
+                        if condition == 'changed-during-read':
+                            options['fstat_changes'] = {tested: {'st_ino': tested.stat().st_ino + 1}}
+                        if condition == 'symlink-race':
+                            options['swap_on_open'] = {tested: outside}
+                    outcome = rejected(guard, expected, **options)
+                    row, = file_rows(outcome)
+                    self.assertIn(failure, row['ca_failures'])
+                    self.assertEqual(1, row['certificate_ordinal'])
+                    self.assertEqual(hashlib.sha256(str(tested).encode('utf-8')).hexdigest(),
+                                     row['certificate_name_sha256'])
+                    if condition == 'metadata-error':
+                        self.assertEqual(errno.EACCES, row['errno'])
+                        self.assertNotIn('file_mode', row)
+                    if condition in ('open-error', 'read-error'):
+                        self.assertEqual(errno.EACCES, row['errno'])
+                    if condition not in ('open-error', 'read-error', 'changed-during-read',
+                                         'symlink-race', 'invalid-pem'):
+                        self.assertFalse(outcome.opened)
+                        self.assertFalse(outcome.reads)
                     if condition == 'directory':
                         tested.rmdir()
                     else:
                         tested.unlink()
                     tested.write_bytes(original)
+
+            # Metadata for every selected path is checked before any trusted read.
+            second = approved / 'ASCII_Z.crt'
+            tested.write_bytes(b'')
+            tested.chmod(0o666)
+            multi = rejected(listing_for(['ASCII_A.crt', 'ASCII_Z.crt']), 'public-ca-file',
+                             metadata={tested: {'st_uid': 1000}, second: {'st_uid': 1000}})
+            rows = file_rows(multi)
+            self.assertEqual([1, 2], [row['certificate_ordinal'] for row in rows])
+            self.assertEqual({'incorrect-owner', 'group-writable', 'other-writable', 'empty'},
+                             set(rows[0]['ca_failures']))
+            self.assertEqual(['incorrect-owner'], rows[1]['ca_failures'])
+            self.assertEqual([], multi.opened)
+            self.assertEqual([], multi.reads)
+            tested.write_bytes(original)
+            tested.chmod(0o600)
+
+            large = rejected(guard, 'public-ca-file', metadata={tested: {'st_size': 100000}})
+            capped, = file_rows(large)
+            self.assertEqual('oversize', capped['ca_failures'][0])
+            self.assertEqual(65536, capped['file_size'])
+            self.assertTrue(capped['file_size_capped'])
+
+            tested.write_bytes(b'not a PEM')
+            close_failed = rejected(guard, 'public-ca-file',
+                                    close_errors={tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)})
+            both, = file_rows(close_failed)
+            self.assertEqual({'invalid-pem', 'read-error'}, set(both['ca_failures']))
+            self.assertEqual(errno.EACCES, both['errno'])
+            tested.write_bytes(original)
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                qualification.StageDiagnostics('acquire').record(
+                    'public-ca-file', 'failed', classification='public-ca-file', category='verification-error',
+                    ca_package_version=_DIAGNOSTIC_CANARY, certificate_ordinal=300,
+                    certificate_name_sha256=_DIAGNOSTIC_CANARY, ca_failures=[_DIAGNOSTIC_CANARY],
+                    file_mode=0o200000, root_owned='yes', file_size=65537, file_size_capped='yes')
+            bounded = json.loads(output.getvalue().removeprefix('RD9a diagnostic '))
+            self.assertEqual({'operation', 'stage', 'status', 'classification', 'category'}, set(bounded))
+            self.assertNotIn(_DIAGNOSTIC_CANARY, output.getvalue())
+
+            second.write_bytes(b'not a PEM')
+            mixed = rejected(listing_for(['ASCII_A.crt', 'ASCII_Z.crt']), 'public-ca-file',
+                             metadata={tested: {'st_uid': 1000}})
+            mixed_rows = file_rows(mixed)
+            self.assertEqual([1, 2], [row['certificate_ordinal'] for row in mixed_rows])
+            self.assertEqual(['incorrect-owner'], mixed_rows[0]['ca_failures'])
+            self.assertEqual(['invalid-pem'], mixed_rows[1]['ca_failures'])
+            self.assertNotIn(tested, mixed.opened)
+            self.assertNotIn(tested, mixed.reads)
+            self.assertEqual([second], mixed.opened)
+            self.assertIn(second, mixed.reads)
+            second.write_bytes(certificates['ASCII_Z.crt'])
+
+            bulk = [f'bulk_{number:03d}.crt' for number in range(299)]
+            for name in bulk:
+                (approved / name).write_bytes(original)
+            (approved / bulk[-1]).write_bytes(b'')
+            full = rejected(listing_for(reversed(bulk)), 'public-ca-file',
+                            metadata={approved / bulk[64]: {'st_uid': 1000}})
+            self.assertEqual([65, 299], [row['certificate_ordinal'] for row in file_rows(full)])
+            self.assertEqual(expected_inventory_hash(bulk),
+                             next(row['inventory_sha256'] for row in full.rows
+                                  if row['stage'] == 'public-ca-inventory'))
+            for rejected_name in (bulk[64], bulk[298]):
+                self.assertNotIn(approved / rejected_name, full.opened)
+                self.assertNotIn(approved / rejected_name, full.reads)
+            self.assertEqual(297, len(full.opened))
+            self.assertEqual(297, len(set(full.reads)))
+
+            # A failed admission prevents the outer acquisition operation from
+            # creating its success receipt, even with a valid cached base image.
+            admission = mixed
+            self.assertIsInstance(admission.error, qualification.QualificationError)
+            projection = {name: SimpleNamespace(mode='100644', data=(ROOT / name).read_bytes())
+                          for name in qualification.PROJECTION}
+            image = qualification.IMAGE
+            inspection = {'RepoDigests': [image['repository'] + '@' + image['manifest']],
+                          'Id': image['configuration'], 'Os': 'linux', 'Architecture': 'amd64',
+                          'RootFS': {'Layers': [image['diff_id']]},
+                          'Config': {'Env': qualification.BASE_ENV}}
+
+            def reject_bundle(worker, _base, _lock):
+                with worker.diagnostics.stage('public-ca'):
+                    raise admission.error
+
+            with (tempfile.TemporaryDirectory() as acquisition_root,
+                  patch.object(qualification, 'SAFE_ROOT'),
+                  patch.object(qualification, 'native_preflight'),
+                  patch.object(qualification.Controller, 'server'),
+                  patch.object(qualification.Controller, 'object', return_value=inspection),
+                  patch.object(qualification, 'source_view', return_value=({}, projection)),
+                  patch.object(qualification, 'pull_public_image'),
+                  patch.object(qualification, 'download_bundle', side_effect=reject_bundle)):
+                records = self.diagnostic_failure(qualification, 'acquire', root=acquisition_root)
+                self.failed_stage(records, 'public-ca', classification='public-ca-file')
+                self.assertFalse((Path(acquisition_root) / 'acquisition.json').exists())
 
     def test_lock_identity(self):
         import qualify_ssh as qualification
