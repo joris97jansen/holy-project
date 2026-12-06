@@ -89,9 +89,156 @@ MAX_FILE_SIZE = 64 * 1024 * 1024
 class QualificationError(RuntimeError):
     """An incomplete or nonconforming input or observation."""
 
+    def __init__(self, reason, *, category=None, exit_status=None, http_status=None, errno=None,
+                 truncated=None, artifact_ordinal=None):
+        super().__init__(reason)
+        self.category = category
+        self.details = {'exit_status': exit_status, 'http_status': http_status, 'errno': errno,
+                        'truncated': truncated, 'artifact_ordinal': artifact_ordinal}
+
 
 class NativeUnavailable(QualificationError):
     """The approved native controller is unavailable."""
+
+
+DIAGNOSTIC_STAGES = frozenset('''
+command-line operation native-controller source-observation private-workspace docker-preflight
+frozen-projection dependency-lock registry-image-pull base-image-identity public-ca
+acquisition-worker-preparation acquisition-container-creation acquisition-container-isolation
+acquisition-worker-execution acquisition-worker-initialization acquisition-worker-isolation
+acquisition-worker-artifact-download acquisition-worker-artifact-size acquisition-worker-artifact-output artifact-identity
+archive-signature signed-package-metadata source-reconciliation acquisition-receipt cleanup
+container-creation offline-package-installation installed-package-identity executable-identity
+linked-library-identity fixture-isolation protocol-execution mandatory-receipt
+'''.split())
+DIAGNOSTIC_CATEGORIES = frozenset('''
+unavailable internal-error verification-error invalid-data os-error http-connection-error
+http-status-error http-response-error http-timeout subprocess-exit subprocess-timeout subprocess-output-truncated
+'''.split())
+# Only classifications selected in reviewed source can enter a public receipt.
+DIAGNOSTIC_CLASSIFICATIONS = frozenset('''
+operation-failed verification-failed invalid-command-line native-noble-x86-64-required
+native-noble-required native-cpu-unestablished unprivileged-controller-user-required
+local-docker-unavailable invalid-source-commit private-workspace docker-native-security-profile
+local-docker-info daemon-registry-trust daemon-registry-certificate-overrides ambient-docker-config
+missing-projection-input projection-drift lock-profile lock-metadata lock-packages lock-missing-roots
+public-image-acquisition registry-response-oversize registry-invalid-http-framing
+registry-premature-eof registry-incomplete-chunked-response registry-missing-operation-completion
+registry-completion-identity registry-docker-error registry-deadline-expired registry-invalid-docker-message
+base-image-identity
+public-ca-package-inventory public-ca-package-integrity public-ca-inventory public-ca-file public-ca-pem
+acquisition-worker-user acquisition-worker-preparation acquisition-worker-initialization
+acquisition-worker-isolation acquisition-worker-mounts acquisition-worker-artifact-download
+acquisition-worker-artifact-size acquisition-worker-artifact-output acquisition-worker-receipt
+snapshot-acquisition-worker bundle-already-present bundle-inventory bundle-byte-identity
+archive-signature archive-signer release-metadata-identity signed-package-index-identity
+signed-package-identity unsigned-package-path source-changed-during-qualification
+source-acquisition-drift acquisition-receipt-exists container-create container-id
+container-cleanup-inspection container-cleanup fixture-image-cleanup offline-package-install
+fixture-seal fixture-image-identity installed-identity-inventory installed-package-identity
+installed-executable-identity missing-executable-identity installed-closure-drift
+installed-executable-drift fixture-effective-isolation fixture-effective-mounts
+fixture-evidence-too-large fixture-preflight-receipt fixture-receipt-shape
+fixture-linked-library-evidence fixture-mandatory-tests fixture-missing-security-evidence
+fixture-missing-positive-protocol-evidence fixture-missing-refusal-evidence
+fixture-missing-complementary-offer fixture-missing-rekey-observation fixture-evidence-shape
+fixture-observation-shape fixture-process-exit fixture-runtime-cleanup
+runtime-library-identity runtime-prerequisite protocol-suite-deadline
+'''.split())
+
+
+class StageDiagnostics:
+    """Report fixed, bounded observations at qualification boundaries."""
+
+    def __init__(self, operation):
+        self.operation = operation if operation in ('acquire', 'qualify') else 'unknown'
+        self._reported = []
+
+    def record(self, stage, status, *, classification=None, category=None, exit_status=None,
+               http_status=None, errno=None, truncated=None, artifact_ordinal=None):
+        if stage not in DIAGNOSTIC_STAGES or status not in ('started', 'passed', 'failed', 'pending'):
+            raise ValueError('unknown diagnostic stage or status')
+        row = {'operation': self.operation, 'stage': stage, 'status': status}
+        if classification is not None:
+            row['classification'] = (classification if type(classification) is str and
+                                     classification in DIAGNOSTIC_CLASSIFICATIONS else 'verification-failed')
+        if category is not None:
+            row['category'] = (category if type(category) is str and category in DIAGNOSTIC_CATEGORIES
+                               else 'internal-error')
+        for name, value, low, high in (
+            ('exit_status', exit_status, -255, 255), ('http_status', http_status, 100, 599),
+            ('errno', errno, 1, 255), ('artifact_ordinal', artifact_ordinal, 1, 64),
+        ):
+            if type(value) is int and low <= value <= high:
+                row[name] = value
+        if type(truncated) is bool:
+            row['truncated'] = truncated
+        print('RD9a diagnostic ' + json.dumps(row, sort_keys=True, separators=(',', ':')), flush=True)
+
+    def failure(self, stage, error):
+        if any(previous is error for previous in self._reported):
+            return
+        self._reported.append(error)
+        details = {}
+        classification = 'operation-failed'
+        status = 'failed'
+        if isinstance(error, QualificationError):
+            classification = error.args[0] if error.args else None
+            category = error.category or 'verification-error'
+            details = error.details
+            if isinstance(error, NativeUnavailable):
+                status, category = 'pending', 'unavailable'
+        elif isinstance(error, subprocess.TimeoutExpired):
+            category = 'subprocess-timeout'
+        elif isinstance(error, http.client.HTTPException):
+            category = 'http-response-error'
+        elif isinstance(error, OSError):
+            category = 'http-connection-error' if stage == 'registry-image-pull' else 'os-error'
+            details['errno'] = error.errno
+        elif isinstance(error, (ValueError, KeyError, TypeError, rd1_tools.ToolError, check_secrets.CheckError)):
+            category = 'invalid-data'
+        else:
+            category = 'internal-error'
+        self.record(stage, status, classification=classification, category=category, **details)
+
+    @contextmanager
+    def stage(self, name):
+        self.record(name, 'started')
+        try:
+            yield
+        except (Exception, KeyboardInterrupt) as error:
+            self.failure(name, error)
+            raise
+        else:
+            self.record(name, 'passed')
+
+    @contextmanager
+    def cleanup(self, primary):
+        try:
+            with self.stage('cleanup'):
+                yield
+        except Exception:
+            if not primary:
+                raise
+
+    @contextmanager
+    def temporary_directory(self, **options):
+        directory = tempfile.TemporaryDirectory(**options)
+        primary = False
+        try:
+            yield Path(directory.name)
+        except BaseException:
+            primary = True
+            raise
+        finally:
+            with self.cleanup(primary):
+                directory.cleanup()
+
+
+def command_result(reason, status, truncated):
+    if status != 0 or truncated:
+        category = 'subprocess-output-truncated' if truncated else 'subprocess-exit'
+        raise QualificationError(reason, category=category, exit_status=status, truncated=truncated)
 
 
 def require(condition, reason):
@@ -163,11 +310,12 @@ def verify_bundle(bundle, lock):
     inventory = bundle_inventory(lock)
     require(bundle.is_dir() and not bundle.is_symlink() and set(p.name for p in bundle.iterdir()) == set(inventory),
             'bundle-inventory')
-    for name, (_, record) in inventory.items():
+    for ordinal, name in enumerate(sorted(inventory), 1):
+        _, record = inventory[name]
         item = bundle / name
         info = item.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_size == record['size'] and file_sha(item) == record['sha256'],
-                'bundle-byte-identity')
+        if not (stat.S_ISREG(info.st_mode) and info.st_size == record['size'] and file_sha(item) == record['sha256']):
+            raise QualificationError('bundle-byte-identity', artifact_ordinal=ordinal)
 
 
 def projection_digest(root):
@@ -225,43 +373,242 @@ def anonymous_registry_request():
     return '/v1.48/images/create?' + query, {'X-Registry-Auth': 'e30=', 'Content-Length': '0'}
 
 
+REGISTRY_PULL_SECONDS = 180
+REGISTRY_MAX_MESSAGES = 4096
+REGISTRY_MAX_MESSAGE = 16384
+REGISTRY_MAX_BODY = REGISTRY_MAX_MESSAGES * REGISTRY_MAX_MESSAGE
+_REGISTRY_HEADER_BYTES = 64 * 1024
+_REGISTRY_READ_SIZE = 64 * 1024
+_REGISTRY_MAX_CHUNKS = 65536
+_REGISTRY_TRAILER_BYTES = 16 * 1024
+_REGISTRY_FIELD = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+
+
+def _registry_framing_error(reason):
+    return QualificationError(reason, category='http-response-error')
+
+
+def _registry_line(stream, limit, incomplete):
+    line = stream.readline(limit + 1)
+    if len(line) > limit:
+        raise _registry_framing_error('registry-response-oversize')
+    if not line.endswith(b'\r\n'):
+        raise _registry_framing_error('registry-invalid-http-framing' if line.endswith(b'\n') else incomplete)
+    if b'\r' in line[:-2]:
+        raise _registry_framing_error('registry-invalid-http-framing')
+    return line
+
+
+class _RegistryHeaderReader:
+    """Bound the status and header frames before the standard HTTP parser accepts them."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = _REGISTRY_HEADER_BYTES
+        self.last_line = b''
+
+    def readline(self, limit):
+        self.last_line = _registry_line(self.stream, min(limit, self.remaining), 'registry-premature-eof')
+        self.remaining -= len(self.last_line)
+        return self.last_line
+
+    def close(self):
+        self.stream.close()
+
+
+class _RegistryResponse(http.client.HTTPResponse):
+    def _read_status(self):
+        reader = self.fp
+        parsed = super()._read_status()
+        if not re.fullmatch(rb'HTTP/1\.[01] [0-9]{3} [\t\x20-\x7e\x80-\xff]*\r\n', reader.last_line):
+            raise _registry_framing_error('registry-invalid-http-framing')
+        return parsed
+
+    def begin(self):
+        if self.headers is not None:
+            return
+        stream = self.fp
+        self.fp = _RegistryHeaderReader(stream)
+        try:
+            super().begin()
+        except http.client.LineTooLong as error:
+            raise _registry_framing_error('registry-response-oversize') from error
+        except http.client.HTTPException as error:
+            raise _registry_framing_error('registry-invalid-http-framing') from error
+        finally:
+            if self.fp is not None:
+                self.fp = stream
+
+
+def _registry_body_parts(stream, remaining, incomplete):
+    while remaining:
+        count = min(remaining, _REGISTRY_READ_SIZE)
+        data = stream.read(count)
+        if len(data) != count:
+            raise _registry_framing_error(incomplete)
+        remaining -= count
+        yield data
+
+
+def _registry_chunked_body(stream):
+    incomplete = 'registry-incomplete-chunked-response'
+    remaining = REGISTRY_MAX_BODY
+    chunks = 0
+    while True:
+        line = _registry_line(stream, 128, incomplete)
+        # The local Docker API uses hexadecimal chunk sizes without extensions.
+        if not re.fullmatch(rb'[0-9A-Fa-f]{1,16}\r\n', line):
+            raise _registry_framing_error('registry-invalid-http-framing')
+        size = int(line[:-2], 16)
+        if size == 0:
+            break
+        if chunks == _REGISTRY_MAX_CHUNKS or size > remaining:
+            raise _registry_framing_error('registry-response-oversize')
+        yield from _registry_body_parts(stream, size, incomplete)
+        suffix = stream.read(2)
+        if len(suffix) != 2:
+            raise _registry_framing_error(incomplete)
+        if suffix != b'\r\n':
+            raise _registry_framing_error('registry-invalid-http-framing')
+        remaining -= size
+        chunks += 1
+    remaining = _REGISTRY_TRAILER_BYTES
+    field = _REGISTRY_FIELD.encode('ascii')
+    forbidden = (b'content-length', b'transfer-encoding', b'trailer', b'connection')
+    for _ in range(65):
+        line = _registry_line(stream, remaining, incomplete)
+        if line == b'\r\n':
+            return
+        name, separator, value = line[:-2].partition(b':')
+        if (not separator or not re.fullmatch(field, name) or name.lower() in forbidden
+                or not re.fullmatch(rb'[\t\x20-\x7e\x80-\xff]*', value)):
+            raise _registry_framing_error('registry-invalid-http-framing')
+        remaining -= len(line)
+    raise _registry_framing_error('registry-response-oversize')
+
+
+def registry_response_chunks(response):
+    """Yield body pieces only from the two supported kinds of HTTP framing."""
+    headers = response.headers
+    if headers.defects or any(not re.fullmatch(_REGISTRY_FIELD, name) or '\r' in value or '\n' in value
+                              for name, value in headers.raw_items()):
+        raise _registry_framing_error('registry-invalid-http-framing')
+    transfer = headers.get_all('Transfer-Encoding', [])
+    lengths = headers.get_all('Content-Length', [])
+    if transfer:
+        if len(transfer) != 1 or transfer[0].strip(' \t').lower() != 'chunked' or lengths or response.version != 11:
+            raise _registry_framing_error('registry-invalid-http-framing')
+        yield from _registry_chunked_body(response.fp)
+        return
+    if len(lengths) != 1 or not re.fullmatch(r'[0-9]+', lengths[0].strip(' \t')):
+        raise _registry_framing_error('registry-invalid-http-framing')
+    digits = lengths[0].strip(' \t').lstrip('0') or '0'
+    if len(digits) > len(str(REGISTRY_MAX_BODY)) or int(digits) > REGISTRY_MAX_BODY:
+        raise _registry_framing_error('registry-response-oversize')
+    yield from _registry_body_parts(response.fp, int(digits), 'registry-premature-eof')
+
+
 class _LocalEngine(http.client.HTTPConnection):
+    response_class = _RegistryResponse
+
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
         self.sock.connect(SOCKET)
 
 
+def verify_pull_progress(response):
+    digest = IMAGE['manifest']
+    # Moby formats a Docker Hub library image with FamiliarString in its pull status.
+    familiar_ref = IMAGE['repository'].removeprefix('docker.io/library/') + '@' + digest
+    success = (f'Status: Downloaded newer image for {familiar_ref}',
+               f'Status: Image is up to date for {familiar_ref}')
+    digest_seen = False
+    success_seen = False
+    messages = 0
+    pending = bytearray()
+    for block in registry_response_chunks(response):
+        records = block.split(b'\n')
+        for part in records[:-1]:
+            pending.extend(part)
+            messages += 1
+            require(len(pending) < REGISTRY_MAX_MESSAGE and messages <= REGISTRY_MAX_MESSAGES,
+                    'registry-response-oversize')
+            try:
+                row = rd1_tools.load_json(pending)
+            except (ValueError, rd1_tools.ToolError) as error:
+                raise QualificationError('registry-invalid-docker-message', category='invalid-data') from error
+            pending.clear()
+            if not isinstance(row, dict):
+                raise QualificationError('registry-invalid-docker-message', category='invalid-data')
+            require('error' not in row and 'errorDetail' not in row, 'registry-docker-error')
+            status = row.get('status')
+            if isinstance(status, str) and status.startswith('Digest:'):
+                require(row.keys() == {'status'} and not digest_seen and status == 'Digest: ' + digest,
+                        'registry-completion-identity')
+                digest_seen = True
+            elif isinstance(status, str) and status.startswith('Status:'):
+                require(row.keys() == {'status'} and digest_seen and not success_seen and status in success,
+                        'registry-completion-identity')
+                success_seen = True
+        pending.extend(records[-1])
+        require(len(pending) < REGISTRY_MAX_MESSAGE, 'registry-response-oversize')
+    if pending:
+        raise QualificationError('registry-invalid-docker-message', category='invalid-data')
+    require(success_seen, 'registry-missing-operation-completion')
+
+
 def pull_public_image():
     # The trusted local engine validates the public registry connection and
     # manifest digest. The CLI and its credential helpers are absent from this path.
     path, headers = anonymous_registry_request()
-    with contextlib.closing(_LocalEngine('localhost', timeout=180)) as engine:
-        engine.connect()
-        connection = engine.sock
+    deadline = time.monotonic() + REGISTRY_PULL_SECONDS
+    expired = threading.Event()
+    decision = threading.Lock()
+    finished = False
 
-        def expire():
-            with contextlib.suppress(OSError):
-                connection.shutdown(socket.SHUT_RDWR)
+    def deadline_error():
+        return QualificationError('registry-deadline-expired', category='http-timeout')
 
-        with contextlib.ExitStack() as cleanup:
-            timer = threading.Timer(180, expire)
+    with contextlib.closing(_LocalEngine('localhost', timeout=REGISTRY_PULL_SECONDS)) as engine:
+        try:
+            engine.connect()
+            connection = engine.sock
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise deadline_error()
+
+            def expire():
+                with decision:
+                    if finished:
+                        return
+                    expired.set()
+                with contextlib.suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
+
+            timer = threading.Timer(remaining, expire)
             timer.daemon = True
             timer.start()
-            cleanup.callback(timer.cancel)
-            engine.request('POST', path, headers=headers)
-            response = cleanup.enter_context(engine.getresponse())
-            require(response.status == 200, 'public-image-acquisition')
-            messages = 0
-            status_seen = False
-            while line := response.readline(16385):
-                messages += 1
-                require(messages <= 4096 and len(line) <= 16384, 'registry-response-oversize')
-                row = rd1_tools.load_json(line)
-                require(isinstance(row, dict) and 'error' not in row and 'errorDetail' not in row,
-                        'public-image-acquisition')
-                status_seen |= isinstance(row.get('status'), str)
-            require(status_seen and not timer.finished.is_set(), 'registry-incomplete-response')
+            try:
+                engine.request('POST', path, headers=headers)
+                with engine.getresponse() as response:
+                    if response.status != 200:
+                        raise QualificationError('public-image-acquisition', category='http-status-error',
+                                                 http_status=response.status)
+                    verify_pull_progress(response)
+                with decision:
+                    if expired.is_set() or time.monotonic() >= deadline:
+                        raise deadline_error()
+                    finished = True
+            finally:
+                with decision:
+                    finished = True
+                timer.cancel()
+                timer.join()
+        except Exception as error:
+            if expired.is_set() or time.monotonic() >= deadline or isinstance(error, TimeoutError):
+                raise deadline_error() from error
+            raise
 
 
 def verify_registry_config(info):
@@ -284,13 +631,14 @@ def acquisition_plan(lock):
 def public_ca_bundle(controller):
     command = ['/usr/bin/dpkg-query', '-L', 'ca-certificates']
     status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
-    require(status == 0 and not capped, 'public-ca-package-inventory')
+    command_result('public-ca-package-inventory', status, capped)
     certificates = sorted(Path(line) for line in output.decode('ascii').splitlines()
                           if Path(line).parent == PUBLIC_CA_DIRECTORY and line.endswith('.crt'))
     require(0 < len(certificates) < 300 and len(set(certificates)) == len(certificates), 'public-ca-inventory')
     command = ['/usr/bin/dpkg', '--verify', 'ca-certificates']
     status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
-    require(status == 0 and not capped and not any(str(PUBLIC_CA_DIRECTORY).encode() in line for line in output.splitlines()),
+    command_result('public-ca-package-integrity', status, capped)
+    require(not any(str(PUBLIC_CA_DIRECTORY).encode() in line for line in output.splitlines()),
             'public-ca-package-integrity')
     bundle = bytearray()
     for path in certificates:
@@ -356,10 +704,22 @@ Acquire::https::Verify-Host "true";
 Acquire::https::CAInfo "/acquire-input/public-ca.pem";
 '''
 ACQUISITION_COMMAND = r'''
+phase=initialization
+ordinal=0
+report_failure() {
+    code=$?
+    if [ "$code" -ne 0 ]; then
+        printf 'acquisition-worker-failed %s %d %d\n' "$phase" "$ordinal" "$code"
+    fi
+}
+trap report_failure EXIT
+exec 2>/dev/null
 umask 077
 cd /tmp
 test "$(/usr/bin/id -u)" -eq "$2"
 test "$(/usr/bin/id -g)" -eq "$3"
+printf '%s\n' 'acquisition-worker-initialized'
+phase=isolation
 while read -r field value rest; do
     case "$field" in
         CapEff:) test "$value" = 0000000000000000; caps=pass ;;
@@ -376,51 +736,111 @@ done
 test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${AWS_SESSION_TOKEN:-}${OPENAI_API_KEY:-}"
 printf '%s\n' 'acquisition-worker-isolation-checked'
 while read -r name uri sha size; do
+    ordinal=$((ordinal + 1))
+    phase=artifact-download
     case "$uri" in "$4"*) ;; *) exit 1 ;; esac
     /usr/lib/apt/apt-helper download-file "$uri" "/output/$name" "SHA256:$sha" </dev/null >/dev/null 2>&1
+    phase=artifact-size
     test "$(/usr/bin/stat -c %s "/output/$name")" -eq "$size"
+    phase=artifact-output
     /bin/chmod 0644 "/output/$name"
+    printf 'acquisition-worker-artifact-verified %d\n' "$ordinal"
 done < /acquire-input/plan
 printf '%s\n' 'acquisition-worker-artifacts-downloaded'
 '''
 
 
+_WORKER_FAILURE = re.compile(
+    rb'acquisition-worker-failed (initialization|isolation|artifact-download|artifact-size|artifact-output) '
+    rb'(0|[1-9][0-9]{0,3}) ([1-9][0-9]{0,2})')
+
+
+def check_acquisition_worker(receipt, status, capped, artifact_count, diagnostics):
+    if capped:
+        raise QualificationError('snapshot-acquisition-worker', category='subprocess-output-truncated',
+                                 exit_status=status, truncated=True)
+    expected = [b'acquisition-worker-initialized', b'acquisition-worker-isolation-checked']
+    expected += [f'acquisition-worker-artifact-verified {number}'.encode('ascii')
+                 for number in range(1, artifact_count + 1)]
+    lines = receipt.split(b'\n')
+    if status == 0:
+        require(lines == [*expected, b'acquisition-worker-artifacts-downloaded', b''], 'acquisition-worker-receipt')
+        progress = len(expected)
+        failed = None
+    else:
+        prefix = lines[:-2]
+        failure = _WORKER_FAILURE.fullmatch(lines[-2]) if len(lines) >= 2 and lines[-1] == b'' else None
+        if not failure or prefix != expected[:len(prefix)] or int(failure[3]) != status:
+            raise QualificationError('snapshot-acquisition-worker', category='subprocess-exit',
+                                     exit_status=status, truncated=False)
+        phase = failure[1].decode('ascii')
+        ordinal = int(failure[2])
+        progress = len(prefix)
+        if phase in ('initialization', 'isolation'):
+            consistent = ordinal == 0 and progress == (0 if phase == 'initialization' else 1)
+        else:
+            consistent = 1 <= ordinal <= artifact_count and progress == ordinal + 1
+        if not consistent:
+            raise QualificationError('acquisition-worker-receipt', category='subprocess-exit',
+                                     exit_status=status, truncated=False)
+        failed = 'acquisition-worker-' + phase
+    if progress >= 1:
+        diagnostics.record('acquisition-worker-initialization', 'passed')
+    if progress >= 2:
+        diagnostics.record('acquisition-worker-isolation', 'passed')
+    if progress > 2:
+        for stage in ('acquisition-worker-artifact-download', 'acquisition-worker-artifact-size',
+                      'acquisition-worker-artifact-output'):
+            diagnostics.record(stage, 'passed', artifact_ordinal=progress - 2)
+    if failed is not None:
+        diagnostics.record(failed, 'failed', classification=failed, category='subprocess-exit',
+                           exit_status=status, truncated=False, artifact_ordinal=ordinal or None)
+        raise QualificationError('snapshot-acquisition-worker', category='subprocess-exit',
+                                 exit_status=status, truncated=False)
+
+
 def download_bundle(controller, base, lock):
+    diagnostics = controller.diagnostics
     root = controller.root
     old = root / 'bundle'
-    require(not old.exists() and not old.is_symlink(), 'bundle-already-present')
-    with tempfile.TemporaryDirectory(prefix='acquire-', dir=root) as scratch:
-        scratch = Path(scratch)
-        inputs = scratch / 'inputs'
-        staging = scratch / 'output'
-        inputs.mkdir(mode=0o755)
-        (inputs / 'empty').mkdir(mode=0o755)
-        staging.mkdir(mode=0o700)
-        ca = public_ca_bundle(controller)
-        for name, contents in {
-            'plan': acquisition_plan(lock).encode('ascii'),
-            'public-ca.pem': ca,
-            'apt.conf': APT_ACQUISITION_CONFIG.encode('ascii'),
-        }.items():
-            (inputs / name).write_bytes(contents)
-            (inputs / name).chmod(0o644)
-        # This synthetic file and the frozen Git projection share no acquisition mount.
-        canary = scratch / 'host-only-canary'
-        canary.write_bytes(random_names.token_bytes(32))
-        canary.chmod(0o600)
-        canary_hash = file_sha(canary)
-        uid, gid = os.getuid(), os.getgid()
-        argv = ['-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', 'HOME=/tmp', 'TMPDIR=/tmp',
-                'APT_CONFIG=/acquire-input/apt.conf', '/bin/sh', '-eu', '-c', ACQUISITION_COMMAND,
-                'rd9a-acquire', str(canary), str(uid), str(gid), SNAPSHOT_URL]
-        with controller.container(acquisition_options(inputs, staging, uid, gid), base, argv) as identifier:
-            verify_acquisition_container(controller.object('container', identifier), inputs, staging, uid, gid)
-            receipt = controller.checked('snapshot-acquisition-worker', 'start', '--attach', identifier, timeout=300)
-        require(receipt == b'acquisition-worker-isolation-checked\nacquisition-worker-artifacts-downloaded\n'
-                and file_sha(canary) == canary_hash, 'acquisition-worker-receipt')
-        verify_bundle(staging, lock)
-        staging.chmod(0o755)
-        staging.rename(old)
+    with contextlib.ExitStack() as cleanup:
+        with diagnostics.stage('acquisition-worker-preparation'):
+            require(not old.exists() and not old.is_symlink(), 'bundle-already-present')
+            scratch = cleanup.enter_context(diagnostics.temporary_directory(prefix='acquire-', dir=root))
+            inputs = scratch / 'inputs'
+            staging = scratch / 'output'
+            inputs.mkdir(mode=0o755)
+            (inputs / 'empty').mkdir(mode=0o755)
+            staging.mkdir(mode=0o700)
+            plan = acquisition_plan(lock).encode('ascii')
+            uid, gid = os.getuid(), os.getgid()
+            options = acquisition_options(inputs, staging, uid, gid)
+            # This synthetic file and the frozen Git projection share no acquisition mount.
+            canary = scratch / 'host-only-canary'
+            canary.write_bytes(random_names.token_bytes(32))
+            canary.chmod(0o600)
+            canary_hash = file_sha(canary)
+            argv = ['-i', 'PATH=/usr/bin:/bin', 'LC_ALL=C', 'HOME=/tmp', 'TMPDIR=/tmp',
+                    'APT_CONFIG=/acquire-input/apt.conf', '/bin/sh', '-eu', '-c', ACQUISITION_COMMAND,
+                    'rd9a-acquire', str(canary), str(uid), str(gid), SNAPSHOT_URL]
+            for name, contents in {'plan': plan, 'apt.conf': APT_ACQUISITION_CONFIG.encode('ascii')}.items():
+                (inputs / name).write_bytes(contents)
+                (inputs / name).chmod(0o644)
+        with diagnostics.stage('public-ca'):
+            ca = public_ca_bundle(controller)
+            (inputs / 'public-ca.pem').write_bytes(ca)
+            (inputs / 'public-ca.pem').chmod(0o644)
+        with controller.container(options, base, argv, create_stage='acquisition-container-creation') as identifier:
+            with diagnostics.stage('acquisition-container-isolation'):
+                verify_acquisition_container(controller.object('container', identifier), inputs, staging, uid, gid)
+            with diagnostics.stage('acquisition-worker-execution'):
+                status, receipt, capped = controller.capture('start', '--attach', identifier, timeout=300)
+                check_acquisition_worker(receipt, status, capped, len(bundle_inventory(lock)), diagnostics)
+        with diagnostics.stage('artifact-identity'):
+            require(file_sha(canary) == canary_hash, 'acquisition-worker-receipt')
+            verify_bundle(staging, lock)
+            staging.chmod(0o755)
+            staging.rename(old)
     print(f'acquisition worker: private public-only inputs, local canary excluded, public CA sha256={hashlib.sha256(ca).hexdigest()}',
           flush=True)
 
@@ -485,8 +905,9 @@ def native_preflight():
 
 
 class Controller:
-    def __init__(self, root):
+    def __init__(self, root, diagnostics=None):
         self.root = root
+        self.diagnostics = diagnostics if diagnostics is not None else StageDiagnostics('qualify')
         config = root / 'docker-config'
         config.mkdir(mode=0o700, exist_ok=True)
         require(not config.is_symlink() and stat.S_IMODE(config.stat().st_mode) == 0o700
@@ -508,7 +929,7 @@ class Controller:
 
     def checked(self, reason, *args, timeout=30):
         status, output, capped = self.capture(*args, timeout=timeout)
-        require(status == 0 and not capped, reason)
+        command_result(reason, status, capped)
         return output
 
     def object(self, kind, value):
@@ -547,18 +968,27 @@ class Controller:
         return IMAGE['configuration']
 
     @contextmanager
-    def container(self, options, image, argv):
+    def container(self, options, image, argv, *, create_stage='container-creation'):
         name = f'rd9a-{random_names.token_hex(12)}'
+        primary = False
         try:
-            identifier = self.checked('container-create', 'create', '--name', name, *options, image, *argv).decode().strip()
-            require(valid_digest(identifier), 'container-id')
+            with self.diagnostics.stage(create_stage):
+                identifier = self.checked('container-create', 'create', '--name', name, *options, image, *argv).decode().strip()
+                require(valid_digest(identifier), 'container-id')
             yield identifier
+        except BaseException:
+            primary = True
+            raise
         finally:
-            result = self.capture('container', 'rm', '--force', name)
-            # Absence is established independently of docker rm's status and raw diagnostic wording.
-            visible = self.checked('container-cleanup-inspection', 'ps', '-a', '--filter', f'name=^/{name}$',
-                                   '--format', '{{.Names}}').strip()
-            require(not visible and not result[2], 'container-cleanup')
+            with self.diagnostics.cleanup(primary):
+                status, _, capped = self.capture('container', 'rm', '--force', name)
+                # Independently check absence even if docker rm reports a nonzero exit.
+                visible = self.checked('container-cleanup-inspection', 'ps', '-a', '--filter', f'name=^/{name}$',
+                                       '--format', '{{.Names}}').strip()
+                if visible or capped:
+                    category = 'subprocess-output-truncated' if capped else 'verification-error'
+                    raise QualificationError('container-cleanup', category=category, exit_status=status,
+                                             truncated=capped)
 
 
 def bind(path, target):
@@ -573,10 +1003,10 @@ def verify_archive_signatures(controller, base):
         f'/usr/bin/gpgv --status-fd 1 --keyring {KEYRING} /deps/{pocket}.InRelease' for pocket in POCKETS)
     with controller.container(options, base, ['-ec', command]) as identifier:
         output = controller.checked('archive-signature', 'start', '--attach', identifier)
-    match = re.findall(rb'^\[GNUPG:\] VALIDSIG ([0-9A-F]{40}) [^\r\n]+$', output, flags=re.MULTILINE)
-    require(output and output.splitlines()[0] == f'{KEYRING_SHA256}  {KEYRING}'.encode() and match == [ARCHIVE_SIGNER.encode()] * len(POCKETS)
-            and not re.search(rb'^\[GNUPG:\] (?:BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY)\b', output, re.MULTILINE),
-            'archive-signer')
+        match = re.findall(rb'^\[GNUPG:\] VALIDSIG ([0-9A-F]{40}) [^\r\n]+$', output, flags=re.MULTILINE)
+        require(output and output.splitlines()[0] == f'{KEYRING_SHA256}  {KEYRING}'.encode() and match == [ARCHIVE_SIGNER.encode()] * len(POCKETS)
+                and not re.search(rb'^\[GNUPG:\] (?:BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY)\b', output, re.MULTILINE),
+                'archive-signer')
 
 
 INSTALL = r'''
@@ -599,26 +1029,36 @@ printf '%s\n' 'auth required pam_deny.so' 'account required pam_unix.so' \
 PACKAGE_QUERY = r"${db:Status-Abbrev}\t${Package}\t${Architecture}\t${Version}\n"
 
 
-def installed_inventory(controller, image):
+def installed_inventory(controller, image, lock):
     options = ['--pull=never', '--network=none', '--platform=linux/amd64', '--read-only', '--cap-drop=ALL',
                '--security-opt=no-new-privileges', '--entrypoint', '/bin/sh']
     command = f"/usr/bin/dpkg-query -W -f='{PACKAGE_QUERY}'\n/usr/bin/sha256sum " + ' '.join(EXECUTABLES)
     with controller.container(options, image, ['-ec', command]) as identifier:
-        raw = controller.checked('installed-identity-inventory', 'start', '--attach', identifier)
-    packages = []
-    executables = {}
-    for line in raw.decode('ascii').splitlines():
-        if line.startswith('ii \t'):
-            row = line.split('\t')[1:]
-            require(len(row) == 3 and valid_identity(*row), 'installed-package-identity')
-            packages.append(row)
-        else:
-            digest, _, executable = line.partition('  ')
-            require(valid_digest(digest) and executable in EXECUTABLES and executable not in executables,
-                    'installed-executable-identity')
-            executables[executable] = digest
-    require(set(executables) == set(EXECUTABLES), 'missing-executable-identity')
-    return sorted(packages), executables
+        with controller.diagnostics.stage('installed-package-identity'):
+            raw = controller.checked('installed-identity-inventory', 'start', '--attach', identifier)
+            packages = []
+            executable_lines = []
+            for line in raw.decode('ascii').splitlines():
+                if line.startswith('ii \t'):
+                    row = line.split('\t')[1:]
+                    require(len(row) == 3 and valid_identity(*row), 'installed-package-identity')
+                    packages.append(row)
+                else:
+                    executable_lines.append(line)
+            packages.sort()
+            require(packages == lock['installed'], 'installed-closure-drift')
+        with controller.diagnostics.stage('executable-identity'):
+            executables = {}
+            for line in executable_lines:
+                digest, _, executable = line.partition('  ')
+                require(valid_digest(digest) and executable in EXECUTABLES and executable not in executables,
+                        'installed-executable-identity')
+                executables[executable] = digest
+            require(set(executables) == set(EXECUTABLES), 'missing-executable-identity')
+            require(executables == lock['executables'], 'installed-executable-drift')
+            for name, digest in sorted(executables.items()):
+                print(f'executable {name} sha256={digest}', flush=True)
+    return packages, executables
 
 
 @contextmanager
@@ -626,15 +1066,22 @@ def fixture_image(controller, base):
     options = ['--pull=never', '--network=none', '--platform=linux/amd64', '--security-opt=no-new-privileges',
                '--mount', bind(controller.root / 'bundle', '/deps'), '--entrypoint', '/bin/sh']
     tag = f'rd9a-fixture:{random_names.token_hex(12)}'
+    primary = False
     try:
         with controller.container(options, base, ['-ec', INSTALL]) as identifier:
-            controller.checked('offline-package-install', 'start', '--attach', identifier, timeout=180)
-            image = controller.checked('fixture-seal', 'commit', identifier, tag, timeout=90).decode().strip()
-            require(image.startswith('sha256:') and valid_digest(image[7:]), 'fixture-image-identity')
+            with controller.diagnostics.stage('offline-package-installation'):
+                controller.checked('offline-package-install', 'start', '--attach', identifier, timeout=180)
+                image = controller.checked('fixture-seal', 'commit', identifier, tag, timeout=90).decode().strip()
+                require(image.startswith('sha256:') and valid_digest(image[7:]), 'fixture-image-identity')
         yield image
+    except BaseException:
+        primary = True
+        raise
     finally:
-        controller.capture('image', 'rm', tag, timeout=60)
-        require(not controller.checked('fixture-image-cleanup', 'image', 'ls', '-q', tag).strip(), 'fixture-image-cleanup')
+        with controller.diagnostics.cleanup(primary):
+            controller.capture('image', 'rm', tag, timeout=60)
+            require(not controller.checked('fixture-image-cleanup', 'image', 'ls', '-q', tag).strip(),
+                    'fixture-image-cleanup')
 
 
 def runtime_options(project):
@@ -712,10 +1159,16 @@ def verified_observation(item, policy):
     return False
 
 
-def render_protocol_report(transcript, status, project=ROOT):
+def render_protocol_report(transcript, status, project=ROOT, *, diagnostics=None):
     import ssh_policy
 
     report = rd1_tools.load_json(transcript)
+    if isinstance(report, dict) and 'worker_cleanup_failed' in report:
+        require(closed(report, ('worker_cleanup_failed', 'receipt')) and report['worker_cleanup_failed'] is True
+                and status != 0, 'fixture-receipt-shape')
+        if diagnostics is not None:
+            diagnostics.failure('cleanup', QualificationError('fixture-runtime-cleanup'))
+        report = report['receipt']
     if closed(report, ('preflight',)):
         permitted = {
             'native-noble-runtime-required', 'runtime-lsm-or-seccomp', 'runtime-capability-drift',
@@ -727,15 +1180,21 @@ def render_protocol_report(transcript, status, project=ROOT):
         }
         reason = report['preflight']
         require(status == 2 and isinstance(reason, str) and reason in permitted, 'fixture-preflight-receipt')
-        raise QualificationError(reason)
+        error = QualificationError(reason, exit_status=status)
+        if diagnostics is not None and reason == 'runtime-library-identity':
+            with diagnostics.stage('linked-library-identity'):
+                raise error
+        raise error
     require(closed(report, ('cases', 'events', 'observations', 'linked_libraries')), 'fixture-receipt-shape')
-    libraries = report['linked_libraries']
-    require(isinstance(libraries, dict) and 0 < len(libraries) <= 64 and
-            all(isinstance(path, str) and LIBRARY_PATH.fullmatch(path) and valid_digest(digest)
-                for path, digest in libraries.items()),
-            'fixture-linked-library-evidence')
-    for path, digest in sorted(libraries.items()):
-        print(f'linked runtime {path} sha256={digest}', flush=True)
+    stage = diagnostics.stage('linked-library-identity') if diagnostics else contextlib.nullcontext()
+    with stage:
+        libraries = report['linked_libraries']
+        require(isinstance(libraries, dict) and 0 < len(libraries) <= 64 and
+                all(isinstance(path, str) and LIBRARY_PATH.fullmatch(path) and valid_digest(digest)
+                    for path, digest in libraries.items()),
+                'fixture-linked-library-evidence')
+        for path, digest in sorted(libraries.items()):
+            print(f'linked runtime {path} sha256={digest}', flush=True)
     counts, observed, accepted = validate.evaluate_test_report(json.dumps(report['cases']), PROTOCOL_IDS)
     events = report['events']
     require(isinstance(events, list) and len(events) <= 256 and all(isinstance(row, list) and len(row) == 2
@@ -753,7 +1212,9 @@ def render_protocol_report(transcript, status, project=ROOT):
     for case, row in observations:
         print(f'{case}: {json.dumps(row, sort_keys=True, separators=(",", ":"))}', flush=True)
     print('SSH protocol ' + ', '.join(f'{name}={value}' for name, value in counts.items()), flush=True)
-    require(status == 0 and accepted, 'fixture-mandatory-tests')
+    if status != 0 or not accepted:
+        category = 'subprocess-exit' if status else 'verification-error'
+        raise QualificationError('fixture-mandatory-tests', category=category, exit_status=status)
     evidence_by_case = {name: set() for name in PROTOCOL_IDS}
     for case, reason in events:
         evidence_by_case[case].add(reason)
@@ -796,54 +1257,86 @@ def run_fixture(controller, project, projection_id, image, packages, executables
     expected = {'packages': packages, 'executables': executables, 'caps': CAPABILITY_MASK,
                 'source_sha256': projection_id, 'linked_libraries': libraries}
     args = ['-I', '-B', '/source/scripts/qualify_ssh.py', '_worker', json.dumps(expected, separators=(',', ':'))]
+    diagnostics = controller.diagnostics
     with controller.container(runtime_options(project), image, args) as identifier:
-        verify_container(controller, identifier, project)
-        status, transcript, capped = controller.capture('start', '--attach', identifier, timeout=315)
-    # Runtime output is never forwarded verbatim. Only independently validated case evidence is rendered.
-    require(not capped, 'fixture-evidence-too-large')
-    render_protocol_report(transcript, status, project)
+        with diagnostics.stage('fixture-isolation'):
+            verify_container(controller, identifier, project)
+        diagnostics.record('protocol-execution', 'started')
+        try:
+            status, transcript, capped = controller.capture('start', '--attach', identifier, timeout=315)
+            if capped:
+                command_result('fixture-evidence-too-large', status, capped)
+        except (Exception, KeyboardInterrupt) as error:
+            diagnostics.failure('protocol-execution', error)
+            raise
+        if status == 0:
+            diagnostics.record('protocol-execution', 'passed')
+        else:
+            diagnostics.record('protocol-execution', 'failed', classification='fixture-process-exit',
+                               category='subprocess-exit', exit_status=status, truncated=False)
+        # Preserve a receipt failure even if container cleanup also fails.
+        with diagnostics.stage('mandatory-receipt'):
+            render_protocol_report(transcript, status, project, diagnostics=diagnostics)
 
 
-def operation(action, root, commit):
-    native_preflight()
-    origin = source_view(commit)
-    origin_id = observed_identity(origin)
-    require(SAFE_ROOT.fullmatch(str(root)) is not None and not root.is_symlink() and root.is_dir()
-            and root.stat().st_uid == os.getuid() and stat.S_IMODE(root.stat().st_mode) == 0o700, 'private-workspace')
-    controller = Controller(root)
-    controller.server()
-    with tempfile.TemporaryDirectory(prefix='source-', dir=root) as scratch:
-        project = Path(scratch) / 'projection'
-        project_id = freeze(project, origin[1])
-        lock = parse_lock((project / LOCK).read_bytes())
+def operation(action, root, commit, diagnostics):
+    with diagnostics.stage('native-controller'):
+        native_preflight()
+    with diagnostics.stage('source-observation'):
+        origin = source_view(commit)
+        origin_id = observed_identity(origin)
+    with diagnostics.stage('private-workspace'):
+        require(SAFE_ROOT.fullmatch(str(root)) is not None and not root.is_symlink() and root.is_dir()
+                and root.stat().st_uid == os.getuid() and stat.S_IMODE(root.stat().st_mode) == 0o700, 'private-workspace')
+    with diagnostics.stage('docker-preflight'):
+        controller = Controller(root, diagnostics)
+        controller.server()
+    with contextlib.ExitStack() as stack:
+        with diagnostics.stage('frozen-projection'):
+            scratch = stack.enter_context(diagnostics.temporary_directory(prefix='source-', dir=root))
+            project = scratch / 'projection'
+            project_id = freeze(project, origin[1])
+        with diagnostics.stage('dependency-lock'):
+            lock = parse_lock((project / LOCK).read_bytes())
         receipt = root / 'acquisition.json'
         evidence = {'commit': commit, 'source': origin_id, 'projection': project_id}
         if action == 'acquire':
-            require(not receipt.exists(), 'acquisition-receipt-exists')
-            pull_public_image()
-            base = controller.base_image()
-            download_bundle(controller, base, lock)
-            verify_archive_signatures(controller, base)
-            verify_metadata(root / 'bundle', lock)
+            with diagnostics.stage('acquisition-receipt'):
+                require(not receipt.exists(), 'acquisition-receipt-exists')
+            with diagnostics.stage('registry-image-pull'):
+                pull_public_image()
         else:
-            require(not receipt.is_symlink() and rd1_tools.load_json(receipt.read_bytes()) == evidence, 'source-acquisition-drift')
+            with diagnostics.stage('acquisition-receipt'):
+                require(not receipt.is_symlink() and rd1_tools.load_json(receipt.read_bytes()) == evidence,
+                        'source-acquisition-drift')
+        with diagnostics.stage('base-image-identity'):
             base = controller.base_image()
-            verify_bundle(root / 'bundle', lock)
-            verify_archive_signatures(controller, base)
-            verify_metadata(root / 'bundle', lock)
-            with fixture_image(controller, base) as image:
-                packages, executables = installed_inventory(controller, image)
-                require(packages == lock['installed'], 'installed-closure-drift')
-                require(executables == lock['executables'], 'installed-executable-drift')
-                for name, digest in sorted(executables.items()):
-                    print(f'executable {name} sha256={digest}', flush=True)
-                run_fixture(controller, project, project_id, image, packages, executables, lock['linked_libraries'])
-        verify_projection(project, project_id)
-        require(source_view(commit) == origin, 'source-changed-during-qualification')
         if action == 'acquire':
-            with receipt.open('x', encoding='ascii') as handle:
-                json.dump(evidence, handle, sort_keys=True)
-        print(f'RD9a {action} source={origin_id} projection={project_id} image={IMAGE["manifest"]}', flush=True)
+            download_bundle(controller, base, lock)
+        else:
+            with diagnostics.stage('artifact-identity'):
+                verify_bundle(root / 'bundle', lock)
+        with diagnostics.stage('archive-signature'):
+            verify_archive_signatures(controller, base)
+        with diagnostics.stage('signed-package-metadata'):
+            verify_metadata(root / 'bundle', lock)
+        if action == 'qualify':
+            with fixture_image(controller, base) as image:
+                packages, executables = installed_inventory(controller, image, lock)
+                run_fixture(controller, project, project_id, image, packages, executables, lock['linked_libraries'])
+        with diagnostics.stage('source-reconciliation'):
+            verify_projection(project, project_id)
+            require(source_view(commit) == origin, 'source-changed-during-qualification')
+        if action == 'acquire':
+            with diagnostics.stage('acquisition-receipt'):
+                with receipt.open('x', encoding='ascii') as handle:
+                    json.dump(evidence, handle, sort_keys=True)
+    print(f'RD9a {action} source={origin_id} projection={project_id} image={IMAGE["manifest"]}', flush=True)
+
+
+class DiagnosticArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise QualificationError('invalid-command-line')
 
 
 def main():
@@ -853,30 +1346,31 @@ def main():
             expected = rd1_tools.load_json(sys.argv[2])
             verify_projection(ROOT, expected['source_sha256'])
             return run_protocol(ROOT, expected)
-        except (QualificationError, OSError, ValueError, rd1_tools.ToolError, KeyError, TypeError):
+        except Exception:
             print('RD9a disposable worker identity or boundary failure', flush=True)
             return 1
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('acquire', 'qualify'))
-    parser.add_argument('--root', required=True, type=Path)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument('--commit')
-    source.add_argument('--candidate', action='store_true')
-    arguments = parser.parse_args()
+    operation_name = sys.argv[1] if len(sys.argv) > 1 else 'unknown'
+    diagnostics = StageDiagnostics(operation_name)
     try:
-        operation(arguments.action, arguments.root, arguments.commit)
-    except NativeUnavailable as error:
-        print(f'RD9a native qualification PENDING ({error})', file=sys.stderr)
-        return 2
+        parser = DiagnosticArgumentParser(description=__doc__)
+        parser.add_argument('action', choices=('acquire', 'qualify'))
+        parser.add_argument('--root', required=True, type=Path)
+        source = parser.add_mutually_exclusive_group(required=True)
+        source.add_argument('--commit')
+        source.add_argument('--candidate', action='store_true')
+        arguments = parser.parse_args()
     except QualificationError as error:
-        print(f'RD9a {arguments.action} failed ({error})', file=sys.stderr)
+        diagnostics.failure('command-line', error)
         return 1
-    except (OSError, ValueError, KeyError, TypeError, rd1_tools.ToolError, check_secrets.CheckError,
-            subprocess.TimeoutExpired, http.client.HTTPException):
-        print(f'RD9a {arguments.action} failed (unverified-input-or-runtime)', file=sys.stderr)
+    try:
+        operation(arguments.action, arguments.root, arguments.commit, diagnostics)
+    except NativeUnavailable as error:
+        diagnostics.failure('native-controller', error)
+        return 2
+    except (Exception, KeyboardInterrupt) as error:
+        diagnostics.failure('operation', error)
         return 1
     return 0
-
 
 
 # Runtime qualification. Every address, account and credential below belongs to the
@@ -1863,9 +2357,28 @@ def run_protocol(source, expected):
     import shutil
     import validate
 
+    cleanup_failed = False
+
+    def remove_runtime_directory(path):
+        nonlocal cleanup_failed
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            cleanup_failed = True
+
+    def finish(receipt, status):
+        if cleanup_failed:
+            receipt = {'worker_cleanup_failed': True, 'receipt': receipt}
+            status = status or 1
+        print(json.dumps(receipt, separators=(',', ':')), flush=True)
+        return status
+
     try:
         _check_worker(source, expected)
-        libraries = linked_runtime_libraries(source, expected['executables'])
+        try:
+            libraries = linked_runtime_libraries(source, expected['executables'])
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ProtocolFailure('runtime-library-identity') from error
         _protocol_require(libraries == expected['linked_libraries'], 'runtime-library-identity')
         _protocol_require(not _sshd_processes(), 'runtime-preexisting-ssh-daemon')
         _protocol_require(pwd.getpwnam(_LOGIN).pw_uid == _LOGIN_UID and pwd.getpwnam(_CLIENT).pw_uid == _CLIENT_UID,
@@ -1874,7 +2387,7 @@ def run_protocol(source, expected):
             for path, uid, mode in ((Path('/run/sshd'), 0, 0o755), (Path('/run/rd9a-home'), _LOGIN_UID, 0o700),
                                     (Path('/run/rd9a-client'), _CLIENT_UID, 0o700)):
                 path.mkdir(mode=mode)
-                stack.callback(shutil.rmtree, path)
+                stack.callback(remove_runtime_directory, path)
                 os.chown(path, uid, uid)
             ProtocolCases.source = source
             ProtocolCases.expected = expected
@@ -1894,19 +2407,15 @@ def run_protocol(source, expected):
                 signal.alarm(0)
                 signal.signal(signal.SIGALRM, previous)
             _, _, passed = validate.evaluate_test_report(json.dumps(report), PROTOCOL_IDS)
-            print(json.dumps({'cases': report, 'events': ProtocolCases.events,
-                              'observations': ProtocolCases.observations, 'linked_libraries': libraries},
-                             separators=(',', ':')), flush=True)
-            return 0 if passed else 1
+        return finish({'cases': report, 'events': ProtocolCases.events,
+                       'observations': ProtocolCases.observations, 'linked_libraries': libraries}, 0 if passed else 1)
     except ProtocolFailure as error:
-        print(json.dumps({'preflight': str(error)}), flush=True)
-        return 2
+        return finish({'preflight': str(error)}, 2)
     except _ProtocolDeadline:
-        print(json.dumps({'preflight': 'protocol-suite-deadline'}), flush=True)
-        return 2
+        return finish({'preflight': 'protocol-suite-deadline'}, 2)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        print(json.dumps({'preflight': 'runtime-prerequisite'}), flush=True)
-        return 2
+        return finish({'preflight': 'runtime-prerequisite'}, 2)
+
 
 
 if __name__ == '__main__':

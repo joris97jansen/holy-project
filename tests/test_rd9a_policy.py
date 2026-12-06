@@ -1,14 +1,18 @@
 """Portable checks for the RD9a policy, source, and qualification contracts."""
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import copy
+import errno
 import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -18,6 +22,54 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import rd1_tools as tools
 import ssh_policy as ssh
 import validate as validation
+
+
+_DIAGNOSTIC_CANARY = 'synthetic-private-diagnostic-marker'
+
+
+class _FragmentedResponse(io.RawIOBase):
+    """The synthetic response can split at any socket read boundary."""
+
+    def __init__(self, data, fragment_size):
+        super().__init__()
+        self.data = memoryview(data)
+        self.fragment_size = fragment_size
+        self.on_eof = None
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        size = min(len(self.data), len(buffer), self.fragment_size)
+        if size:
+            buffer[:size] = self.data[:size]
+            self.data = self.data[size:]
+        elif self.on_eof is not None:
+            callback, self.on_eof = self.on_eof, None
+            callback()
+        return size
+
+
+class _ResponseSocket:
+    def __init__(self, data, fragment_size):
+        self.raw = _FragmentedResponse(data, fragment_size)
+        self.reader = io.BufferedReader(self.raw)
+        self.request = bytearray()
+        self.closed = False
+        self.interrupted = False
+
+    def makefile(self, mode):
+        assert mode == 'rb'
+        return self.reader
+
+    def sendall(self, data):
+        self.request.extend(data)
+
+    def shutdown(self, _how):
+        self.interrupted = True
+
+    def close(self):
+        self.closed = True
 
 
 class PolicyCases(unittest.TestCase):
@@ -194,12 +246,263 @@ class PolicyCases(unittest.TestCase):
             with self.assertRaises(tools.ToolError):
                 validation.check_ssh_workflow(yaml.safe_dump(candidate, sort_keys=False).encode())
 
+    def diagnostic_failure(self, qualification, operation, scenario=None, *, root='/tmp/rd9a-fixture', exit_status=1):
+        output = io.StringIO()
+        errors = io.StringIO()
+        execute = (patch.object(qualification, 'operation', side_effect=lambda *args: scenario(args[-1]))
+                   if scenario is not None else nullcontext())
+        with (patch.object(sys, 'argv', ['qualify_ssh.py', operation, '--root', root, '--candidate']), execute,
+              redirect_stdout(output), redirect_stderr(errors)):
+            self.assertEqual(exit_status, qualification.main())
+        rendered = output.getvalue() + errors.getvalue()
+        self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
+        records = []
+        for line in rendered.splitlines():
+            self.assertLessEqual(len(line), 400)
+            self.assertTrue(line.startswith('RD9a diagnostic '), 'unexpected diagnostic output')
+            record = json.loads(line.removeprefix('RD9a diagnostic '))
+            self.assertEqual(operation, record['operation'])
+            self.assertLessEqual(set(record), {'operation', 'stage', 'status', 'classification', 'category',
+                                              'exit_status', 'http_status', 'errno', 'truncated',
+                                              'artifact_ordinal'})
+            records.append(record)
+        self.assertTrue(records)
+        self.assertTrue(any(record['status'] in {'failed', 'pending'} for record in records))
+        return records
+
+    def failed_stage(self, records, name, **details):
+        found = [record for record in records if record['stage'] == name and record['status'] == 'failed']
+        self.assertEqual(1, len(found), f'expected one failing record for {name}')
+        for key, value in details.items():
+            self.assertEqual(value, found[0][key], f'{name}: unexpected {key}')
+        self.assertFalse(any(record['stage'] == name and record['status'] == 'passed' for record in records))
+        return found[0]
+
+    def check_acquisition_diagnostics(self, qualification):
+        projection = {name: SimpleNamespace(mode='100644', data=b'synthetic public file')
+                      for name in qualification.PROJECTION}
+        projection[qualification.LOCK].data = b'{"synthetic": "' + _DIAGNOSTIC_CANARY.encode()
+        with (tempfile.TemporaryDirectory() as root, patch.object(qualification, 'SAFE_ROOT'),
+              patch.object(qualification, 'native_preflight'), patch.object(qualification, 'Controller'),
+              patch.object(qualification, 'source_view', return_value=({}, projection)),
+              patch.object(qualification, 'pull_public_image') as pull):
+            records = self.diagnostic_failure(qualification, 'acquire', root=root)
+            self.failed_stage(records, 'dependency-lock', category='invalid-data')
+            pull.assert_not_called()
+            self.assertFalse((Path(root) / 'acquisition.json').exists())
+
+        with patch.object(qualification, '_LocalEngine') as constructor:
+            engine = constructor.return_value
+            engine.connect.side_effect = ConnectionRefusedError(errno.ECONNREFUSED, _DIAGNOSTIC_CANARY)
+
+            def pull(diagnostics):
+                with diagnostics.stage('registry-image-pull'):
+                    qualification.pull_public_image()
+
+            records = self.diagnostic_failure(qualification, 'acquire', pull)
+            self.failed_stage(records, 'registry-image-pull', category='http-connection-error',
+                              errno=errno.ECONNREFUSED)
+            engine.close.assert_called_once()
+            engine.getresponse.assert_not_called()
+
+        def fail_archive(diagnostics):
+            controller = Mock(root=Path('/tmp/rd9a-fixture'))
+            controller.container.return_value = nullcontext('0' * 64)
+            controller.checked.return_value = _DIAGNOSTIC_CANARY.encode()
+            with diagnostics.stage('archive-signature'):
+                qualification.verify_archive_signatures(controller, qualification.IMAGE['configuration'])
+
+        self.failed_stage(self.diagnostic_failure(qualification, 'acquire', fail_archive),
+                          'archive-signature', classification='archive-signer')
+
+    def check_worker_diagnostics(self, qualification):
+        completed_checks = b'acquisition-worker-initialized\nacquisition-worker-isolation-checked\n'
+        trusted_failure = completed_checks + b'acquisition-worker-failed artifact-download 1 17\n'
+        for receipt, status, valid in ((trusted_failure, 17, True),
+                                       (trusted_failure + _DIAGNOSTIC_CANARY.encode(), 17, False),
+                                       (completed_checks + b'acquisition-worker-failed artifact-download 4 17\n',
+                                        17, False),
+                                       (trusted_failure, 0, False)):
+            def failed_worker(diagnostics):
+                with diagnostics.stage('acquisition-worker-execution'):
+                    qualification.check_acquisition_worker(receipt, status, False, 3, diagnostics)
+
+            with self.subTest(valid_receipt=valid, status=status):
+                records = self.diagnostic_failure(qualification, 'acquire', failed_worker)
+                details = ({'category': 'subprocess-exit', 'exit_status': 17} if status else
+                           {'classification': 'acquisition-worker-receipt'})
+                self.failed_stage(records, 'acquisition-worker-execution', **details)
+                stage = 'acquisition-worker-artifact-download'
+                if valid:
+                    self.failed_stage(records, stage, artifact_ordinal=1, exit_status=17)
+                else:
+                    self.assertFalse(any(record['stage'] == stage for record in records))
+
+    @contextmanager
+    def docker_response(self, qualification, wire, *, fragment_size=8192, expire=False):
+        # Exercise HTTPConnection and HTTPResponse unchanged, including their buffered
+        # reads, without opening a socket in the network-denied portable suite.
+        stream = _ResponseSocket(wire, fragment_size)
+        timer = Mock()
+
+        def connect(engine):
+            engine.sock = stream
+
+        def timer_for(seconds, callback):
+            self.assertEqual(180, qualification.REGISTRY_PULL_SECONDS)
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 180)
+            # Imitate a timer callback that was already queued as cancellation began.
+            timer.cancel.side_effect = callback
+            if expire:
+                stream.raw.on_eof = callback
+            return timer
+
+        with (patch.object(qualification._LocalEngine, 'connect', connect),
+              patch.object(qualification.threading, 'Timer', side_effect=timer_for)):
+            yield stream
+        timer.start.assert_called_once()
+        timer.cancel.assert_called_once()
+        timer.join.assert_called_once()
+        self.assertTrue(stream.closed)
+        self.assertTrue(stream.reader.closed)
+        self.assertEqual(expire, stream.interrupted)
+        endpoint, headers = qualification.anonymous_registry_request()
+        self.assertTrue(stream.request.startswith(f'POST {endpoint} HTTP/1.1\r\n'.encode('ascii')))
+        for name, value in headers.items():
+            self.assertIn(f'{name}: {value}\r\n'.encode('ascii'), stream.request)
+
+    def check_docker_pull_completion(self, qualification):
+        def message(status):
+            return json.dumps({'status': status}).encode('ascii') + b'\r\n'
+
+        def http(body, headers=None, status=b'200 OK'):
+            if headers is None:
+                headers = f'Content-Length: {len(body)}\r\n'.encode('ascii')
+            return b'HTTP/1.1 ' + status + b'\r\n' + headers + b'\r\n' + body
+
+        def chunk(data):
+            return f'{len(data):x}\r\n'.encode('ascii') + data + b'\r\n'
+
+        def chunked(data):
+            return http(data, b'Transfer-Encoding: chunked\r\n')
+
+        manifest = qualification.IMAGE['manifest']
+        reference = f'ubuntu@{manifest}'
+        digest = message(f'Digest: {manifest}')
+        download = message(f'Status: Downloaded newer image for {reference}')
+        cached = message(f'Status: Image is up to date for {reference}')
+        progress = message('Pulling') + message('Downloading')
+        complete = progress + digest + download
+        error = json.dumps({'errorDetail': {'message': _DIAGNOSTIC_CANARY}}).encode('ascii') + b'\r\n'
+        size = f'Content-Length: {len(complete)}\r\n'.encode('ascii')
+        fragmented = chunked(chunk(complete[:13]) + chunk(complete[13:49]) + chunk(complete[49:]) + b'0\r\n\r\n')
+        cases = (
+            ('malformed HTTP status', http(complete, status=b'not-a-status'), 'registry-invalid-http-framing'),
+            ('short content length after progress', http(progress, size), 'registry-premature-eof'),
+            ('short content length after success evidence',
+             http(complete, f'Content-Length: {len(complete) + 1}\r\n'.encode('ascii')), 'registry-premature-eof'),
+            ('short chunk contents after progress', chunked(chunk(progress) + b'100\r\n' + digest),
+             'registry-incomplete-chunked-response'),
+            ('missing zero chunk', chunked(chunk(complete)), 'registry-incomplete-chunked-response'),
+            ('missing trailer terminator', chunked(chunk(complete) + b'0\r\n'), 'registry-incomplete-chunked-response'),
+            ('malformed chunk size', chunked(chunk(progress) + b'nope\r\n'), 'registry-invalid-http-framing'),
+            ('malformed chunk delimiter', chunked(chunk(complete)[:-2] + b'xx0\r\n\r\n'),
+             'registry-invalid-http-framing'),
+            ('conflicting length and coding', http(chunk(complete) + b'0\r\n\r\n',
+                                                  size + b'Transfer-Encoding: chunked\r\n'),
+             'registry-invalid-http-framing'),
+            ('duplicate content-length', http(complete, size * 2), 'registry-invalid-http-framing'),
+            ('invalid content-length', http(complete, b'Content-Length: +9\r\n'), 'registry-invalid-http-framing'),
+            ('ambiguous transfer coding', http(complete, b'Transfer-Encoding: gzip, chunked\r\n'),
+             'registry-invalid-http-framing'),
+            ('eof framing', http(complete, b'Connection: close\r\n'), 'registry-invalid-http-framing'),
+            ('malformed trailer', chunked(chunk(complete) + b'0\r\nnon-field\r\n\r\n'),
+             'registry-invalid-http-framing'),
+            ('missing trailer terminator after a trailer field', chunked(chunk(complete) + b'0\r\nX-Probe: ok\r\n'),
+             'registry-incomplete-chunked-response'),
+            ('progress only', http(progress), 'registry-missing-operation-completion'),
+            ('only digest', http(progress + digest), 'registry-missing-operation-completion'),
+            ('status before digest', http(progress + download + digest), 'registry-completion-identity'),
+            ('incorrect reference', http(progress + digest + message(f'Status: Image is up to date for other@{manifest}')),
+             'registry-completion-identity'),
+            ('incorrect digest', http(progress + message('Digest: sha256:' + '0' * 64) + download),
+             'registry-completion-identity'),
+            ('Docker error after progress', http(progress + error), 'registry-docker-error'),
+            ('Docker error after success evidence',
+             http(complete + json.dumps({'error': _DIAGNOSTIC_CANARY}).encode('ascii') + b'\r\n'),
+             'registry-docker-error'),
+            ('invalid JSON', http(progress + b'{"private":"' + _DIAGNOSTIC_CANARY.encode('ascii') + b'\r\n'),
+             'registry-invalid-docker-message'),
+            ('oversized response framing', http(complete,
+                                                f'Content-Length: {qualification.REGISTRY_MAX_BODY + 1}\r\n'.encode('ascii')),
+             'registry-response-oversize'),
+            ('oversized record', http(message('x' * 16385)), 'registry-response-oversize'),
+            ('excessive message count', http(message('Pulling') * 4097 + digest + download), 'registry-response-oversize'),
+            ('deadline during trailer', chunked(chunk(complete) + b'0\r\n'), 'registry-deadline-expired'),
+        )
+        projection = {name: SimpleNamespace(mode='100644', data=(ROOT / name).read_bytes())
+                      for name in qualification.PROJECTION}
+        image = qualification.IMAGE
+        inspection = {'RepoDigests': [image['repository'] + '@' + manifest], 'Id': image['configuration'],
+                      'Os': 'linux', 'Architecture': 'amd64', 'RootFS': {'Layers': [image['diff_id']]},
+                      'Config': {'Env': qualification.BASE_ENV}}
+        with (tempfile.TemporaryDirectory() as folder, patch.object(qualification, 'SAFE_ROOT'),
+              patch.object(qualification, 'native_preflight'), patch.object(qualification.Controller, 'server'),
+              patch.object(qualification.Controller, 'object', return_value=inspection) as inspect,
+              patch.object(qualification, 'source_view', return_value=({}, projection)),
+              patch.object(qualification, 'download_bundle') as acquire,
+              patch.object(qualification, 'verify_archive_signatures'), patch.object(qualification, 'verify_metadata')):
+            receipt = Path(folder) / 'acquisition.json'
+            for label, wire, classification in cases:
+                with (self.subTest(response=label),
+                      self.docker_response(qualification, wire, expire=label == 'deadline during trailer')):
+                    records = self.diagnostic_failure(qualification, 'acquire', root=folder)
+                    self.failed_stage(records, 'registry-image-pull', classification=classification)
+                    self.assertFalse(receipt.exists())
+                    # Even a correctly cached image must not rescue a failed pull.
+                    inspect.assert_not_called()
+                    acquire.assert_not_called()
+            with self.docker_response(qualification, http(error, status=b'503 Service Unavailable')):
+                records = self.diagnostic_failure(qualification, 'acquire', root=folder)
+                self.failed_stage(records, 'registry-image-pull', category='http-status-error', http_status=503)
+                self.assertFalse(receipt.exists())
+                inspect.assert_not_called()
+                acquire.assert_not_called()
+            for label, wire, fragment_size in (
+                ('complete content length', http(complete), 8192),
+                ('complete chunked with cached status and trailer',
+                 chunked(chunk(progress + digest + cached) + b'0\r\nX-Probe: ok\r\n\r\n'), 8192),
+                ('HTTP read and chunk fragmentation', fragmented, 5),
+            ):
+                with (self.subTest(response=label), self.docker_response(qualification, wire, fragment_size=fragment_size),
+                      redirect_stdout(io.StringIO()), patch.object(sys, 'argv',
+                          ['qualify_ssh.py', 'acquire', '--root', folder, '--candidate'])):
+                    self.assertEqual(0, qualification.main())
+                inspect.assert_called_with('image', image['repository'] + '@' + manifest)
+                self.assertEqual({'commit', 'source', 'projection'}, set(json.loads(receipt.read_bytes())))
+                receipt.unlink()
+            inspect.reset_mock()
+            acquire.reset_mock()
+            inspect.return_value = inspection | {'Id': 'sha256:' + '0' * 64}
+            with self.docker_response(qualification, http(complete)):
+                records = self.diagnostic_failure(qualification, 'acquire', root=folder)
+                self.assertTrue(any(record['stage'] == 'registry-image-pull' and record['status'] == 'passed'
+                                    for record in records))
+                self.failed_stage(records, 'base-image-identity', classification='base-image-identity')
+                inspect.assert_called_once()
+                acquire.assert_not_called()
+                self.assertFalse(receipt.exists())
+
     def test_lock_identity(self):
         import qualify_ssh as qualification
 
         lock_path = ROOT / 'toolchain/rd9a-noble-amd64.lock.json'
         raw = lock_path.read_bytes()
         lock = qualification.parse_lock(raw)
+        self.check_acquisition_diagnostics(qualification)
+        self.check_docker_pull_completion(qualification)
+        self.check_worker_diagnostics(qualification)
         endpoint, headers = qualification.anonymous_registry_request()
         self.assertEqual(headers, {'X-Registry-Auth': 'e30=', 'Content-Length': '0'})
         self.assertEqual(endpoint, '/v1.48/images/create?fromImage=docker.io%2Flibrary%2Fubuntu%40'
@@ -261,6 +564,13 @@ class PolicyCases(unittest.TestCase):
             qualification.verify_bundle(bundle, synthetic)
             target = bundle / synthetic['metadata'][0]['name']
             target.write_bytes(b'changed' + fixture[7:])
+
+            def invalid_artifact(diagnostics):
+                with diagnostics.stage('artifact-identity'):
+                    qualification.verify_bundle(bundle, synthetic)
+
+            self.failed_stage(self.diagnostic_failure(qualification, 'acquire', invalid_artifact),
+                              'artifact-identity', classification='bundle-byte-identity')
             with self.assertRaises(RuntimeError):
                 qualification.verify_bundle(bundle, synthetic)
             target.unlink()
@@ -309,8 +619,65 @@ class PolicyCases(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(tools.ToolError):
                 self.server(authorized_keys_file=path)
 
+    def check_subprocess_diagnostics(self, qualification):
+        for outcome, category, details in (
+            ((17, _DIAGNOSTIC_CANARY.encode(), False), 'subprocess-exit',
+             {'exit_status': 17, 'truncated': False}),
+            (subprocess.TimeoutExpired([_DIAGNOSTIC_CANARY], 2, output=_DIAGNOSTIC_CANARY.encode(),
+                                       stderr=_DIAGNOSTIC_CANARY.encode()), 'subprocess-timeout', {}),
+            ((0, _DIAGNOSTIC_CANARY.encode(), True), 'subprocess-output-truncated', {'truncated': True}),
+        ):
+            def fail_command(diagnostics):
+                controller = object.__new__(qualification.Controller)
+                controller.diagnostics = diagnostics
+                if isinstance(outcome, Exception):
+                    controller.capture = Mock(side_effect=outcome)
+                else:
+                    controller.capture = Mock(return_value=outcome)
+                with diagnostics.stage('offline-package-installation'):
+                    controller.checked('offline-package-install', 'start', '--attach')
+
+            with self.subTest(category=category):
+                records = self.diagnostic_failure(qualification, 'qualify', fail_command)
+                self.failed_stage(records, 'offline-package-installation', category=category, **details)
+
+        def dual_failure(diagnostics):
+            controller = object.__new__(qualification.Controller)
+            controller.diagnostics = diagnostics
+            controller.checked = Mock(return_value=b'0' * 64)
+            controller.capture = Mock(side_effect=OSError(errno.EIO, _DIAGNOSTIC_CANARY))
+            with controller.container([], 'sha256:' + '0' * 64, [], create_stage='acquisition-container-creation'):
+                with diagnostics.stage('artifact-identity'):
+                    raise qualification.QualificationError(_DIAGNOSTIC_CANARY)
+
+        records = self.diagnostic_failure(qualification, 'acquire', dual_failure)
+        primary = self.failed_stage(records, 'artifact-identity', classification='verification-failed')
+        cleanup = self.failed_stage(records, 'cleanup', category='os-error', errno=errno.EIO)
+        self.assertLess(records.index(primary), records.index(cleanup))
+
+        def fixture_cleanup_failure(diagnostics):
+            receipt = {'worker_cleanup_failed': True, 'receipt': {'preflight': 'runtime-library-identity'}}
+            with diagnostics.stage('mandatory-receipt'):
+                qualification.render_protocol_report(json.dumps(receipt), 2, diagnostics=diagnostics)
+
+        records = self.diagnostic_failure(qualification, 'qualify', fixture_cleanup_failure)
+        self.failed_stage(records, 'cleanup', classification='fixture-runtime-cleanup')
+        self.failed_stage(records, 'linked-library-identity', classification='runtime-library-identity', exit_status=2)
+
+        def unsafe_details(diagnostics):
+            with diagnostics.stage('fixture-isolation'):
+                raise qualification.QualificationError(_DIAGNOSTIC_CANARY, category=_DIAGNOSTIC_CANARY,
+                                                       errno=2 ** 80, http_status=2 ** 80)
+
+        failure = self.failed_stage(self.diagnostic_failure(qualification, 'qualify', unsafe_details),
+                                    'fixture-isolation')
+        self.assertNotIn('errno', failure)
+        self.assertNotIn('http_status', failure)
+
     def test_rejection_and_receipt_accounting(self):
         import qualify_ssh as qualification
+
+        self.check_subprocess_diagnostics(qualification)
 
         refused = (b'debug1: Connection established.\n'
                    b'debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6p1\n'
