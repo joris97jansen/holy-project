@@ -494,6 +494,138 @@ class PolicyCases(unittest.TestCase):
                 acquire.assert_not_called()
                 self.assertFalse(receipt.exists())
 
+    def check_public_ca_inventory(self, qualification):
+        # Exercise the actual package inventory, integrity and file checks with
+        # synthetic certificates. Only the fixture's lstat owner is virtualized:
+        # portable test users cannot create root-owned temporary files.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            approved = root / 'mozilla'
+            approved.mkdir()
+            outside = root / 'operator.crt'
+            outside.write_bytes(b'-----BEGIN CERTIFICATE-----\nT1VU\n-----END CERTIFICATE-----\n')
+            nested = approved / 'nested'
+            nested.mkdir()
+            (nested / 'ignored.crt').write_bytes(outside.read_bytes())
+            certificates = {
+                'ASCII_A.crt': b'-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n',
+                'NetLock_Arany_=Class_Gold=_Főtanúsítvány.crt':
+                    b'-----BEGIN CERTIFICATE-----\nQkJC\n-----END CERTIFICATE-----\n',
+                'Line\u2028Separator.crt': b'-----BEGIN CERTIFICATE-----\nQ0ND\n-----END CERTIFICATE-----\n',
+                'ASCII_Z.crt': b'-----BEGIN CERTIFICATE-----\nRERE\n-----END CERTIFICATE-----\n',
+            }
+            for name, certificate in certificates.items():
+                (approved / name).write_bytes(certificate)
+            controller = SimpleNamespace(environment={'LC_ALL': 'C'}, root=root)
+            original_lstat = Path.lstat
+
+            def invoke(inventory, *, verification=b'', verification_status=0, owners=None):
+                calls = []
+
+                def capture(command, environment, cwd, timeout):
+                    self.assertEqual(controller.environment, environment)
+                    self.assertEqual(root, cwd)
+                    self.assertEqual(15, timeout)
+                    calls.append(command)
+                    if command == ['/usr/bin/dpkg-query', '-L', 'ca-certificates']:
+                        return 0, inventory, False
+                    self.assertEqual(['/usr/bin/dpkg', '--verify', 'ca-certificates'], command)
+                    return verification_status, verification, False
+
+                def fixture_lstat(path):
+                    info = original_lstat(path)
+                    if path.parent == approved:
+                        owner = (owners or {}).get(path, 0)
+                        return SimpleNamespace(st_mode=info.st_mode, st_uid=owner, st_size=info.st_size)
+                    return info
+
+                with (patch.object(qualification, 'PUBLIC_CA_DIRECTORY', approved),
+                      patch.object(qualification.validate, 'capture_command', side_effect=capture),
+                      patch.object(Path, 'lstat', fixture_lstat)):
+                    result = qualification.public_ca_bundle(controller)
+                return result, calls
+
+            names = list(certificates)
+            listed = [str(approved / name) for name in reversed(names)]
+            listed += [str(outside), str(nested / 'ignored.crt'), str(root), str(approved)]
+            complete = ('\n'.join(listed) + '\n').encode('utf-8')
+            bundle, calls = invoke(complete)
+            self.assertEqual(b''.join(certificates[name] for name in sorted(names)), bundle)
+            self.assertEqual([['/usr/bin/dpkg-query', '-L', 'ca-certificates'],
+                              ['/usr/bin/dpkg', '--verify', 'ca-certificates']], calls)
+            ascii_only = (str(approved / 'ASCII_A.crt') + '\n').encode('ascii')
+            self.assertEqual(certificates['ASCII_A.crt'], invoke(ascii_only)[0])
+
+            def rejected(inventory, reason, *, category='invalid-data', verification=b'',
+                         verification_status=0, owners=None):
+                output = io.StringIO()
+                diagnostics = qualification.StageDiagnostics('acquire')
+                with (redirect_stdout(output), self.assertRaises(qualification.QualificationError)):
+                    with diagnostics.stage('public-ca'):
+                        invoke(inventory, verification=verification, verification_status=verification_status,
+                               owners=owners)
+                rendered = output.getvalue()
+                self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
+                self.assertNotIn(str(approved), rendered)
+                rows = [json.loads(line.removeprefix('RD9a diagnostic ')) for line in rendered.splitlines()]
+                self.assertEqual(['started', 'failed'], [row['status'] for row in rows])
+                self.assertEqual(reason, rows[-1]['classification'])
+                self.assertEqual(category, rows[-1]['category'])
+
+            invalid = (
+                (complete + b'/' + _DIAGNOSTIC_CANARY.encode() + b'\xff.crt\n',
+                 'public-ca-inventory-encoding'),
+                (ascii_only + b'/tmp/embedded\x00nul.crt\n', 'public-ca-inventory'),
+                (ascii_only + b'/tmp/embedded\rreturn.crt\n', 'public-ca-inventory'),
+                (ascii_only + b'\n', 'public-ca-inventory'),
+                (ascii_only + b'relative.crt\n', 'public-ca-inventory'),
+                (ascii_only.rstrip(b'\n'), 'public-ca-inventory'),
+                (ascii_only + ascii_only, 'public-ca-inventory'),
+                ((str(outside) + '\n').encode('utf-8'), 'public-ca-inventory'),
+                ((str(approved) + '//ASCII_A.crt\n').encode('utf-8'), 'public-ca-inventory-encoding'),
+            )
+            for inventory, reason in invalid:
+                with self.subTest(inventory=hashlib.sha256(inventory).hexdigest()[:12]):
+                    rejected(inventory, reason, category='verification-error' if inventory in
+                             (ascii_only + ascii_only, (str(outside) + '\n').encode('utf-8'))
+                             else 'invalid-data')
+
+            non_ascii = (str(approved / 'NetLock_Arany_=Class_Gold=_Főtanúsítvány.crt') + '\n').encode('utf-8')
+            rejected(non_ascii, 'public-ca-package-integrity', category='verification-error',
+                     verification=non_ascii)
+            rejected(non_ascii, 'public-ca-package-integrity', category='subprocess-exit',
+                     verification_status=1, verification=non_ascii)
+
+            guard = (str(approved / 'ASCII_A.crt') + '\n').encode('ascii')
+            tested = approved / 'ASCII_A.crt'
+            original = tested.read_bytes()
+            for condition, expected in (
+                ('directory', 'public-ca-file'), ('symlink', 'public-ca-file'),
+                ('owner', 'public-ca-file'), ('writable', 'public-ca-file'),
+                ('empty', 'public-ca-file'), ('oversize', 'public-ca-file'),
+                ('invalid-pem', 'public-ca-pem'),
+            ):
+                with self.subTest(file_guard=condition):
+                    tested.unlink()
+                    owners = None
+                    if condition == 'directory':
+                        tested.mkdir()
+                    elif condition == 'symlink':
+                        tested.symlink_to(outside)
+                    else:
+                        tested.write_bytes(b'' if condition == 'empty' else
+                                           b'X' * 16384 if condition == 'oversize' else
+                                           b'not a PEM' if condition == 'invalid-pem' else original)
+                        tested.chmod(0o666 if condition == 'writable' else 0o600)
+                        if condition == 'owner':
+                            owners = {tested: 1000}
+                    rejected(guard, expected, category='verification-error', owners=owners)
+                    if condition == 'directory':
+                        tested.rmdir()
+                    else:
+                        tested.unlink()
+                    tested.write_bytes(original)
+
     def test_lock_identity(self):
         import qualify_ssh as qualification
 
@@ -502,6 +634,7 @@ class PolicyCases(unittest.TestCase):
         lock = qualification.parse_lock(raw)
         self.check_acquisition_diagnostics(qualification)
         self.check_docker_pull_completion(qualification)
+        self.check_public_ca_inventory(qualification)
         self.check_worker_diagnostics(qualification)
         endpoint, headers = qualification.anonymous_registry_request()
         self.assertEqual(headers, {'X-Registry-Auth': 'e30=', 'Content-Length': '0'})

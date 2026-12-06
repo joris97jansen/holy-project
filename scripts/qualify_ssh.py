@@ -126,7 +126,7 @@ public-image-acquisition registry-response-oversize registry-invalid-http-framin
 registry-premature-eof registry-incomplete-chunked-response registry-missing-operation-completion
 registry-completion-identity registry-docker-error registry-deadline-expired registry-invalid-docker-message
 base-image-identity
-public-ca-package-inventory public-ca-package-integrity public-ca-inventory public-ca-file public-ca-pem
+public-ca-package-inventory public-ca-package-integrity public-ca-inventory public-ca-inventory-encoding public-ca-file public-ca-pem
 acquisition-worker-user acquisition-worker-preparation acquisition-worker-initialization
 acquisition-worker-isolation acquisition-worker-mounts acquisition-worker-artifact-download
 acquisition-worker-artifact-size acquisition-worker-artifact-output acquisition-worker-receipt
@@ -632,8 +632,28 @@ def public_ca_bundle(controller):
     command = ['/usr/bin/dpkg-query', '-L', 'ca-certificates']
     status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
     command_result('public-ca-package-inventory', status, capped)
-    certificates = sorted(Path(line) for line in output.decode('ascii').splitlines()
-                          if Path(line).parent == PUBLIC_CA_DIRECTORY and line.endswith('.crt'))
+    try:
+        listing = output.decode('utf-8')
+    except UnicodeDecodeError:
+        raise QualificationError('public-ca-inventory-encoding', category='invalid-data') from None
+    if not listing.endswith('\n'):
+        raise QualificationError('public-ca-inventory', category='invalid-data')
+    records = listing[:-1].split('\n')
+    if not all(line.startswith('/') and not any(ord(char) < 32 or ord(char) == 127
+                                                 for char in line) for line in records):
+        raise QualificationError('public-ca-inventory', category='invalid-data')
+    certificates = []
+    for line in records:
+        path = Path(line)
+        if path.parent == PUBLIC_CA_DIRECTORY and line.endswith('.crt'):
+            try:
+                exact_bytes = os.fsencode(path) == line.encode('utf-8')
+            except UnicodeError:
+                exact_bytes = False
+            if not exact_bytes:
+                raise QualificationError('public-ca-inventory-encoding', category='invalid-data')
+            certificates.append(path)
+    certificates.sort()
     require(0 < len(certificates) < 300 and len(set(certificates)) == len(certificates), 'public-ca-inventory')
     command = ['/usr/bin/dpkg', '--verify', 'ca-certificates']
     status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
