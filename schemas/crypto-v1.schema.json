@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "holy-project cryptographic policy v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "policy_revision", "ssh"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "policy_revision": {"type": "integer", "minimum": 1},
+    "ssh": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kex", "host_key_algorithms", "user_key_algorithms", "ciphers"],
+      "properties": {
+        "kex": {"const": ["sntrup761x25519-sha512@openssh.com"]},
+        "host_key_algorithms": {"const": ["ssh-ed25519"]},
+        "user_key_algorithms": {"const": ["ssh-ed25519"]},
+        "ciphers": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {"enum": ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"]}
+        }
+      }
+    }
+  }
+}

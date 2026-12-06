@@ -33,14 +33,20 @@ WORKFLOW = '.github/workflows/validate.yml'
 CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
 ACQUIRE_BODY_SHA256 = 'fd09e2b60299db7c5ca930994014088266d8ec18b15d6ef7f4559622cef1754b'
 ISOLATED_BODY_SHA256 = 'f793b4871cb7e61790c240a3c54c3ee699ad22fd84240d5faae42fd8c410af7f'
+SSH_WORKFLOW = '.github/workflows/ssh-qualification.yml'
+SSH_ACQUIRE_BODY_SHA256 = '27003aa57c727c71d97651966d13c1b1b47a8320236b756062fca54ff1f3dc47'
+SSH_QUALIFY_BODY_SHA256 = '08a0eb6764a4448ed76ae004892e391ab21a75126ce883a691864add4cac5586'
 RUNBOOK = 'docs/runbooks/offline-validation.md'
 ANSIBLE_CFG = b'[defaults]\nhost_key_checking = True\nretry_files_enabled = False\ncollections_scan_sys_path = False\n'
-YAML_FILES = ('.pre-commit-config.yaml', '.yamllint', WORKFLOW, *GUARDS)
-INPUTS = (*YAML_FILES, 'bootstrap.sh', 'README.md', 'docs/rd1-migration.md', 'docs/runbooks/README.md', RUNBOOK,
+YAML_FILES = ('.pre-commit-config.yaml', '.yamllint', WORKFLOW, SSH_WORKFLOW, *GUARDS)
+INPUTS = (*YAML_FILES, 'bootstrap.sh', 'Makefile', 'README.md', 'docs/rd1-migration.md', 'docs/runbooks/README.md', RUNBOOK,
           'examples/desired.example.json', 'schemas/desired-v1.schema.json', 'toolchain/artifacts.json',
           'toolchain/requirements-controller.in', 'toolchain/requirements-controller-macos-arm64.lock',
           'toolchain/requirements-controller-linux-x86_64.lock', 'scripts/check_secrets.py', 'scripts/rd1_tools.py',
-          'scripts/validate.py', 'tests/test_rd1_validation.py', 'tests/test_secret_policy.py', 'tests/fixtures/ansible.cfg')
+          'scripts/validate.py', 'tests/test_rd1_validation.py', 'tests/test_secret_policy.py', 'tests/fixtures/ansible.cfg',
+          'policy/crypto-v1.json', 'schemas/crypto-v1.schema.json', 'docs/security-policy.md',
+          'docs/runbooks/ssh-qualification.md', 'scripts/ssh_policy.py', 'scripts/qualify_ssh.py',
+          'tests/test_rd9a_policy.py', 'toolchain/rd9a-noble-amd64.lock.json')
 
 
 def strict_yaml(raw):
@@ -121,6 +127,32 @@ def check_workflow(raw):
     ):
         tools.require(step.keys() == {'name', 'run'} and step['name'] == name and isinstance(step['run'], str) and
                       secrets.sha(step['run'].encode('utf-8')) == digest, 'unexpected workflow execution policy')
+
+
+def check_ssh_workflow(raw):
+    workflow = strict_yaml(raw)
+    tools.require(isinstance(workflow, dict) and set(workflow) == {'name', 'on', 'permissions', 'jobs'} and
+                  workflow['name'] == 'RD9a SSH qualification' and
+                  workflow['on'] == {'pull_request': None, 'push': {'branches': ['main']}} and
+                  workflow['permissions'] == {'contents': 'read'} and
+                  isinstance(workflow['jobs'], dict) and set(workflow['jobs']) == {'ssh'},
+                  'unsafe SSH workflow admission or permissions')
+    job = workflow['jobs']['ssh']
+    tools.require(isinstance(job, dict) and set(job) == {'runs-on', 'timeout-minutes', 'steps'} and
+                  job['runs-on'] == 'ubuntu-24.04' and type(job['timeout-minutes']) is int and
+                  job['timeout-minutes'] == 20 and isinstance(job['steps'], list) and len(job['steps']) == 3,
+                  'unexpected SSH workflow runner or job keys')
+    checkout, acquire, qualify = job['steps']
+    tools.require(checkout == {'name': 'Checkout tested commit', 'uses': CHECKOUT,
+                               'with': {'persist-credentials': False}} and
+                  checkout['with']['persist-credentials'] is False, 'unexpected SSH checkout action')
+    for step, name, digest in (
+        (acquire, 'Acquire locked SSH dependencies', SSH_ACQUIRE_BODY_SHA256),
+        (qualify, 'Qualify SSH in private loopback', SSH_QUALIFY_BODY_SHA256),
+    ):
+        tools.require(isinstance(step, dict) and set(step) == {'name', 'run'} and step['name'] == name and
+                      isinstance(step['run'], str) and secrets.sha(step['run'].encode('utf-8')) == digest,
+                      'unexpected SSH workflow execution policy')
 
 
 DIAGNOSTIC_LIMIT = 64 * 1024
@@ -236,6 +268,18 @@ test_secret_policy.SecretRules.test_modified_malformed_moved_missing_and_mode_ch
 test_secret_policy.SecretRules.test_recognized_key_and_tokens_outside_conventional_paths
 test_secret_policy.SecretRules.test_rejects_case_aliases_and_ambiguous_names
 test_secret_policy.SecretRules.test_vault_files_and_inline_ciphertext_are_not_generally_allowed
+test_rd9a_policy.PolicyCases.test_initial_policy
+test_rd9a_policy.PolicyCases.test_strict_json
+test_rd9a_policy.PolicyCases.test_schema_shape_and_version
+test_rd9a_policy.PolicyCases.test_authentication_invariants
+test_rd9a_policy.PolicyCases.test_singleton_hybrid_kex
+test_rd9a_policy.PolicyCases.test_cipher_and_signature_sets
+test_rd9a_policy.PolicyCases.test_no_verification_or_forwarding_overrides
+test_rd9a_policy.PolicyCases.test_policy_and_projection_identity
+test_rd9a_policy.PolicyCases.test_workflow_identity
+test_rd9a_policy.PolicyCases.test_lock_identity
+test_rd9a_policy.PolicyCases.test_renderers_and_typed_inputs
+test_rd9a_policy.PolicyCases.test_rejection_and_receipt_accounting
 '''.split())
 
 
@@ -472,7 +516,7 @@ def verify_tools(root, data):
     tools.require(installed == expected, 'installed wheel identities differ from the lock')
 
 
-def worker(tool_root, scratch, outside):
+def worker(tool_root, scratch, outside, apple_identity=None):
     from jsonschema.exceptions import SchemaError
     from yaml import YAMLError
 
@@ -487,6 +531,9 @@ def worker(tool_root, scratch, outside):
         check_bootstrap((ROOT / 'bootstrap.sh').read_bytes())
         tools.require((ROOT / 'tests/fixtures/ansible.cfg').read_bytes() == ANSIBLE_CFG, 'unexpected Ansible test config')
         check_workflow((ROOT / WORKFLOW).read_bytes())
+        check_ssh_workflow((ROOT / SSH_WORKFLOW).read_bytes())
+        import ssh_policy
+        ssh_policy.load_policy(ROOT)
         check_desired(tools.load_json((ROOT / 'schemas/desired-v1.schema.json').read_bytes()),
                       tools.load_json((ROOT / 'examples/desired.example.json').read_bytes()))
     except (YAMLError, SchemaError):
@@ -515,6 +562,93 @@ def worker(tool_root, scratch, outside):
     checked('bootstrap-help-refusal', ['/bin/sh', 'bootstrap.sh', '--help'], env, ROOT, 64, guard_message('bootstrap.sh'))
     verify_guard_execution(venv, env, scratch)
     run_mandatory_tests(env, scratch)
+    if sys.platform == 'darwin':
+        verify_apple_client(env, scratch, apple_identity)
+
+
+def apple_provenance(env, scratch):
+    # Floors reflect the Apple releases linked in the runbook. Review new release trains explicitly.
+    floors = {15: (15, 8, 3), 26: (26, 7, 3), 27: (27, 2, 1)}
+    status, output, capped = capture_command(['/usr/bin/sw_vers', '-productVersion'], env, scratch, 10)
+    version = output.strip()
+    tools.require(not capped and status == 0 and re.fullmatch(rb'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}', version),
+                  'cannot establish Apple maintenance version')
+    status, output, capped = capture_command(['/usr/bin/sw_vers', '-buildVersion'], env, scratch, 10)
+    build = output.strip()
+    tools.require(not capped and status == 0 and re.fullmatch(rb'[0-9]{2,3}[A-Z][0-9]{1,6}[a-z]?', build),
+                  'cannot establish Apple build identity')
+    architecture = os.uname().machine
+    tools.require(architecture == 'arm64', 'native Apple arm64 is required')
+    parts = tuple(map(int, version.split(b'.')))
+    parts += (0,) * (3 - len(parts))
+    maintained = parts[0] in floors and parts >= floors[parts[0]]
+    executable = Path('/usr/bin/ssh')
+    before = tools.digest(executable)
+    try:
+        status, _, capped = capture_command(
+            ['/usr/bin/codesign', '--verify', '--strict', '--all-architectures',
+             '-R=anchor apple and identifier "com.apple.ssh"', str(executable)], env, scratch, 10)
+        trusted = status == 0 and not capped and tools.digest(executable) == before
+    except subprocess.TimeoutExpired:
+        trusted = False
+    print('Apple SSH provenance: ' + json.dumps({
+        'product_version': version.decode('ascii'), 'build': build.decode('ascii'),
+        'architecture': architecture, 'executable_sha256': before,
+        'apple_signature_verified': trusted, 'maintenance_baseline_satisfied': maintained,
+    }, sort_keys=True), flush=True)
+    return before if maintained and trusted else None
+
+
+def verify_apple_client(env, scratch, accepted_identity=None):
+    import ssh_policy
+
+    executable = '/usr/bin/ssh'
+    policy = ssh_policy.load_policy(ROOT)
+    profile = ssh_policy.client_options(policy, platform='apple', alias='rd9a-fixture',
+                                        address='127.0.0.1', port=2222, user='rd9a-admin',
+                                        known_hosts=scratch / 'rd9a-known-hosts',
+                                        identity=scratch / 'rd9a-identity')
+    config = scratch / 'rd9a-ssh-config'
+    config.write_text(ssh_policy.render_client(profile), encoding='utf-8')
+    identity = tools.digest(Path(executable))
+    report = {
+        'openssh_version': None, 'executable_sha256': identity, 'observed_required_algorithms': {},
+        'capabilities': 'unavailable', 'effective_profile': 'unavailable',
+        'accepted_provenance_digest_matched': False,
+    }
+    try:
+        if accepted_identity is not None:
+            tools.require(accepted_identity == identity, 'Apple SSH executable changed after trust preflight')
+            report['accepted_provenance_digest_matched'] = True
+        report['capabilities'] = 'failed'
+        version_status, version_raw, version_capped = capture_command([executable, '-V'], env, scratch, 10)
+        version = version_raw.strip()
+        match = re.fullmatch(
+            rb'OpenSSH_([0-9]{1,3})\.([0-9]{1,3})(?:p[0-9]{1,3})?(?:, [A-Za-z0-9. +_-]{1,80})?', version)
+        if version_status == 0 and not version_capped and match is not None:
+            report['openssh_version'] = version.decode('ascii')
+        tools.require(report['openssh_version'] is not None and tuple(map(int, match.groups())) >= (9, 6),
+                      'Apple OpenSSH strict KEX support unverified')
+        for query, expected in (
+            ('kex', policy.kex),
+            ('key-sig', (*policy.host_key_algorithms, *policy.user_key_algorithms)),
+            ('cipher-auth', policy.ciphers),
+        ):
+            status, output, capped = capture_command([executable, '-Q', query], env, scratch, 10)
+            tools.require(not capped and status == 0, 'cannot observe Apple OpenSSH capabilities')
+            observed = sorted(set(expected).intersection(output.decode('ascii').splitlines()))
+            report['observed_required_algorithms'][query] = observed
+            tools.require(set(observed) == set(expected), 'missing Apple OpenSSH capability')
+        report['capabilities'] = 'passed'
+        report['effective_profile'] = 'failed'
+        status, output, capped = capture_command(
+            [executable, '-F', str(config), '-G', '-T', 'rd9a-fixture', '/usr/bin/true'], env, scratch, 10)
+        tools.require(status == 0 and not capped, 'cannot evaluate Apple SSH profile')
+        ssh_policy.verify_client_effective(output.decode('utf-8'), profile)
+        tools.require(tools.digest(Path(executable)) == identity, 'Apple SSH executable changed during capability check')
+        report['effective_profile'] = 'passed'
+    finally:
+        print('Apple SSH capability: ' + json.dumps(report, sort_keys=True), flush=True)
 
 
 def verify_guard_execution(venv, env, scratch):
@@ -586,6 +720,11 @@ def suite(tool_root, commit):
         if sys.platform == 'darwin':
             tools.require(not tool_root.is_relative_to(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()),
                           'Mac qualification tool root must be outside the protected home')
+            # The platform trust service is outside the IP-denied worker. Bind its observed executable
+            # identity to the capability check performed inside the worker.
+            apple_identity = apple_provenance(env, scratch)
+            if apple_identity:
+                command.extend(['--apple-identity', apple_identity])
             command[:0] = ['/usr/bin/sandbox-exec', '-p', mac_profile(scratch, project)]
         result = subprocess.run(command, env=env, cwd=project, check=False)
         if result.returncode:
@@ -593,6 +732,11 @@ def suite(tool_root, commit):
         tools.require(all((project / name).read_bytes() == files[name].data for name in INPUTS),
                       'validation inputs changed during execution')
         tools.require((index, files) == secrets.observe(ROOT, mode, commit), 'source changed during validation')
+        if sys.platform == 'darwin':
+            print('Apple SSH native acceptance: ' + json.dumps({
+                'status': 'passed' if apple_identity is not None else 'pending',
+                'reason': None if apple_identity is not None else 'maintenance-or-provenance-prerequisite',
+            }, sort_keys=True), flush=True)
 
 
 def main():
@@ -606,6 +750,7 @@ def main():
     inner = sub.add_parser('worker', help=argparse.SUPPRESS)
     for name in ('root', 'scratch', 'outside'):
         inner.add_argument('--' + name, required=True, type=Path)
+    inner.add_argument('--apple-identity')
     test_report = sub.add_parser('test-report', help=argparse.SUPPRESS)
     test_report.add_argument('--output', required=True, type=Path)
     sub.add_parser('ipc-probe', help=argparse.SUPPRESS)
@@ -619,7 +764,7 @@ def main():
             probe_multiprocessing()
             return 0
         else:
-            worker(args.root, args.scratch, args.outside)
+            worker(args.root, args.scratch, args.outside, args.apple_identity)
     except (tools.ToolError, secrets.CheckError) as error:
         print(f'RD1 validation failed: {error}', file=sys.stderr)
         return error.status if isinstance(error, secrets.CheckError) else 2

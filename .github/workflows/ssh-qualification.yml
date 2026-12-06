@@ -1,0 +1,33 @@
+---
+name: RD9a SSH qualification
+'on':
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  ssh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Acquire locked SSH dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          rd9a_root=$(mktemp -d /tmp/rd9a.XXXXXXXX)
+          trap 'rm -rf -- "$rd9a_root"' EXIT
+          /usr/bin/python3 -I -B scripts/qualify_ssh.py acquire --root "$rd9a_root" --commit "$GITHUB_SHA"
+          printf 'RD9A_ENV=%s\n' "$rd9a_root" >> "$GITHUB_ENV"
+          trap - EXIT
+      - name: Qualify SSH in private loopback
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          [[ "$RD9A_ENV" =~ ^/tmp/rd9a\.[a-zA-Z0-9]{8}$ ]]
+          trap 'rm -rf -- "$RD9A_ENV"' EXIT
+          /usr/bin/python3 -I -B scripts/qualify_ssh.py qualify --root "$RD9A_ENV" --commit "$GITHUB_SHA"

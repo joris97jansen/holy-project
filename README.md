@@ -6,6 +6,8 @@ An Ansible-managed foundation for a small, reproducible remote engineering host.
 
 RD1 provides **offline repository validation**. `local.yml`, `cloud.yml`, `server.yml` and `bootstrap.sh` refuse deployment. The old web-hosting tasks are retired from the current tree. Existing servers, firewalls, workloads and credentials are outside the repository migration.
 
+RD9a defines the [foundational cryptographic policy](docs/security-policy.md) for private administrative SSH, storage, key custody and recovery. The [SSH qualification runbook](docs/runbooks/ssh-qualification.md) describes the separate disposable Ubuntu lane and the native Apple client prerequisite. Live enforcement and recovery remain downstream acceptance gates.
+
 ### 1. Prepare a validation environment
 
 On a native arm64 Mac, start with Git and an available Python 3.12 or newer for the tooling helper. Use a short private directory outside the checkout and your home directory. The helper installs the exact locked controller separately from the bootstrap Python.
@@ -28,6 +30,10 @@ Acquisition downloads public, integrity-pinned artifacts. Installation uses the 
 ```
 
 The suite checks the staged tree, unstaged work and nonignored untracked candidates. The second command checks the complete effective Git index, as the pre-commit hook does. The suite requires isolated execution and reports an unavailable platform lane as incomplete. Native Linux x86-64 uses the GitHub-hosted Ubuntu qualification definition with an isolated, credential-free filesystem and network namespace.
+
+### Copy a candidate diff on macOS
+
+From the repository root, run `make cuc-diff` to copy a zero-context diff of unstaged tracked changes and nonignored untracked files. Staged-only changes are excluded. The command requires Bash, `pbcopy`, and the repository's supported `python3`. It uses the checkout’s usual index and repository configuration, outside inherited Git overrides and global config files. Repository Git filters cause refusal because they can change bytes after scanning. The RD1 candidate secret check must pass before copying. The scanner recognizes specific secret formats. Review the diff before sharing it.
 
 ### 3. Review boundaries before publication
 

@@ -1,0 +1,383 @@
+"""Portable checks for the RD9a policy, source, and qualification contracts."""
+
+from contextlib import redirect_stdout
+import copy
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import rd1_tools as tools
+import ssh_policy as ssh
+import validate as validation
+
+
+class PolicyCases(unittest.TestCase):
+    def setUp(self):
+        self.raw = (ROOT / ssh.POLICY_PATH).read_bytes()
+        self.schema = (ROOT / ssh.SCHEMA_PATH).read_bytes()
+        self.values = tools.load_json(self.raw)
+        self.policy = ssh.load_policy(ROOT)
+
+    def reject_value(self, value):
+        with self.assertRaises(tools.ToolError):
+            ssh.validate_policy(json.dumps(value).encode(), self.schema)
+
+    def reject_ssh_values(self, key, values):
+        for value in values:
+            with self.subTest(key=key, value=value):
+                modified = copy.deepcopy(self.values)
+                modified['ssh'][key] = value
+                self.reject_value(modified)
+
+    def client(self, **overrides):
+        fields = {'platform': 'apple', 'alias': 'holy-server', 'address': '127.0.0.1',
+                  'port': 2222, 'user': 'rd9a', 'known_hosts': '/tmp/rd9a/known_hosts', 'identity': '/tmp/rd9a/id'}
+        return ssh.client_options(self.policy, **(fields | overrides))
+
+    def server(self, **overrides):
+        fields = {'address': '127.0.0.1', 'port': 2222, 'group': 'rd9a',
+                  'host_key': '/tmp/rd9a/host', 'authorized_keys_file': '/tmp/rd9a/authorized/%u'}
+        return ssh.server_options(self.policy, **(fields | overrides))
+
+    def test_initial_policy(self):
+        policy = ssh.validate_policy(self.raw, self.schema)
+        self.assertEqual(self.policy, policy)
+        self.assertEqual(1, policy.revision)
+        self.assertEqual(('sntrup761x25519-sha512@openssh.com',), policy.kex)
+        self.assertEqual(('ssh-ed25519',), policy.host_key_algorithms)
+        self.assertEqual(('ssh-ed25519',), policy.user_key_algorithms)
+        self.assertEqual(('chacha20-poly1305@openssh.com', 'aes256-gcm@openssh.com'), policy.ciphers)
+
+    def test_strict_json(self):
+        for invalid in (b'{"schema_version":1,"schema_version":1}',
+                        b'{"ssh":{"ciphers":[],"ciphers":[]}}', b'{"policy_revision":NaN}',
+                        b'{"policy_revision":Infinity}', b'{"policy_revision":-Infinity}', b'{', b'\xff',
+                        self.raw.decode().encode('utf-16'), self.raw + b' ' * ssh.MAX_POLICY_BYTES):
+            with self.subTest(size=len(invalid)), self.assertRaises(tools.ToolError):
+                ssh.validate_policy(invalid, self.schema)
+        self.reject_value(self.values | {'unexpected': 'extra'})
+        self.reject_ssh_values('unexpected', ['extra'])
+
+    def test_schema_shape_and_version(self):
+        for key in ('schema_version', 'policy_revision', 'ssh'):
+            modified = copy.deepcopy(self.values)
+            del modified[key]
+            self.reject_value(modified)
+        for key in self.values['ssh']:
+            modified = copy.deepcopy(self.values)
+            del modified['ssh'][key]
+            self.reject_value(modified)
+        for key, values in (('schema_version', [0, 2, 1.0, True, '1']),
+                            ('policy_revision', [0, -1, 1.0, True, '1']), ('ssh', [None, []])):
+            for value in values:
+                self.reject_value(self.values | {key: value})
+        for reference in ('$ref', '$recursiveRef', '$dynamicRef'):
+            schema = tools.load_json(self.schema)
+            schema['properties']['ssh'][reference] = 'https://example.invalid/schema'
+            with self.assertRaisesRegex(tools.ToolError, 'schema reference forbidden'):
+                ssh.validate_policy(self.raw, json.dumps(schema).encode())
+
+    def test_authentication_invariants(self):
+        for key, values in {'authentication': ['password', 'publickey,keyboard-interactive'],
+                            'permit_root_login': [True], 'password_authentication': [True],
+                            'gssapi_authentication': [True], 'hostbased_authentication': [True]}.items():
+            self.reject_ssh_values(key, values)
+        client, server = self.client().options, self.server()
+        self.assertEqual('publickey', client['PreferredAuthentications'])
+        self.assertEqual('publickey', server['AuthenticationMethods'])
+        self.assertEqual('no', server['PermitRootLogin'])
+        for key in ('PasswordAuthentication', 'KbdInteractiveAuthentication',
+                    'HostbasedAuthentication', 'GSSAPIAuthentication'):
+            self.assertEqual('no', client[key])
+            self.assertEqual('no', server[key])
+
+    def test_singleton_hybrid_kex(self):
+        approved = self.policy.kex[0]
+        self.reject_ssh_values('kex', [[], ['curve25519-sha256'], [approved, 'curve25519-sha256'],
+                                      [approved, approved], ['sntrup761x25519-sha512'],
+                                      ['mlkem768x25519-sha256'], ['sntrup*'],
+                                      ['+' + approved], ['^' + approved], ['-' + approved], approved])
+
+    def test_cipher_and_signature_sets(self):
+        self.reject_ssh_values('ciphers', [['aes256-ctr', self.policy.ciphers[0]],
+                                          [self.policy.ciphers[0]] * 2, [self.policy.ciphers[0]],
+                                          [*self.policy.ciphers, 'aes128-gcm@openssh.com']])
+        for key in ('host_key_algorithms', 'user_key_algorithms'):
+            self.reject_ssh_values(key, [[], ['ssh-rsa'], ['rsa-sha2-512'], ['ecdsa-sha2-nistp256'],
+                                         ['ssh-ed25519-cert-v01@openssh.com'], ['ssh-ed25519', 'ssh-ed25519']])
+
+    def test_no_verification_or_forwarding_overrides(self):
+        for key, values in {'host_verification': ['accept-new', 'no'], 'update_host_keys': [True],
+                            'forwarding': ['agent', 'tcp'], 'compression': [True],
+                            'identity_agent': ['/tmp/socket']}.items():
+            self.reject_ssh_values(key, values)
+        for platform in ('apple', 'noble'):
+            profile = self.client(platform=platform)
+            expected = {'Host': profile.alias, **profile.options, 'RekeyLimit': '0 0',
+                        'SessionType': 'default', 'ForkAfterAuthentication': 'no'}
+            raw = ssh.render_server(expected)
+            ssh.verify_client_effective(raw, profile)
+            # Apple and Noble omit some explicit "none" options in their dumps.
+            absent = ('LocalCommand', 'RemoteCommand', 'UseKeychain')
+            ssh.verify_client_effective(
+                ssh.render_server({key: value for key, value in expected.items() if key not in absent}), profile)
+            for good, bad in (('StrictHostKeyChecking yes', 'StrictHostKeyChecking accept-new'),
+                              ('UpdateHostKeys no', 'UpdateHostKeys yes'), ('ControlPath none', 'ControlPath /tmp/socket'),
+                              ('IdentityAgent none', 'IdentityAgent /tmp/socket'), ('ProxyJump none', 'ProxyJump other'),
+                              ('CertificateFile none', 'CertificateFile /tmp/cert'),
+                              ('GlobalKnownHostsFile none', 'GlobalKnownHostsFile /tmp/alternate'),
+                              ('LocalCommand none', 'LocalCommand /usr/bin/false'),
+                              ('RemoteCommand none', 'RemoteCommand /usr/bin/false'),
+                              ('SessionType default', 'SessionType subsystem'),
+                              ('ForkAfterAuthentication no', 'ForkAfterAuthentication yes')):
+                with self.subTest(platform=platform, option=good), self.assertRaises(tools.ToolError):
+                    ssh.verify_client_effective(raw.replace(good, bad), profile)
+            for option in ('SendEnv LC_*', 'SendEnv none', 'SetEnv RD9A_PROBE=client',
+                           'IgnoreUnknown *', 'DynamicForward 9999'):
+                with self.subTest(platform=platform, option=option), self.assertRaises(tools.ToolError):
+                    ssh.verify_client_effective(raw + option + '\n', profile)
+
+    def test_policy_and_projection_identity(self):
+        import qualify_ssh as qualification
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for relative in qualification.PROJECTION:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / relative).read_bytes())
+            identity = qualification.projection_digest(root)
+            qualification.verify_projection(root, identity)
+            for relative in (ssh.POLICY_PATH, ssh.SCHEMA_PATH):
+                target = root / relative
+                original = target.read_bytes()
+                target.write_bytes(original + b' ')
+                with self.assertRaisesRegex(tools.ToolError, 'unreviewed SSH policy or schema identity'):
+                    ssh.load_policy(root)
+                with self.assertRaises(RuntimeError):
+                    qualification.verify_projection(root, identity)
+                target.write_bytes(original)
+            (root / 'extra').touch()
+            with self.assertRaises(RuntimeError):
+                qualification.verify_projection(root, identity)
+
+    def test_workflow_identity(self):
+        workflow_path = ROOT / '.github/workflows/ssh-qualification.yml'
+        raw = workflow_path.read_bytes()
+        validation.check_ssh_workflow(raw)
+        for original, replacement in ((b'pull_request:', b'pull_request_target:'),
+                                      (b'contents: read', b'contents: write'),
+                                      (b'contents: read', b'contents: read\n  id-token: write'),
+                                      (b'ubuntu-24.04', b'self-hosted'),
+                                      (b'persist-credentials: false', b'persist-credentials: true'),
+                                      (validation.CHECKOUT.encode(), b'actions/checkout@v7')):
+            changed = raw.replace(original, replacement, 1)
+            self.assertNotEqual(raw, changed)
+            with self.assertRaises(tools.ToolError):
+                validation.check_ssh_workflow(changed)
+        workflow = validation.strict_yaml(raw)
+        job, = workflow['jobs'].values()
+        for index in (1, 2):
+            candidate = copy.deepcopy(workflow)
+            changed_job, = candidate['jobs'].values()
+            self.assertIn('run', job['steps'][index])
+            changed_job['steps'][index]['run'] = 'true\n'
+            with self.assertRaises(tools.ToolError):
+                validation.check_ssh_workflow(yaml.safe_dump(candidate, sort_keys=False).encode())
+
+    def test_lock_identity(self):
+        import qualify_ssh as qualification
+
+        lock_path = ROOT / 'toolchain/rd9a-noble-amd64.lock.json'
+        raw = lock_path.read_bytes()
+        lock = qualification.parse_lock(raw)
+        endpoint, headers = qualification.anonymous_registry_request()
+        self.assertEqual(headers, {'X-Registry-Auth': 'e30=', 'Content-Length': '0'})
+        self.assertEqual(endpoint, '/v1.48/images/create?fromImage=docker.io%2Flibrary%2Fubuntu%40'
+                         + qualification.IMAGE['manifest'].replace(':', '%3A') + '&platform=linux%2Famd64')
+        registry = {'RegistryConfig': {'IndexConfigs': {'docker.io': {'Secure': True}},
+                                       'InsecureRegistryCIDRs': ['127.0.0.0/8', '::1/128'], 'Mirrors': []}}
+        qualification.verify_registry_config(registry)
+        unsafe_registries = (
+            {'HttpsProxy': 'http://synthetic-proxy.invalid'},
+            {'RegistryConfig': registry['RegistryConfig'] | {'Mirrors': ['https://mirror.invalid']}},
+            {'RegistryConfig': registry['RegistryConfig'] | {'InsecureRegistryCIDRs': ['192.0.2.0/24']}},
+            {'RegistryConfig': registry['RegistryConfig'] | {'IndexConfigs': {'docker.io': {'Secure': False}}}},
+        )
+        for override in unsafe_registries:
+            with self.assertRaisesRegex(RuntimeError, 'daemon-registry-trust'):
+                qualification.verify_registry_config(registry | override)
+        inventory = qualification.bundle_inventory(lock)
+        self.assertEqual(qualification.acquisition_plan(lock).splitlines(),
+                         [f"{name} {qualification.SNAPSHOT_URL}{source} {artifact['sha256']} {artifact['size']}"
+                          for name, (source, artifact) in sorted(inventory.items())])
+        inputs, output = Path('/tmp/fixture/input'), Path('/tmp/fixture/output')
+        options = qualification.acquisition_options(inputs, output, 1000, 1001)
+        self.assertEqual([options[index + 1] for index, option in enumerate(options) if option == '--mount'],
+                         ['type=bind,source=/tmp/fixture/input,target=/acquire-input,readonly',
+                          'type=bind,source=/tmp/fixture/output,target=/output'])
+        for option in ('--pull=never', '--cap-drop=ALL', '--read-only', '--security-opt=no-new-privileges'):
+            self.assertIn(option, options)
+        with self.assertRaisesRegex(RuntimeError, 'acquisition-worker-user'):
+            qualification.acquisition_options(inputs, output, 0, 1001)
+        for field in ('image', 'snapshot', 'metadata', 'packages', 'installed', 'executables', 'linked_libraries'):
+            missing = copy.deepcopy(lock)
+            del missing[field]
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                qualification.parse_lock(json.dumps(missing).encode())
+        changed = copy.deepcopy(lock)
+        changed['packages'][0]['sha256'] = 'not-a-digest'
+        with self.assertRaises(RuntimeError):
+            qualification.parse_lock(json.dumps(changed).encode())
+        changed = copy.deepcopy(lock)
+        changed['packages'].append(changed['packages'][0])
+        with self.assertRaises(RuntimeError):
+            qualification.parse_lock(json.dumps(changed).encode())
+        changed = copy.deepcopy(lock)
+        changed['linked_libraries']['/tmp/libcrypto.so.3'] = '0' * 64
+        with self.assertRaises(RuntimeError):
+            qualification.parse_lock(json.dumps(changed).encode())
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            fixture = b'public artifact fixture'
+            identity = {'size': len(fixture), 'sha256': hashlib.sha256(fixture).hexdigest()}
+            synthetic = {
+                **lock,
+                'metadata': [record | identity for record in lock['metadata']],
+                'packages': [record | identity for record in lock['packages']],
+            }
+            for name in [record['name'] for record in synthetic['metadata']] + [
+                    Path(record['path']).name for record in synthetic['packages']]:
+                (bundle / name).write_bytes(fixture)
+            qualification.verify_bundle(bundle, synthetic)
+            target = bundle / synthetic['metadata'][0]['name']
+            target.write_bytes(b'changed' + fixture[7:])
+            with self.assertRaises(RuntimeError):
+                qualification.verify_bundle(bundle, synthetic)
+            target.unlink()
+            with self.assertRaises(RuntimeError):
+                qualification.verify_bundle(bundle, synthetic)
+            target.write_bytes(fixture)
+            (bundle / 'unexpected.deb').write_bytes(fixture)
+            with self.assertRaises(RuntimeError):
+                qualification.verify_bundle(bundle, synthetic)
+
+    def test_renderers_and_typed_inputs(self):
+        apple, noble, server = self.client(), self.client(platform='noble'), self.server()
+        self.assertNotIn('GSSAPIKeyExchange', apple.options)
+        self.assertEqual('no', apple.options['UseKeychain'])
+        self.assertNotIn('UseKeychain', noble.options)
+        self.assertEqual('no', noble.options['GSSAPIKeyExchange'])
+        self.assertEqual('no', server['GSSAPIKeyExchange'])
+        self.assertEqual('/tmp/rd9a/authorized/%u', server['AuthorizedKeysFile'])
+        self.assertEqual(self.policy.kex[0], server['KexAlgorithms'])
+        self.assertEqual(','.join(self.policy.ciphers), noble.options['Ciphers'])
+        self.assertTrue(ssh.render_client(noble).startswith('Host holy-server\n'))
+        raw = ssh.render_server(server | {'ListenAddress': '127.0.0.1:2222', 'RekeyLimit': '0 0'})
+        ssh.verify_server_effective(raw, server)
+        ssh.verify_server_effective(raw + 'ForceCommand none\nSubsystem sftp /usr/lib/openssh/sftp-server\n', server)
+        for change in ('AuthorizedKeysFile /tmp/extra\n', 'HostKey /tmp/alternate\n',
+                       'HostCertificate /tmp/cert\n', 'ListenAddress 0.0.0.0:2222\n',
+                       'AcceptEnv LANG\nAcceptEnv LC_*\n', 'AcceptEnv none\n', 'SetEnv RD9A_PROBE=server\n',
+                       'ForceCommand /usr/bin/false\n', 'Subsystem sftp /usr/bin/false\n'):
+            with self.subTest(change=change), self.assertRaises(tools.ToolError):
+                ssh.verify_server_effective(raw + change, server)
+        with self.assertRaisesRegex(tools.ToolError, 'ExposeAuthInfo'):
+            ssh.verify_server_effective(raw.replace('ExposeAuthInfo no', 'ExposeAuthInfo yes'), server)
+        for fields in ({'alias': '*'}, {'alias': '-F'}, {'user': 'root'}, {'port': True},
+                       {'port': 65536}, {'known_hosts': '/tmp/key file'}, {'identity': '/tmp/%h'},
+                       {'identity': '../local'}, {'identity': '/tmp/../local'},
+                       {'identity': '/tmp/key\nProxyCommand true'}, {'address': '0.0.0.0'}):
+            with self.subTest(fields=fields), self.assertRaises(tools.ToolError):
+                self.client(**fields)
+        for fields in ({'address': '*'}, {'address': '0.0.0.0'}, {'group': 'ops,root'},
+                       {'host_key': '/tmp/keys#comments'}):
+            with self.subTest(fields=fields), self.assertRaises(tools.ToolError):
+                self.server(**fields)
+        for path in ('/tmp/keys/shared', '/%u', '/tmp/%u/keys', '/tmp/%u/%u',
+                     '/tmp/authorized/%u-backup', '/tmp/authorized/%h', '/tmp/../authorized/%u',
+                     '/tmp/authorized/%u\nAcceptEnv RD9A_PROBE'):
+            with self.subTest(path=path), self.assertRaises(tools.ToolError):
+                self.server(authorized_keys_file=path)
+
+    def test_rejection_and_receipt_accounting(self):
+        import qualify_ssh as qualification
+
+        refused = (b'debug1: Connection established.\n'
+                   b'debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6p1\n'
+                   b'Unable to negotiate with 127.0.0.1 port 22000: no matching key exchange method found. '
+                   b'Their offer: curve25519-sha256\n')
+        self.assertEqual('no-common-kex', qualification.classify_ssh_failure(255, refused, False))
+        for status, output, truncated in ((0, refused, False), (124, refused, False),
+                                          (255, refused, True), (255, refused.splitlines()[-1], False),
+                                          (255, b'Connection refused\n', False),
+                                          (255, b'Bad SSH2 KexAlgorithms\n', False),
+                                          (255, refused + b'Connection refused\n', False)):
+            self.assertIsNone(qualification.classify_ssh_failure(status, output, truncated))
+        required = {'fixture.case'}
+        complete = {'discovered': ['fixture.case'], 'started': 1, 'cases': [['fixture.case', 'passed']],
+                    'fixtures': []}
+        self.assertTrue(validation.evaluate_test_report(json.dumps(complete), required)[2])
+        for outcome in ('skipped', 'failed', 'errored'):
+            unsuccessful = complete | {'cases': [['fixture.case', outcome]]}
+            self.assertFalse(validation.evaluate_test_report(json.dumps(unsuccessful), required)[2])
+        missing = complete | {'started': 0, 'cases': []}
+        self.assertFalse(validation.evaluate_test_report(json.dumps(missing), required)[2])
+        duplicate = complete | {'started': 2, 'cases': complete['cases'] * 2}
+        with self.assertRaises(tools.ToolError):
+            validation.evaluate_test_report(json.dumps(duplicate), required)
+        ids = sorted(qualification.PROTOCOL_IDS)
+        no_events = {'cases': {'discovered': ids, 'started': len(ids),
+                               'cases': [[name, 'passed'] for name in ids], 'fixtures': []},
+                     'events': [], 'observations': [], 'linked_libraries': {'/usr/lib/libfixture.so': '0' * 64}}
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, 'fixture-missing-security-evidence'):
+            qualification.render_protocol_report(json.dumps(no_events).encode(), 0)
+
+        # A synthetic transcript exercises the parser. Its contents are never printed.
+        case = qualification.ProtocolCases('test_P04_secondary_aead_and_completed_rekey')
+        case.policy = self.policy
+        case.observations = []
+        case.host_key = Path('/run/rd9a/synthetic-host')
+        case.fingerprint = lambda key: b'SHA256:fixture'
+        kex, host = self.policy.kex[0], self.policy.host_key_algorithms[0]
+        cipher = self.policy.ciphers[1]
+        handshake = (
+            f'debug1: kex: algorithm: {kex}\n'
+            f'debug1: kex: host key algorithm: {host}\n'
+            f'debug1: kex: server->client cipher: {cipher} MAC: <implicit> compression: none\n'
+            f'debug1: kex: client->server cipher: {cipher} MAC: <implicit> compression: none\n'
+            f'debug1: Server host key: {host} SHA256:fixture\n'
+            'debug1: SSH2_MSG_NEWKEYS sent\n'
+            'debug1: SSH2_MSG_NEWKEYS received\n'
+        )
+        transcript = (
+            'debug1: Connection established.\n'
+            'debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6p1\n'
+            'debug3: kex_choose_conf: will use strict KEX ordering\n' + handshake +
+            'Authenticated to 127.0.0.1 ([127.0.0.1]:22223) using "publickey".\n' + handshake
+        ).encode()
+        case.transport(qualification._ProtocolCapture(0, b'', transcript, False), cipher=cipher)
+        observation = case.observations[0][1]
+        self.assertTrue(qualification.verified_observation(observation, self.policy))
+        self.assertEqual([False, True], [epoch['after_authentication'] for epoch in observation['exchanges']])
+        self.assertEqual(cipher, observation['exchanges'][1]['directions'][0][1])
+        for invalid in (
+            observation | {'raw_transcript': 'fixture-private-diagnostics'},
+            observation | {'strict_kex': False},
+            {'kind': 'refusal', 'classification': 'no-common-kex', 'peer_offer': ['unchecked-algorithm']},
+            {'kind': 'authenticated', 'method': 'publickey', 'user_signature': host,
+             'observed_uid': 0, 'expected_uid': 1500},
+        ):
+            self.assertFalse(qualification.verified_observation(invalid, self.policy))
+        incomplete = transcript.removesuffix(b'debug1: SSH2_MSG_NEWKEYS received\n')
+        with self.assertRaisesRegex(qualification.ProtocolFailure, 'exchange-newkeys-proof'):
+            case.transport(qualification._ProtocolCapture(0, b'', incomplete, False), cipher=cipher)
