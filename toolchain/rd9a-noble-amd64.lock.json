@@ -948,6 +948,22 @@
       "version": "3.0043+nmu1"
     }
   ],
-  "schema_version": 1,
+  "public_ca": {
+    "bundle_sha256": "b918b8b1a591680e401da3b0d4226d6fad4dada17e1e0186520da2b4b9e88355",
+    "bundle_size": 167431,
+    "certificate_count": 112,
+    "certificate_manifest_sha256": "2fe440737a81a9a0f0997260d9748b973433ed90a16ade65770bf524feccbfb4",
+    "inventory_sha256": "96f750d93fd79730be53fcb18e1bde2f3c3457e44829f09d307d77c26fae5a99",
+    "package": {
+      "architecture": "all",
+      "name": "ca-certificates",
+      "path": "pool/main/c/ca-certificates/ca-certificates_20261130ubuntu0.24.04.1_all.deb",
+      "pocket": "noble-security",
+      "sha256": "6feae1120bdccd6ed2c8895b965f83868e6d9bbe02ea95a37c1546ac86608364",
+      "size": 131432,
+      "version": "20261130ubuntu0.24.04.1"
+    }
+  },
+  "schema_version": 2,
   "snapshot": "20261204T200000Z"
 }

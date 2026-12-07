@@ -46,7 +46,8 @@ INPUTS = (*YAML_FILES, 'bootstrap.sh', 'Makefile', 'README.md', 'docs/rd1-migrat
           'scripts/validate.py', 'tests/test_rd1_validation.py', 'tests/test_secret_policy.py', 'tests/fixtures/ansible.cfg',
           'policy/crypto-v1.json', 'schemas/crypto-v1.schema.json', 'docs/security-policy.md',
           'docs/runbooks/ssh-qualification.md', 'scripts/ssh_policy.py', 'scripts/qualify_ssh.py',
-          'tests/test_rd9a_policy.py', 'toolchain/rd9a-noble-amd64.lock.json')
+          'tests/test_rd9a_policy.py', 'toolchain/rd9a-noble-amd64.lock.json',
+          'toolchain/rd9a-public-ca.pem')
 
 
 def strict_yaml(raw):

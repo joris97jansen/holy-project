@@ -6,9 +6,12 @@ import errno
 import hashlib
 import io
 import json
+import lzma
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -218,6 +221,13 @@ class PolicyCases(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     qualification.verify_projection(root, identity)
                 target.write_bytes(original)
+            ca = root / 'toolchain/rd9a-public-ca.pem'
+            self.assertIn('toolchain/rd9a-public-ca.pem', qualification.PROJECTION)
+            original = ca.read_bytes()
+            ca.write_bytes(original + b' ')
+            with self.assertRaises(RuntimeError):
+                qualification.verify_projection(root, identity)
+            ca.write_bytes(original)
             (root / 'extra').touch()
             with self.assertRaises(RuntimeError):
                 qualification.verify_projection(root, identity)
@@ -258,16 +268,13 @@ class PolicyCases(unittest.TestCase):
         self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
         records = []
         for line in rendered.splitlines():
-            self.assertLessEqual(len(line), 512 if '"stage":"public-ca-file"' in line else 400)
+            self.assertLessEqual(len(line), 400)
             self.assertTrue(line.startswith('RD9a diagnostic '), 'unexpected diagnostic output')
             record = json.loads(line.removeprefix('RD9a diagnostic '))
             self.assertEqual(operation, record['operation'])
             self.assertLessEqual(set(record), {'operation', 'stage', 'status', 'classification', 'category',
                                               'exit_status', 'http_status', 'errno', 'truncated',
-                                              'artifact_ordinal', 'ca_package_version', 'certificate_count',
-                                              'inventory_sha256', 'certificate_ordinal',
-                                              'certificate_name_sha256', 'ca_failures', 'file_mode',
-                                              'root_owned', 'file_size', 'file_size_capped'})
+                                              'artifact_ordinal', 'certificate_count', 'ca_bundle_sha256'})
             records.append(record)
         self.assertTrue(records)
         self.assertTrue(any(record['status'] in {'failed', 'pending'} for record in records))
@@ -497,388 +504,289 @@ class PolicyCases(unittest.TestCase):
                 acquire.assert_not_called()
                 self.assertFalse(receipt.exists())
 
-    def check_public_ca_inventory(self, qualification):
-        # Exercise the package, metadata and fd-based admission path. The fixture
-        # virtualizes root ownership because portable users cannot create it.
+    def check_source_pinned_ca(self, qualification, lock):
+        source_relative = 'toolchain/rd9a-public-ca.pem'
+        source = (ROOT / source_relative).read_bytes()
+        certificates = re.findall(
+            rb'-----BEGIN CERTIFICATE-----\n.*?-----END CERTIFICATE-----\n',
+            source, flags=re.DOTALL)
+        self.assertGreaterEqual(len(certificates), 2)
+        self.assertEqual(len(certificates), lock['public_ca']['certificate_count'])
+        self.assertEqual(b''.join(certificates), source)
+        self.assertEqual(len(source), lock['public_ca']['bundle_size'])
+        self.assertEqual(hashlib.sha256(source).hexdigest(), lock['public_ca']['bundle_sha256'])
+        self.assertIn(source_relative, qualification.PROJECTION)
+
+        directory = './usr/share/ca-certificates/mozilla/'
+        ascii_name = directory + 'ASCII_A.crt'
+        utf8_name = directory + 'NetLock_Arany_=Class_Gold=_Főtanúsítvány.crt'
+        nested_name = directory + 'nested/ignored.crt'
+        other_name = './usr/share/ca-certificates/other/ignored.crt'
+
+        def member(name, data, **overrides):
+            return {'name': name, 'data': data, 'mode': 0o644, 'uid': 0,
+                    'gid': 0, 'type': tarfile.REGTYPE} | overrides
+
+        def archive(entries, *, fmt=tarfile.PAX_FORMAT):
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode='w', format=fmt) as container:
+                for entry in entries:
+                    info = tarfile.TarInfo(entry['name'])
+                    info.uid = entry['uid']
+                    info.gid = entry['gid']
+                    info.mode = entry['mode']
+                    info.type = entry['type']
+                    info.linkname = entry.get('linkname', '')
+                    data = entry['data']
+                    if info.isreg():
+                        info.size = len(data)
+                        container.addfile(info, io.BytesIO(data))
+                    else:
+                        container.addfile(info)
+            return output.getvalue()
+
+        selected = [member(utf8_name, certificates[1]),
+                    member(ascii_name, certificates[0])]
+        raw = archive(selected + [member(other_name, certificates[0])])
+        bundle, rows = qualification.derive_public_ca_from_tar(raw)
+        self.assertEqual(b''.join(certificates[:2]), bundle)
+        self.assertEqual([ascii_name.removeprefix('.'), utf8_name.removeprefix('.')],
+                         [row['path'] for row in rows])
+        self.assertEqual([{'path', 'size', 'sha256'}] * 2, [set(row) for row in rows])
+        for row, certificate in zip(rows, certificates):
+            self.assertEqual(len(certificate), row['size'])
+            self.assertEqual(hashlib.sha256(certificate).hexdigest(), row['sha256'])
+        self.assertEqual((bundle, rows), qualification.derive_public_ca_from_tar(raw))
+        self.assertEqual((bundle, rows), qualification.derive_public_ca_from_tar(archive(list(reversed(selected)))))
+        names = [row['path'].encode('utf-8') for row in rows]
+        inventory_sha256 = hashlib.sha256(
+            b'RD9a public CA inventory v1\0' + b'\0'.join(names) + b'\0').hexdigest()
+        manifest_sha256 = hashlib.sha256(
+            b'RD9a public CA certificate manifest v1\0' +
+            json.dumps(rows, ensure_ascii=False, sort_keys=True,
+                       separators=(',', ':')).encode('utf-8')).hexdigest()
+        self.assertEqual(64, len(inventory_sha256))
+        self.assertEqual(64, len(manifest_sha256))
+
+        def reject(entries, *, fmt=tarfile.PAX_FORMAT, positive=True):
+            with self.assertRaises((RuntimeError, ValueError, tarfile.TarError)):
+                qualification.derive_public_ca_from_tar(archive(
+                    ([selected[0]] if positive else []) + entries, fmt=fmt))
+
+        for label, entries in (
+            ('empty', []),
+            ('duplicate member', [selected[0], selected[0]]),
+            ('noncanonical alias', [member(utf8_name.removeprefix('./'), certificates[1])]),
+            ('traversal', [member(directory + '../escape.crt', certificates[0])]),
+            ('embedded traversal', [member(directory + 'nested/../escape.crt', certificates[0])]),
+            ('nested selected directory', [member(nested_name, certificates[0])]),
+            ('empty certificate stem', [member(directory + '.crt', certificates[0])]),
+            ('symlink', [member(ascii_name, b'', type=tarfile.SYMTYPE,
+                                linkname=other_name)]),
+            ('hardlink', [member(ascii_name, b'', type=tarfile.LNKTYPE,
+                                 linkname=other_name)]),
+            ('special file', [member(ascii_name, b'', type=tarfile.FIFOTYPE)]),
+            ('nonroot uid', [member(ascii_name, certificates[0], uid=1000)]),
+            ('nonroot gid', [member(ascii_name, certificates[0], gid=1000)]),
+            ('group writable', [member(ascii_name, certificates[0], mode=0o664)]),
+            ('world writable', [member(ascii_name, certificates[0], mode=0o646)]),
+            ('empty certificate', [member(ascii_name, b'')]),
+            ('oversized certificate', [member(ascii_name, b'X' * 16384)]),
+            ('invalid PEM', [member(ascii_name, b'not a certificate\n')]),
+            ('invalid X509', [member(ascii_name,
+                                    b'-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n')]),
+        ):
+            with self.subTest(archive=label):
+                reject(entries, positive=label != 'empty')
+        bulk = [member(directory + f'bulk_{number:03d}.crt', certificates[0])
+                for number in range(300)]
+        with self.subTest(archive='certificate count bound'):
+            reject(bulk)
+
+        second_ascii = directory + 'ASCII_B.crt'
+        ustar = bytearray(archive([member(ascii_name, certificates[0]),
+                                   member(second_ascii, certificates[1])], fmt=tarfile.USTAR_FORMAT))
+        second_header = 512 + ((len(certificates[0]) + 511) // 512) * 512
+        name_offset = ustar.index(b'ASCII_B.crt', second_header, second_header + 100)
+        ustar[name_offset] = 0xff
+        ustar[second_header + 148:second_header + 156] = b' ' * 8
+        ustar[second_header + 148:second_header + 156] = (
+            f'{sum(ustar[second_header:second_header + 512]):06o}\0 '.encode('ascii'))
+        with self.subTest(archive='malformed UTF-8'):
+            with self.assertRaises((RuntimeError, ValueError, UnicodeError, tarfile.TarError)):
+                qualification.derive_public_ca_from_tar(bytes(ustar))
+        with self.subTest(archive='truncated selected member'):
+            two_members = archive([selected[0], selected[1]])
+            second_header = 512 + ((len(certificates[1]) + 511) // 512) * 512
+            with self.assertRaises((RuntimeError, ValueError, tarfile.TarError)):
+                qualification.derive_public_ca_from_tar(two_members[:second_header + 600])
+
+        package_bytes = b'synthetic authenticated public package bytes'
+        synthetic = copy.deepcopy(lock)
+        synthetic['public_ca']['package']['size'] = len(package_bytes)
+        synthetic['public_ca']['package']['sha256'] = hashlib.sha256(package_bytes).hexdigest()
+        qualification.verify_public_ca_package(package_bytes, synthetic)
+        for changed in (package_bytes + b'!', b'changed' + package_bytes[7:]):
+            with self.subTest(package='wrong size or SHA-256'), self.assertRaises(RuntimeError):
+                qualification.verify_public_ca_package(changed, synthetic)
+
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            approved = root / 'mozilla'
-            approved.mkdir()
-            outside = root / 'operator.crt'
-            outside.write_bytes(b'-----BEGIN CERTIFICATE-----\nT1VU\n-----END CERTIFICATE-----\n')
-            nested = approved / 'nested'
-            nested.mkdir()
-            (nested / 'ignored.crt').write_bytes(outside.read_bytes())
-            certificates = {
-                'ASCII_A.crt': b'-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n',
-                'NetLock_Arany_=Class_Gold=_Főtanúsítvány.crt':
-                    b'-----BEGIN CERTIFICATE-----\nQkJC\n-----END CERTIFICATE-----\n',
-                'Line\u2028Separator.crt': b'-----BEGIN CERTIFICATE-----\nQ0ND\n-----END CERTIFICATE-----\n',
-                'ASCII_Z.crt': b'-----BEGIN CERTIFICATE-----\nRERE\n-----END CERTIFICATE-----\n',
-            }
-            for name, certificate in certificates.items():
-                (approved / name).write_bytes(certificate)
-            controller = SimpleNamespace(environment={'LC_ALL': 'C'}, root=root)
-            original_lstat = Path.lstat
+            project = Path(folder)
+            pinned = project / source_relative
+            pinned.parent.mkdir(parents=True)
+            pinned.write_bytes(source)
+            ambient = project / 'usr/share/ca-certificates/mozilla/ambient.crt'
+            ambient.parent.mkdir(parents=True)
+            ambient.write_bytes(certificates[0])
+            ambient.chmod(0o777)
             original_open = qualification.os.open
-            original_fstat = qualification.os.fstat
-            original_read = qualification.os.read
-            original_close = qualification.os.close
-            version = b'20261130ubuntu0.24.04.1\n'
+            opened = []
 
-            def invoke(inventory, *, package_version=version, verification=b'', verification_status=0,
-                       metadata=None, metadata_errors=None, open_errors=None, read_errors=None,
-                       close_errors=None, fstat_changes=None, swap_on_open=None):
-                calls = []
-                opened = []
-                reads = []
-                descriptors = {}
-                metadata = metadata or {}
-                metadata_errors = metadata_errors or {}
-                open_errors = open_errors or {}
-                read_errors = read_errors or {}
-                close_errors = close_errors or {}
-                fstat_changes = fstat_changes or {}
-                swap_on_open = swap_on_open or {}
+            def pinned_only(path, *args, **kwargs):
+                opened.append(Path(path))
+                self.assertEqual(pinned, Path(path), 'ambient CA inventory was accessed')
+                return original_open(path, *args, **kwargs)
 
-                def capture(command, environment, cwd, timeout):
-                    self.assertEqual(controller.environment, environment)
-                    self.assertEqual(root, cwd)
-                    self.assertEqual(15, timeout)
-                    calls.append(command)
-                    if command == ['/usr/bin/dpkg-query', '-L', 'ca-certificates']:
-                        return 0, inventory, False
-                    if command == ['/usr/bin/dpkg-query', '-W', '--showformat=${Version}\\n', 'ca-certificates']:
-                        return 0, package_version, False
-                    self.assertEqual(['/usr/bin/dpkg', '--verify', 'ca-certificates'], command)
-                    return verification_status, verification, False
+            observed = io.StringIO()
+            with redirect_stdout(observed), patch.object(qualification.os, 'open', side_effect=pinned_only):
+                admitted = qualification.admit_public_ca(
+                    project, lock, qualification.StageDiagnostics('acquire'))
+            self.assertEqual(source, admitted)
+            self.assertEqual([pinned], opened)
+            observed_records = [json.loads(line.removeprefix('RD9a diagnostic '))
+                                for line in observed.getvalue().splitlines()]
+            self.assertEqual([{'operation': 'acquire', 'stage': 'public-ca-bundle', 'status': 'passed',
+                               'certificate_count': len(certificates),
+                               'ca_bundle_sha256': hashlib.sha256(source).hexdigest()}], observed_records)
+            pinned.write_bytes(b'X' + source[1:])
+            with redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                qualification.admit_public_ca(project, lock, qualification.StageDiagnostics('acquire'))
+            pinned.unlink()
+            with redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                qualification.admit_public_ca(project, lock, qualification.StageDiagnostics('acquire'))
+            pinned.symlink_to(ambient)
+            with redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                qualification.admit_public_ca(project, lock, qualification.StageDiagnostics('acquire'))
+            pinned.unlink()
+            malformed = b'-----BEGIN CERTIFICATE-----\nQUFB\n-----END CERTIFICATE-----\n'
+            pinned.write_bytes(malformed)
+            bad_lock = copy.deepcopy(lock)
+            bad_lock['public_ca']['bundle_size'] = len(malformed)
+            bad_lock['public_ca']['bundle_sha256'] = hashlib.sha256(malformed).hexdigest()
+            bad_lock['public_ca']['certificate_count'] = 1
+            with redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                qualification.admit_public_ca(project, bad_lock, qualification.StageDiagnostics('acquire'))
+            pinned.write_bytes(source)
+            pinned.chmod(0o666)
+            with redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
+                qualification.admit_public_ca(project, lock, qualification.StageDiagnostics('acquire'))
 
-                def fixture_lstat(path):
-                    if path in metadata_errors:
-                        raise metadata_errors[path]
-                    info = original_lstat(path)
-                    if path.parent == approved:
-                        changes = metadata.get(path, {})
-                        return SimpleNamespace(**{
-                            name: changes.get(name, 0 if name == 'st_uid' else getattr(info, name))
-                            for name in ('st_mode', 'st_uid', 'st_size', 'st_dev', 'st_ino')
-                        })
-                    return info
+        projection = {name: SimpleNamespace(mode='100644', data=(ROOT / name).read_bytes())
+                      for name in qualification.PROJECTION}
+        projection[source_relative].data = b'X' + source[1:]
+        with (tempfile.TemporaryDirectory() as folder, patch.object(qualification, 'SAFE_ROOT'),
+              patch.object(qualification, 'native_preflight'), patch.object(qualification, 'Controller'),
+              patch.object(qualification, 'source_view', return_value=({}, projection)),
+              patch.object(qualification, 'pull_public_image') as pull):
+            records = self.diagnostic_failure(qualification, 'acquire', root=folder)
+            self.failed_stage(records, 'public-ca', classification='public-ca-source')
+            pull.assert_not_called()
+            self.assertFalse((Path(folder) / 'acquisition.json').exists())
 
-                def fixture_open(path, flags, *args, **kwargs):
-                    if path in swap_on_open:
-                        path.unlink()
-                        path.symlink_to(swap_on_open[path])
-                    opened.append(path)
-                    if path in open_errors:
-                        raise open_errors[path]
-                    descriptor = original_open(path, flags, *args, **kwargs)
-                    descriptors[descriptor] = path
-                    return descriptor
+        ca_package = lock['public_ca']['package']
+        self.assertEqual('noble-security', ca_package['pocket'])
+        self.assertEqual('ca-certificates', ca_package['name'])
+        self.assertEqual('all', ca_package['architecture'])
+        self.assertNotIn(ca_package['path'], {row['path'] for row in lock['packages']})
+        self.assertNotIn('ca-certificates', {row['name'] for row in lock['packages']})
+        self.assertEqual(32, len(lock['packages']))
+        self.assertEqual(38, len(qualification.bundle_inventory(lock)))
+        self.assertNotIn(Path(ca_package['path']).name, qualification.bundle_inventory(lock))
 
-                def fixture_fstat(descriptor):
-                    info = original_fstat(descriptor)
-                    path = descriptors.get(descriptor)
-                    if path is None:
-                        return info
-                    changes = {**metadata.get(path, {}), **fstat_changes.get(path, {})}
-                    return SimpleNamespace(**{
-                        name: changes.get(name, 0 if name == 'st_uid' else getattr(info, name))
-                        for name in ('st_mode', 'st_uid', 'st_size', 'st_dev', 'st_ino')
-                    })
+        def stanza(package):
+            return ''.join(f'{key}: {value}\n' for key, value in (
+                ('Package', package['name']), ('Architecture', package['architecture']),
+                ('Version', package['version']), ('Filename', package['path']),
+                ('Size', package['size']), ('SHA256', package['sha256']))) + '\n'
 
-                def fixture_read(descriptor, amount):
-                    path = descriptors.get(descriptor)
-                    if path is not None:
-                        reads.append(path)
-                        if path in read_errors:
-                            raise read_errors[path]
-                    return original_read(descriptor, amount)
+        with tempfile.TemporaryDirectory() as folder:
+            metadata = Path(folder)
+            signed_lock = copy.deepcopy(lock)
+            signed_lock['packages'] = []
+            indexes = {pocket: '' for pocket in qualification.POCKETS}
+            indexes[ca_package['pocket']] = stanza(ca_package)
 
-                def fixture_close(descriptor):
-                    path = descriptors.pop(descriptor, None)
-                    original_close(descriptor)
-                    if path in close_errors:
-                        raise close_errors[path]
+            def write_metadata(contents):
+                for pocket, index in contents.items():
+                    encoded = lzma.compress(index.encode('utf-8'))
+                    (metadata / f'{pocket}.Packages.xz').write_bytes(encoded)
+                    (metadata / f'{pocket}.InRelease').write_text(
+                        'Date: Fri, 04 Dec 2026 05:45:27 +0000\nOrigin: Ubuntu\nLabel: Ubuntu\n'
+                        f'Suite: {pocket}\nCodename: noble\nComponents: main\nArchitectures: amd64\nSHA256:\n'
+                        f' {hashlib.sha256(encoded).hexdigest()} {len(encoded)} {qualification.INDEX}\n',
+                        encoding='ascii')
 
-                output = io.StringIO()
-                diagnostics = qualification.StageDiagnostics('acquire')
-                result = error = None
-                with (patch.object(qualification, 'PUBLIC_CA_DIRECTORY', approved),
-                      patch.object(qualification.validate, 'capture_command', side_effect=capture),
-                      patch.object(Path, 'lstat', fixture_lstat),
-                      patch.object(qualification.os, 'open', fixture_open),
-                      patch.object(qualification.os, 'fstat', fixture_fstat),
-                      patch.object(qualification.os, 'read', fixture_read),
-                      patch.object(qualification.os, 'close', fixture_close),
-                      redirect_stdout(output)):
-                    try:
-                        with diagnostics.stage('public-ca'):
-                            result = qualification.public_ca_bundle(controller, diagnostics)
-                    except qualification.QualificationError as caught:
-                        error = caught
-                rendered = output.getvalue()
-                self.assertNotIn(_DIAGNOSTIC_CANARY, rendered)
-                self.assertNotIn(str(approved), rendered)
-                rows = []
-                for line in rendered.splitlines():
-                    self.assertLessEqual(len(line), 512 if '"stage":"public-ca-file"' in line else 400)
-                    self.assertTrue(line.startswith('RD9a diagnostic '))
-                    rows.append(json.loads(line.removeprefix('RD9a diagnostic ')))
-                self.assertLessEqual(sum(row['stage'] == 'public-ca-file' for row in rows), 299)
-                return SimpleNamespace(result=result, error=error, rows=rows, calls=calls,
-                                       opened=opened, reads=reads)
-
-            def listing_for(names):
-                return ('\n'.join(str(approved / name) for name in names) + '\n').encode('utf-8')
-
-            def expected_inventory_hash(names):
-                selected = sorted(str(approved / name).encode('utf-8') for name in names)
-                return hashlib.sha256(b'RD9a public CA inventory v1\0' + b'\0'.join(selected) + b'\0').hexdigest()
-
-            def rejected(listing, reason, *, category='verification-error', **options):
-                outcome = invoke(listing, **options)
-                self.assertIsNone(outcome.result)
-                self.assertIsInstance(outcome.error, qualification.QualificationError)
-                self.assertEqual(reason, outcome.rows[-1]['classification'])
-                self.assertEqual(category, outcome.rows[-1]['category'])
-                self.assertFalse(any(row['stage'] == 'public-ca' and row['status'] == 'passed'
-                                     for row in outcome.rows))
-                return outcome
-
-            def file_rows(outcome):
-                rows = [row for row in outcome.rows if row['stage'] == 'public-ca-file']
-                self.assertTrue(rows)
-                for row in rows:
-                    self.assertEqual('failed', row['status'])
-                    self.assertEqual('public-ca-file', row['classification'])
-                    self.assertEqual('verification-error', row['category'])
-                    self.assertTrue(1 <= row['certificate_ordinal'] <= 299)
-                    self.assertRegex(row['certificate_name_sha256'], r'^[0-9a-f]{64}$')
-                    self.assertTrue(set(row['ca_failures']) <= qualification.CA_FAILURES)
-                return rows
-
-            names = list(certificates)
-            listed = [str(approved / name) for name in reversed(names)]
-            listed += [str(outside), str(nested / 'ignored.crt'), str(root), str(approved)]
-            complete = ('\n'.join(listed) + '\n').encode('utf-8')
-            positive = invoke(complete)
-            self.assertIsNone(positive.error)
-            self.assertEqual(b''.join(certificates[name] for name in sorted(names)), positive.result)
-            self.assertEqual([['/usr/bin/dpkg-query', '-L', 'ca-certificates'],
-                              ['/usr/bin/dpkg-query', '-W', '--showformat=${Version}\\n', 'ca-certificates'],
-                              ['/usr/bin/dpkg', '--verify', 'ca-certificates']], positive.calls)
-            self.assertEqual(sorted(approved / name for name in names), positive.opened)
-            self.assertEqual(sorted(approved / name for name in names), list(dict.fromkeys(positive.reads)))
-            summary = [row for row in positive.rows if row['stage'] == 'public-ca-inventory']
-            self.assertEqual(1, len(summary))
-            self.assertEqual({'ca_package_version': version.decode('ascii').rstrip('\n'),
-                              'certificate_count': len(names),
-                              'inventory_sha256': expected_inventory_hash(names)},
-                             {key: summary[0][key] for key in
-                              ('ca_package_version', 'certificate_count', 'inventory_sha256')})
-            ascii_only = (str(approved / 'ASCII_A.crt') + '\n').encode('ascii')
-            self.assertEqual(certificates['ASCII_A.crt'], invoke(ascii_only).result)
-
-            invalid = (
-                (complete + b'/' + _DIAGNOSTIC_CANARY.encode() + b'\xff.crt\n',
-                 'public-ca-inventory-encoding'),
-                (ascii_only + b'/tmp/embedded\x00nul.crt\n', 'public-ca-inventory'),
-                (ascii_only + b'/tmp/embedded\rreturn.crt\n', 'public-ca-inventory'),
-                (ascii_only + b'\n', 'public-ca-inventory'),
-                (ascii_only + b'relative.crt\n', 'public-ca-inventory'),
-                (ascii_only.rstrip(b'\n'), 'public-ca-inventory'),
-                (ascii_only + ascii_only, 'public-ca-inventory'),
-                ((str(outside) + '\n').encode('utf-8'), 'public-ca-inventory'),
-                ((str(approved) + '//ASCII_A.crt\n').encode('utf-8'), 'public-ca-inventory-encoding'),
-            )
-            for inventory, reason in invalid:
-                with self.subTest(inventory=hashlib.sha256(inventory).hexdigest()[:12]):
-                    rejected(inventory, reason, category='verification-error' if inventory in
-                             (ascii_only + ascii_only, (str(outside) + '\n').encode('utf-8'))
-                             else 'invalid-data')
-
-            non_ascii = (str(approved / 'NetLock_Arany_=Class_Gold=_Főtanúsítvány.crt') + '\n').encode('utf-8')
-            rejected(non_ascii, 'public-ca-package-integrity', category='verification-error',
-                     verification=non_ascii)
-            rejected(non_ascii, 'public-ca-package-integrity', category='subprocess-exit',
-                     verification_status=1, verification=non_ascii)
-
-            for bad_version in (b'', b'1.2', b'1.2\nextra\n', b'1.2/invalid\n',
-                                b'9' * 65 + b'\n', _DIAGNOSTIC_CANARY.encode() + b'\n',
-                                b'1.2-\xff\n'):
-                with self.subTest(package_version=hashlib.sha256(bad_version).hexdigest()[:12]):
-                    outcome = rejected(ascii_only, 'public-ca-package-version', category='invalid-data',
-                                       package_version=bad_version)
-                    self.assertFalse(any(row['stage'] == 'public-ca-inventory' for row in outcome.rows))
-
-            guard = (str(approved / 'ASCII_A.crt') + '\n').encode('ascii')
-            tested = approved / 'ASCII_A.crt'
-            original = tested.read_bytes()
-            for condition, expected, failure in (
-                ('directory', 'public-ca-file', 'nonregular'),
-                ('symlink', 'public-ca-file', 'symlink'),
-                ('owner', 'public-ca-file', 'incorrect-owner'),
-                ('group-writable', 'public-ca-file', 'group-writable'),
-                ('other-writable', 'public-ca-file', 'other-writable'),
-                ('empty', 'public-ca-file', 'empty'),
-                ('oversize', 'public-ca-file', 'oversize'),
-                ('invalid-size', 'public-ca-file', 'invalid-size'),
-                ('metadata-error', 'public-ca-file', 'metadata-error'),
-                ('open-error', 'public-ca-file', 'read-error'),
-                ('read-error', 'public-ca-file', 'read-error'),
-                ('changed-during-read', 'public-ca-file', 'changed-during-read'),
-                ('symlink-race', 'public-ca-file', 'symlink'),
-                ('invalid-pem', 'public-ca-pem', 'invalid-pem'),
+            write_metadata(indexes)
+            qualification.verify_metadata(metadata, signed_lock)
+            bad = dict(indexes)
+            bad[ca_package['pocket']] = ''
+            bad[next(pocket for pocket in qualification.POCKETS
+                     if pocket != ca_package['pocket'])] = stanza(ca_package)
+            write_metadata(bad)
+            with self.assertRaises(RuntimeError):
+                qualification.verify_metadata(metadata, signed_lock)
+            for field, value in (
+                ('Package', 'other-package'), ('Architecture', 'amd64'),
+                ('Version', '0'), ('Filename', 'pool/main/other/other_0_all.deb'),
+                ('Size', '1'), ('SHA256', '0' * 64)):
+                with self.subTest(signed_package_field=field):
+                    bad = dict(indexes)
+                    bad[ca_package['pocket']] = stanza(ca_package).replace(
+                        f'{field}: {ca_package[{"Package": "name", "Architecture": "architecture", "Version": "version", "Filename": "path", "Size": "size", "SHA256": "sha256"}[field]]}\n',
+                        f'{field}: {value}\n', 1)
+                    write_metadata(bad)
+                    with self.assertRaises(RuntimeError):
+                        qualification.verify_metadata(metadata, signed_lock)
+            write_metadata(indexes)
+            index_path = metadata / f'{ca_package["pocket"]}.Packages.xz'
+            index_path.write_bytes(index_path.read_bytes() + b'!')
+            with self.assertRaises(RuntimeError):
+                qualification.verify_metadata(metadata, signed_lock)
+            write_metadata(indexes)
+            signed_path = metadata / f'{ca_package["pocket"]}.InRelease'
+            valid_release = signed_path.read_text(encoding='ascii')
+            for label, changed in (
+                ('snapshot before release', valid_release.replace(
+                    'Fri, 04 Dec 2026 05:45:27 +0000', 'Sat, 05 Dec 2026 00:00:00 +0000')),
+                ('snapshot after expiry', valid_release.replace(
+                    'SHA256:\n', 'Valid-Until: Fri, 04 Dec 2026 19:59:59 +0000\nSHA256:\n')),
+                ('wrong origin label', valid_release.replace('Label: Ubuntu\n', 'Label: Other\n')),
+                ('missing component', valid_release.replace('Components: main\n', 'Components: restricted\n')),
+                ('missing architecture', valid_release.replace('Architectures: amd64\n', 'Architectures: arm64\n')),
             ):
-                with self.subTest(file_guard=condition):
-                    tested.unlink()
-                    options = {}
-                    if condition == 'directory':
-                        tested.mkdir()
-                    elif condition == 'symlink':
-                        tested.symlink_to(outside)
-                    else:
-                        tested.write_bytes(b'' if condition == 'empty' else
-                                           b'X' * 16384 if condition == 'oversize' else
-                                           b'not a PEM' if condition == 'invalid-pem' else original)
-                        tested.chmod(0o660 if condition == 'group-writable' else
-                                     0o606 if condition == 'other-writable' else 0o600)
-                        if condition == 'owner':
-                            options['metadata'] = {tested: {'st_uid': 1000}}
-                        if condition == 'invalid-size':
-                            options['metadata'] = {tested: {'st_size': -1}}
-                        if condition == 'metadata-error':
-                            options['metadata_errors'] = {
-                                tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)}
-                        if condition == 'open-error':
-                            options['open_errors'] = {
-                                tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)}
-                        if condition == 'read-error':
-                            options['read_errors'] = {
-                                tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)}
-                        if condition == 'changed-during-read':
-                            options['fstat_changes'] = {tested: {'st_ino': tested.stat().st_ino + 1}}
-                        if condition == 'symlink-race':
-                            options['swap_on_open'] = {tested: outside}
-                    outcome = rejected(guard, expected, **options)
-                    row, = file_rows(outcome)
-                    self.assertIn(failure, row['ca_failures'])
-                    self.assertEqual(1, row['certificate_ordinal'])
-                    self.assertEqual(hashlib.sha256(str(tested).encode('utf-8')).hexdigest(),
-                                     row['certificate_name_sha256'])
-                    if condition == 'metadata-error':
-                        self.assertEqual(errno.EACCES, row['errno'])
-                        self.assertNotIn('file_mode', row)
-                    if condition in ('open-error', 'read-error'):
-                        self.assertEqual(errno.EACCES, row['errno'])
-                    if condition not in ('open-error', 'read-error', 'changed-during-read',
-                                         'symlink-race', 'invalid-pem'):
-                        self.assertFalse(outcome.opened)
-                        self.assertFalse(outcome.reads)
-                    if condition == 'directory':
-                        tested.rmdir()
-                    else:
-                        tested.unlink()
-                    tested.write_bytes(original)
+                with self.subTest(signed_release=label):
+                    signed_path.write_text(changed, encoding='ascii')
+                    with self.assertRaises(RuntimeError):
+                        qualification.verify_metadata(metadata, signed_lock)
+            signed_path.write_text(valid_release, encoding='ascii')
 
-            # Metadata for every selected path is checked before any trusted read.
-            second = approved / 'ASCII_Z.crt'
-            tested.write_bytes(b'')
-            tested.chmod(0o666)
-            multi = rejected(listing_for(['ASCII_A.crt', 'ASCII_Z.crt']), 'public-ca-file',
-                             metadata={tested: {'st_uid': 1000}, second: {'st_uid': 1000}})
-            rows = file_rows(multi)
-            self.assertEqual([1, 2], [row['certificate_ordinal'] for row in rows])
-            self.assertEqual({'incorrect-owner', 'group-writable', 'other-writable', 'empty'},
-                             set(rows[0]['ca_failures']))
-            self.assertEqual(['incorrect-owner'], rows[1]['ca_failures'])
-            self.assertEqual([], multi.opened)
-            self.assertEqual([], multi.reads)
-            tested.write_bytes(original)
-            tested.chmod(0o600)
-
-            large = rejected(guard, 'public-ca-file', metadata={tested: {'st_size': 100000}})
-            capped, = file_rows(large)
-            self.assertEqual('oversize', capped['ca_failures'][0])
-            self.assertEqual(65536, capped['file_size'])
-            self.assertTrue(capped['file_size_capped'])
-
-            tested.write_bytes(b'not a PEM')
-            close_failed = rejected(guard, 'public-ca-file',
-                                    close_errors={tested: PermissionError(errno.EACCES, _DIAGNOSTIC_CANARY)})
-            both, = file_rows(close_failed)
-            self.assertEqual({'invalid-pem', 'read-error'}, set(both['ca_failures']))
-            self.assertEqual(errno.EACCES, both['errno'])
-            tested.write_bytes(original)
-
-            output = io.StringIO()
-            with redirect_stdout(output):
-                qualification.StageDiagnostics('acquire').record(
-                    'public-ca-file', 'failed', classification='public-ca-file', category='verification-error',
-                    ca_package_version=_DIAGNOSTIC_CANARY, certificate_ordinal=300,
-                    certificate_name_sha256=_DIAGNOSTIC_CANARY, ca_failures=[_DIAGNOSTIC_CANARY],
-                    file_mode=0o200000, root_owned='yes', file_size=65537, file_size_capped='yes')
-            bounded = json.loads(output.getvalue().removeprefix('RD9a diagnostic '))
-            self.assertEqual({'operation', 'stage', 'status', 'classification', 'category'}, set(bounded))
-            self.assertNotIn(_DIAGNOSTIC_CANARY, output.getvalue())
-
-            second.write_bytes(b'not a PEM')
-            mixed = rejected(listing_for(['ASCII_A.crt', 'ASCII_Z.crt']), 'public-ca-file',
-                             metadata={tested: {'st_uid': 1000}})
-            mixed_rows = file_rows(mixed)
-            self.assertEqual([1, 2], [row['certificate_ordinal'] for row in mixed_rows])
-            self.assertEqual(['incorrect-owner'], mixed_rows[0]['ca_failures'])
-            self.assertEqual(['invalid-pem'], mixed_rows[1]['ca_failures'])
-            self.assertNotIn(tested, mixed.opened)
-            self.assertNotIn(tested, mixed.reads)
-            self.assertEqual([second], mixed.opened)
-            self.assertIn(second, mixed.reads)
-            second.write_bytes(certificates['ASCII_Z.crt'])
-
-            bulk = [f'bulk_{number:03d}.crt' for number in range(299)]
-            for name in bulk:
-                (approved / name).write_bytes(original)
-            (approved / bulk[-1]).write_bytes(b'')
-            full = rejected(listing_for(reversed(bulk)), 'public-ca-file',
-                            metadata={approved / bulk[64]: {'st_uid': 1000}})
-            self.assertEqual([65, 299], [row['certificate_ordinal'] for row in file_rows(full)])
-            self.assertEqual(expected_inventory_hash(bulk),
-                             next(row['inventory_sha256'] for row in full.rows
-                                  if row['stage'] == 'public-ca-inventory'))
-            for rejected_name in (bulk[64], bulk[298]):
-                self.assertNotIn(approved / rejected_name, full.opened)
-                self.assertNotIn(approved / rejected_name, full.reads)
-            self.assertEqual(297, len(full.opened))
-            self.assertEqual(297, len(set(full.reads)))
-
-            # A failed admission prevents the outer acquisition operation from
-            # creating its success receipt, even with a valid cached base image.
-            admission = mixed
-            self.assertIsInstance(admission.error, qualification.QualificationError)
-            projection = {name: SimpleNamespace(mode='100644', data=(ROOT / name).read_bytes())
-                          for name in qualification.PROJECTION}
-            image = qualification.IMAGE
-            inspection = {'RepoDigests': [image['repository'] + '@' + image['manifest']],
-                          'Id': image['configuration'], 'Os': 'linux', 'Architecture': 'amd64',
-                          'RootFS': {'Layers': [image['diff_id']]},
-                          'Config': {'Env': qualification.BASE_ENV}}
-
-            def reject_bundle(worker, _base, _lock):
-                with worker.diagnostics.stage('public-ca'):
-                    raise admission.error
-
-            with (tempfile.TemporaryDirectory() as acquisition_root,
-                  patch.object(qualification, 'SAFE_ROOT'),
-                  patch.object(qualification, 'native_preflight'),
-                  patch.object(qualification.Controller, 'server'),
-                  patch.object(qualification.Controller, 'object', return_value=inspection),
-                  patch.object(qualification, 'source_view', return_value=({}, projection)),
-                  patch.object(qualification, 'pull_public_image'),
-                  patch.object(qualification, 'download_bundle', side_effect=reject_bundle)):
-                records = self.diagnostic_failure(qualification, 'acquire', root=acquisition_root)
-                self.failed_stage(records, 'public-ca', classification='public-ca-file')
-                self.assertFalse((Path(acquisition_root) / 'acquisition.json').exists())
+        # The archive-keyring and signer check is separate from signed index
+        # parsing; these synthetic receipts test rejection logic, not Canonical provenance.
+        controller = Mock(root=Path('/tmp/rd9a-synthetic-signature'))
+        controller.container.return_value = nullcontext('0' * 64)
+        signature = (f'{qualification.KEYRING_SHA256}  {qualification.KEYRING}\n'.encode() +
+                     b''.join(f'[GNUPG:] VALIDSIG {qualification.ARCHIVE_SIGNER} synthetic\n'.encode()
+                              for _ in qualification.POCKETS))
+        controller.checked.return_value = signature
+        qualification.verify_archive_signatures(controller, qualification.IMAGE['configuration'])
+        for bad in (signature.replace(qualification.ARCHIVE_SIGNER.encode(), b'0' * 40, 1),
+                    signature.replace(qualification.KEYRING_SHA256.encode(), b'0' * 64, 1),
+                    signature + b'[GNUPG:] REVKEYSIG synthetic\n'):
+            with self.subTest(signature='rejected synthetic signer or keyring'):
+                controller.checked.return_value = bad
+                with self.assertRaises(RuntimeError):
+                    qualification.verify_archive_signatures(
+                        controller, qualification.IMAGE['configuration'])
 
     def test_lock_identity(self):
         import qualify_ssh as qualification
@@ -886,9 +794,13 @@ class PolicyCases(unittest.TestCase):
         lock_path = ROOT / 'toolchain/rd9a-noble-amd64.lock.json'
         raw = lock_path.read_bytes()
         lock = qualification.parse_lock(raw)
+        duplicated = raw.replace(b'"public_ca": {', b'"public_ca": {}, "public_ca": {', 1)
+        self.assertNotEqual(raw, duplicated)
+        with self.assertRaises(tools.ToolError):
+            qualification.parse_lock(duplicated)
         self.check_acquisition_diagnostics(qualification)
         self.check_docker_pull_completion(qualification)
-        self.check_public_ca_inventory(qualification)
+        self.check_source_pinned_ca(qualification, lock)
         self.check_worker_diagnostics(qualification)
         endpoint, headers = qualification.anonymous_registry_request()
         self.assertEqual(headers, {'X-Registry-Auth': 'e30=', 'Content-Length': '0'})
@@ -919,17 +831,74 @@ class PolicyCases(unittest.TestCase):
             self.assertIn(option, options)
         with self.assertRaisesRegex(RuntimeError, 'acquisition-worker-user'):
             qualification.acquisition_options(inputs, output, 0, 1001)
-        for field in ('image', 'snapshot', 'metadata', 'packages', 'installed', 'executables', 'linked_libraries'):
+        class WorkerReached(RuntimeError):
+            pass
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            checked = {}
+
+            @contextmanager
+            def observe_worker(worker_options, _base, _argv, *, create_stage):
+                self.assertEqual('acquisition-container-creation', create_stage)
+                mount = next(worker_options[index + 1] for index, option in enumerate(worker_options)
+                             if option == '--mount' and worker_options[index + 1].endswith(
+                                 ',target=/acquire-input,readonly'))
+                input_path = Path(mount.split(',')[1].removeprefix('source='))
+                self.assertEqual((ROOT / 'toolchain/rd9a-public-ca.pem').read_bytes(),
+                                 (input_path / 'public-ca.pem').read_bytes())
+                self.assertEqual(0o644, (input_path / 'public-ca.pem').stat().st_mode & 0o777)
+                self.assertEqual({'plan', 'apt.conf', 'public-ca.pem', 'empty'},
+                                 {path.name for path in input_path.iterdir()})
+                checked['scratch'] = input_path.parent
+                raise WorkerReached()
+                yield
+
+            controller = SimpleNamespace(root=root, diagnostics=qualification.StageDiagnostics('acquire'),
+                                         container=observe_worker)
+            with redirect_stdout(io.StringIO()), self.assertRaises(WorkerReached):
+                qualification.download_bundle(controller, qualification.IMAGE['configuration'], lock,
+                                              (ROOT / 'toolchain/rd9a-public-ca.pem').read_bytes())
+            self.assertFalse(checked['scratch'].exists())
+            self.assertFalse((root / 'bundle').exists())
+        self.assertEqual(2, lock['schema_version'])
+        self.assertEqual({'package', 'certificate_count', 'inventory_sha256',
+                          'certificate_manifest_sha256', 'bundle_size', 'bundle_sha256'},
+                         set(lock['public_ca']))
+        self.assertEqual({'pocket', 'name', 'architecture', 'version', 'path', 'size', 'sha256'},
+                         set(lock['public_ca']['package']))
+        for field in ('image', 'snapshot', 'metadata', 'packages', 'installed', 'executables',
+                      'linked_libraries', 'public_ca'):
             missing = copy.deepcopy(lock)
             del missing[field]
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 qualification.parse_lock(json.dumps(missing).encode())
+        for mutation in ('unknown public CA field', 'missing public CA identity',
+                         'wrong bundle digest', 'wrong package pocket', 'wrong schema revision'):
+            changed = copy.deepcopy(lock)
+            if mutation == 'unknown public CA field':
+                changed['public_ca']['extra'] = True
+            elif mutation == 'missing public CA identity':
+                del changed['public_ca']['certificate_manifest_sha256']
+            elif mutation == 'wrong bundle digest':
+                changed['public_ca']['bundle_sha256'] = 'not-a-digest'
+            elif mutation == 'wrong package pocket':
+                changed['public_ca']['package']['pocket'] = 'noble-updates'
+            else:
+                changed['schema_version'] = 1
+            with self.subTest(lock=mutation), self.assertRaises(RuntimeError):
+                qualification.parse_lock(json.dumps(changed).encode())
         changed = copy.deepcopy(lock)
         changed['packages'][0]['sha256'] = 'not-a-digest'
         with self.assertRaises(RuntimeError):
             qualification.parse_lock(json.dumps(changed).encode())
         changed = copy.deepcopy(lock)
         changed['packages'].append(changed['packages'][0])
+        with self.assertRaises(RuntimeError):
+            qualification.parse_lock(json.dumps(changed).encode())
+        changed = copy.deepcopy(lock)
+        changed['packages'].append({key: value for key, value in lock['public_ca']['package'].items()
+                                    if key != 'pocket'})
         with self.assertRaises(RuntimeError):
             qualification.parse_lock(json.dumps(changed).encode())
         changed = copy.deepcopy(lock)

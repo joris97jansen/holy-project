@@ -1,8 +1,11 @@
 """Acquire locked Noble inputs and run disposable RD9a protocol qualification."""
 
 import argparse
+from io import BytesIO
 import contextlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import errno
 from contextlib import contextmanager
 import hashlib
@@ -19,10 +22,12 @@ import selectors
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import tarfile
 import threading
 import time
 import unittest
@@ -37,8 +42,9 @@ import validate
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = 'toolchain/rd9a-noble-amd64.lock.json'
+PUBLIC_CA = 'toolchain/rd9a-public-ca.pem'
 PROJECTION = (
-    'policy/crypto-v1.json', 'schemas/crypto-v1.schema.json', LOCK,
+    'policy/crypto-v1.json', 'schemas/crypto-v1.schema.json', LOCK, PUBLIC_CA,
     'scripts/ssh_policy.py', 'scripts/qualify_ssh.py', 'scripts/validate.py',
     'scripts/check_secrets.py', 'scripts/rd1_tools.py',
 )
@@ -86,11 +92,10 @@ SAFE_ROOT = re.compile(r'/tmp/[a-zA-Z0-9._-]+\Z')
 MAX_FILE_SIZE = 64 * 1024 * 1024
 MAX_CA_CERTIFICATES = 299
 MAX_CA_CERTIFICATE_BYTES = 16384
-CA_OBSERVED_SIZE_CAP = 65536
-CA_FAILURES = frozenset('''
-symlink nonregular incorrect-owner group-writable other-writable empty oversize invalid-size
-metadata-error read-error changed-during-read invalid-pem
-'''.split())
+MAX_CA_ARCHIVE_BYTES = 8 * 1024 * 1024
+MAX_CA_ARCHIVE_MEMBERS = 512
+CA_INVENTORY_DOMAIN = b'RD9a public CA inventory v1\0'
+CA_MANIFEST_DOMAIN = b'RD9a public CA certificate manifest v1\0'
 
 
 class QualificationError(RuntimeError):
@@ -110,7 +115,7 @@ class NativeUnavailable(QualificationError):
 
 DIAGNOSTIC_STAGES = frozenset('''
 command-line operation native-controller source-observation private-workspace docker-preflight
-frozen-projection dependency-lock registry-image-pull base-image-identity public-ca public-ca-inventory public-ca-file
+frozen-projection dependency-lock registry-image-pull base-image-identity public-ca public-ca-bundle
 acquisition-worker-preparation acquisition-container-creation acquisition-container-isolation
 acquisition-worker-execution acquisition-worker-initialization acquisition-worker-isolation
 acquisition-worker-artifact-download acquisition-worker-artifact-size acquisition-worker-artifact-output artifact-identity
@@ -129,11 +134,12 @@ native-noble-required native-cpu-unestablished unprivileged-controller-user-requ
 local-docker-unavailable invalid-source-commit private-workspace docker-native-security-profile
 local-docker-info daemon-registry-trust daemon-registry-certificate-overrides ambient-docker-config
 missing-projection-input projection-drift lock-profile lock-metadata lock-packages lock-missing-roots
+lock-public-ca public-ca-source public-ca-package-identity
 public-image-acquisition registry-response-oversize registry-invalid-http-framing
 registry-premature-eof registry-incomplete-chunked-response registry-missing-operation-completion
 registry-completion-identity registry-docker-error registry-deadline-expired registry-invalid-docker-message
 base-image-identity
-public-ca-package-inventory public-ca-package-version public-ca-package-integrity public-ca-inventory public-ca-inventory-encoding public-ca-file public-ca-pem
+public-ca-inventory public-ca-inventory-encoding public-ca-file public-ca-pem
 acquisition-worker-user acquisition-worker-preparation acquisition-worker-initialization
 acquisition-worker-isolation acquisition-worker-mounts acquisition-worker-artifact-download
 acquisition-worker-artifact-size acquisition-worker-artifact-output acquisition-worker-receipt
@@ -163,9 +169,7 @@ class StageDiagnostics:
 
     def record(self, stage, status, *, classification=None, category=None, exit_status=None,
                http_status=None, errno=None, truncated=None, artifact_ordinal=None,
-               ca_package_version=None, certificate_count=None, inventory_sha256=None,
-               certificate_ordinal=None, certificate_name_sha256=None, ca_failures=None,
-               file_mode=None, root_owned=None, file_size=None, file_size_capped=None):
+               certificate_count=None, ca_bundle_sha256=None):
         if stage not in DIAGNOSTIC_STAGES or status not in ('started', 'passed', 'failed', 'pending'):
             raise ValueError('unknown diagnostic stage or status')
         row = {'operation': self.operation, 'stage': stage, 'status': status}
@@ -178,31 +182,15 @@ class StageDiagnostics:
         for name, value, low, high in (
             ('exit_status', exit_status, -255, 255), ('http_status', http_status, 100, 599),
             ('errno', errno, 1, 255), ('artifact_ordinal', artifact_ordinal, 1, 64),
-            ('certificate_ordinal', certificate_ordinal, 1, MAX_CA_CERTIFICATES),
             ('certificate_count', certificate_count, 1, MAX_CA_CERTIFICATES),
-            ('file_mode', file_mode, 0, 0o177777), ('file_size', file_size, 0, CA_OBSERVED_SIZE_CAP),
         ):
             if type(value) is int and low <= value <= high:
                 row[name] = value
         if type(truncated) is bool:
             row['truncated'] = truncated
-        if type(root_owned) is bool:
-            row['root_owned'] = root_owned
-        if type(file_size_capped) is bool:
-            row['file_size_capped'] = file_size_capped
-        for name, value in (('inventory_sha256', inventory_sha256),
-                            ('certificate_name_sha256', certificate_name_sha256)):
-            if type(value) is str and HASH.fullmatch(value):
-                row[name] = value
-        if type(ca_package_version) is str and len(ca_package_version) <= 64 and VERSION.fullmatch(ca_package_version):
-            row['ca_package_version'] = ca_package_version
-        if (type(ca_failures) in (tuple, list) and 0 < len(ca_failures) <= 7
-                and all(type(item) is str and item in CA_FAILURES for item in ca_failures)
-                and len(set(ca_failures)) == len(ca_failures)):
-            row['ca_failures'] = list(ca_failures)
+        if type(ca_bundle_sha256) is str and HASH.fullmatch(ca_bundle_sha256):
+            row['ca_bundle_sha256'] = ca_bundle_sha256
         rendered = 'RD9a diagnostic ' + json.dumps(row, sort_keys=True, separators=(',', ':'))
-        if stage == 'public-ca-file' and len(rendered) > 512:
-            raise QualificationError('public-ca-file')
         print(rendered, flush=True)
 
     def failure(self, stage, error):
@@ -292,8 +280,8 @@ def valid_identity(name, arch, version):
 def parse_lock(raw):
     lock = rd1_tools.load_json(raw)
     require(closed(lock, ('schema_version', 'snapshot', 'image', 'keyring_sha256', 'metadata', 'packages', 'installed', 'executables',
-                          'linked_libraries'))
-            and type(lock['schema_version']) is int and lock['schema_version'] == 1
+                          'linked_libraries', 'public_ca'))
+            and type(lock['schema_version']) is int and lock['schema_version'] == 2
             and lock['snapshot'] == SNAPSHOT and lock['image'] == IMAGE and lock['keyring_sha256'] == KEYRING_SHA256,
             'lock-profile')
     metadata = lock['metadata']
@@ -313,7 +301,9 @@ def parse_lock(raw):
             and 0 < row['size'] <= MAX_FILE_SIZE and valid_digest(row['sha256']) for row in packages), 'lock-packages')
     identities = [(row['name'], row['architecture']) for row in packages]
     require(identities == sorted(set(identities)) and len({Path(row['path']).name for row in packages}) == len(packages)
-            and all(expected.get((row['name'], row['architecture'])) == row['version'] for row in packages),
+            and all(expected.get((row['name'], row['architecture'])) == row['version'] for row in packages)
+            and all(row['name'] != 'ca-certificates' for row in packages)
+            and all(name != 'ca-certificates' for name, _arch, _version in installed),
             'lock-package-inventory')
     roots = {row['name']: row['version'] for row in packages}
     require(all(roots.get(name) == version for name, version in PACKAGE_ROOTS.items()), 'lock-missing-roots')
@@ -323,6 +313,22 @@ def parse_lock(raw):
     require(isinstance(libraries, dict) and 0 < len(libraries) <= 64 and
             all(LIBRARY_PATH.fullmatch(path) and valid_digest(digest) for path, digest in libraries.items()),
             'lock-linked-runtime')
+    ca = lock['public_ca']
+    require(closed(ca, ('package', 'certificate_count', 'inventory_sha256',
+                        'certificate_manifest_sha256', 'bundle_size', 'bundle_sha256')),
+            'lock-public-ca')
+    package = ca['package']
+    require(closed(package, ('pocket', 'name', 'architecture', 'version', 'path', 'size', 'sha256'))
+            and package['pocket'] == 'noble-security' and package['name'] == 'ca-certificates'
+            and package['architecture'] == 'all' and valid_identity(package['name'], package['architecture'], package['version'])
+            and isinstance(package['path'], str) and PACKAGE_PATH.fullmatch(package['path']) is not None
+            and type(package['size']) is int and 0 < package['size'] <= MAX_FILE_SIZE
+            and valid_digest(package['sha256']) and package['path'] not in {row['path'] for row in packages}
+            and type(ca['certificate_count']) is int and 0 < ca['certificate_count'] <= MAX_CA_CERTIFICATES
+            and valid_digest(ca['inventory_sha256']) and valid_digest(ca['certificate_manifest_sha256'])
+            and type(ca['bundle_size']) is int and 0 < ca['bundle_size'] <
+            ca['certificate_count'] * MAX_CA_CERTIFICATE_BYTES
+            and valid_digest(ca['bundle_sha256']), 'lock-public-ca')
     return lock
 
 
@@ -658,165 +664,141 @@ def acquisition_plan(lock):
                    for name, (source, row) in sorted(entries.items()))
 
 
-def ca_metadata_failures(info):
-    failures = []
-    if stat.S_ISLNK(info.st_mode):
-        failures.append('symlink')
-    elif not stat.S_ISREG(info.st_mode):
-        failures.append('nonregular')
-    if info.st_uid != 0:
-        failures.append('incorrect-owner')
-    if info.st_mode & stat.S_IWGRP:
-        failures.append('group-writable')
-    if info.st_mode & stat.S_IWOTH:
-        failures.append('other-writable')
-    if info.st_size == 0:
-        failures.append('empty')
-    elif info.st_size < 0:
-        failures.append('invalid-size')
-    elif info.st_size >= MAX_CA_CERTIFICATE_BYTES:
-        failures.append('oversize')
-    return failures
+def ca_inventory_sha256(paths):
+    names = [path.encode('utf-8') for path in paths]
+    require(names == sorted(set(names)) and names, 'public-ca-inventory')
+    return hashlib.sha256(CA_INVENTORY_DOMAIN + b'\0'.join(names) + b'\0').hexdigest()
 
 
-def public_ca_bundle(controller, diagnostics):
-    command = ['/usr/bin/dpkg-query', '-L', 'ca-certificates']
-    status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
-    command_result('public-ca-package-inventory', status, capped)
+def ca_manifest_sha256(rows):
+    encoded = json.dumps(rows, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(CA_MANIFEST_DOMAIN + encoded).hexdigest()
+
+
+_CERTIFICATE = re.compile(rb'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n\Z')
+_BUNDLE_CERTIFICATE = re.compile(rb'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+?-----END CERTIFICATE-----\n')
+
+
+def valid_public_certificate(raw):
+    if not 0 < len(raw) < MAX_CA_CERTIFICATE_BYTES or _CERTIFICATE.fullmatch(raw) is None:
+        return False
     try:
-        listing = output.decode('utf-8')
-    except UnicodeDecodeError:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cadata=raw.decode('ascii'))
+    except (UnicodeError, ValueError, ssl.SSLError):
+        return False
+    return True
+
+
+def split_public_ca_bundle(raw):
+    certificates = [match.group() for match in _BUNDLE_CERTIFICATE.finditer(raw)]
+    require(certificates and len(certificates) <= MAX_CA_CERTIFICATES
+            and b''.join(certificates) == raw and all(valid_public_certificate(cert) for cert in certificates),
+            'public-ca-pem')
+    return certificates
+
+
+def canonical_ca_member_name(name, directory):
+    try:
+        encoded = name.encode('utf-8', 'strict')
+    except UnicodeError:
         raise QualificationError('public-ca-inventory-encoding', category='invalid-data') from None
-    if not listing.endswith('\n'):
-        raise QualificationError('public-ca-inventory', category='invalid-data')
-    records = listing[:-1].split('\n')
-    if not all(line.startswith('/') and not any(ord(char) < 32 or ord(char) == 127
-                                                 for char in line) for line in records):
-        raise QualificationError('public-ca-inventory', category='invalid-data')
-    certificates = []
-    for line in records:
-        path = Path(line)
-        if path.parent == PUBLIC_CA_DIRECTORY and line.endswith('.crt'):
-            try:
-                exact_bytes = os.fsencode(path) == line.encode('utf-8')
-            except UnicodeError:
-                exact_bytes = False
-            if not exact_bytes:
-                raise QualificationError('public-ca-inventory-encoding', category='invalid-data')
-            certificates.append(path)
-    certificates.sort()
-    require(0 < len(certificates) <= MAX_CA_CERTIFICATES and len(set(certificates)) == len(certificates),
+    require(0 < len(encoded) <= 512 and b'\0' not in encoded and not any(byte < 32 or byte == 127 for byte in encoded),
             'public-ca-inventory')
+    if name in ('.', './'):
+        require(directory, 'public-ca-inventory')
+        return '/'
+    require(name.startswith('./') and not name.startswith('.//'), 'public-ca-inventory')
+    stripped = name[2:]
+    if directory and stripped.endswith('/'):
+        stripped = stripped[:-1]
+    if not stripped:
+        require(directory and name == './', 'public-ca-inventory')
+        return '/'
+    require(not stripped.endswith('/') and '\\' not in stripped and all(part not in ('', '.', '..')
+            for part in stripped.split('/')), 'public-ca-inventory')
+    return '/' + stripped
 
-    command = ['/usr/bin/dpkg-query', '-W', '--showformat=${Version}\\n', 'ca-certificates']
-    status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
-    command_result('public-ca-package-version', status, capped)
+
+def derive_public_ca_from_tar(raw_tar):
+    """Derive public PEM bytes from a previously authenticated package data tar.
+
+    This function does not authenticate a .deb or decompress it. The reviewed
+    lock-construction procedure establishes both before invoking this parser.
+    """
+    require(type(raw_tar) is bytes and 2048 <= len(raw_tar) <= MAX_CA_ARCHIVE_BYTES
+            and len(raw_tar) % 512 == 0, 'public-ca-package-identity')
+    selected = {}
+    seen = set()
+    last_end = 0
     try:
-        version = output.decode('ascii')
-    except UnicodeDecodeError:
-        raise QualificationError('public-ca-package-version', category='invalid-data') from None
-    if not version.endswith('\n') or version.count('\n') != 1 or len(version) > 65 or not VERSION.fullmatch(version[:-1]):
-        raise QualificationError('public-ca-package-version', category='invalid-data')
-    version = version[:-1]
-    names = [os.fsencode(path) for path in certificates]
-    inventory_sha256 = hashlib.sha256(b'RD9a public CA inventory v1\0' + b'\0'.join(names) + b'\0').hexdigest()
-    diagnostics.record('public-ca-inventory', 'passed', ca_package_version=version,
-                       certificate_count=len(certificates), inventory_sha256=inventory_sha256)
+        with tarfile.open(fileobj=BytesIO(raw_tar), mode='r:') as archive:
+            for ordinal, member in enumerate(archive, 1):
+                require(ordinal <= MAX_CA_ARCHIVE_MEMBERS and member.type in (tarfile.REGTYPE, tarfile.AREGTYPE,
+                        tarfile.DIRTYPE) and set(member.pax_headers) <= {'path'}, 'public-ca-file')
+                canonical = canonical_ca_member_name(member.name, member.isdir())
+                require(canonical not in seen, 'public-ca-inventory')
+                seen.add(canonical)
+                last_end = max(last_end, ((member.offset_data + member.size + 511) // 512) * 512)
+                prefix = str(PUBLIC_CA_DIRECTORY) + '/'
+                if canonical == str(PUBLIC_CA_DIRECTORY):
+                    require(member.isdir(), 'public-ca-file')
+                    continue
+                if not canonical.startswith(prefix):
+                    continue
+                leaf = canonical[len(prefix):]
+                require(len(leaf) > 4 and '/' not in leaf and leaf.endswith('.crt'), 'public-ca-file')
+                require(member.isfile() and member.uid == 0 and member.gid == 0
+                        and not member.mode & (stat.S_IWGRP | stat.S_IWOTH)
+                        and 0 < member.size < MAX_CA_CERTIFICATE_BYTES, 'public-ca-file')
+                source = archive.extractfile(member)
+                require(source is not None, 'public-ca-file')
+                with source:
+                    certificate = source.read(MAX_CA_CERTIFICATE_BYTES)
+                require(len(certificate) == member.size and valid_public_certificate(certificate), 'public-ca-pem')
+                selected[canonical] = certificate
+                require(len(selected) <= MAX_CA_CERTIFICATES, 'public-ca-inventory')
+            require(not archive.pax_headers, 'public-ca-file')
+    except (tarfile.TarError, EOFError, OSError):
+        raise QualificationError('public-ca-file', category='invalid-data') from None
+    require(last_end > 0 and len(raw_tar) - last_end >= 1024 and not any(raw_tar[last_end:]),
+            'public-ca-file')
+    ordered = sorted(selected, key=lambda path: path.encode('utf-8'))
+    require(ordered, 'public-ca-inventory')
+    rows = [{'path': path, 'size': len(selected[path]), 'sha256': hashlib.sha256(selected[path]).hexdigest()}
+            for path in ordered]
+    return b''.join(selected[path] for path in ordered), rows
 
-    command = ['/usr/bin/dpkg', '--verify', 'ca-certificates']
-    status, output, capped = validate.capture_command(command, controller.environment, controller.root, 15)
-    command_result('public-ca-package-integrity', status, capped)
-    require(not any(str(PUBLIC_CA_DIRECTORY).encode() in line for line in output.splitlines()),
-            'public-ca-package-integrity')
 
-    def report(ordinal, path, failures, info=None, error=None):
-        observed = {}
-        if info is not None:
-            observed['file_mode'] = info.st_mode
-            observed['root_owned'] = info.st_uid == 0
-            if type(info.st_size) is int and info.st_size >= 0:
-                observed['file_size'] = min(info.st_size, CA_OBSERVED_SIZE_CAP)
-                observed['file_size_capped'] = info.st_size > CA_OBSERVED_SIZE_CAP
-        diagnostics.record('public-ca-file', 'failed', classification='public-ca-file',
-                           category='verification-error', certificate_ordinal=ordinal,
-                           certificate_name_sha256=hashlib.sha256(os.fsencode(path)).hexdigest(),
-                           ca_failures=failures, errno=error.errno if error is not None else None, **observed)
+def verify_public_ca_package(package_bytes, lock):
+    record = lock['public_ca']['package']
+    require(type(package_bytes) is bytes and len(package_bytes) == record['size']
+            and hashlib.sha256(package_bytes).hexdigest() == record['sha256'], 'public-ca-package-identity')
 
-    admitted = []
-    metadata_failed = False
-    for ordinal, path in enumerate(certificates, 1):
+
+def admit_public_ca(project, lock, diagnostics):
+    """Admit only the frozen, source-pinned public bundle; never inspect host CA files."""
+    record = lock['public_ca']
+    path = project / PUBLIC_CA
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            info = path.lstat()
-        except OSError as error:
-            report(ordinal, path, ['metadata-error'], error=error)
-            metadata_failed = True
-            continue
-        failures = ca_metadata_failures(info)
-        if failures:
-            report(ordinal, path, failures, info=info)
-            metadata_failed = True
-        else:
-            admitted.append((ordinal, path, info))
-    accepted = []
-    file_failed = metadata_failed
-    pem_failed = False
-    for ordinal, path, admitted_info in admitted:
-        descriptor = None
-        observed_info = admitted_info
-        error = None
-        failures = []
-        certificate = None
-        phase = 'open'
-        try:
-            descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-            phase = 'fstat'
-            observed_info = os.fstat(descriptor)
-            failures.extend(ca_metadata_failures(observed_info))
-            if (observed_info.st_dev, observed_info.st_ino) != (admitted_info.st_dev, admitted_info.st_ino):
-                failures.append('changed-during-read')
-            if not failures:
-                phase = 'read'
-                chunks = []
-                size = 0
-                while size < MAX_CA_CERTIFICATE_BYTES:
-                    chunk = os.read(descriptor, MAX_CA_CERTIFICATE_BYTES - size)
-                    if not chunk:
-                        break
-                    chunks.append(chunk)
-                    size += len(chunk)
-                certificate = b''.join(chunks)
-                if size >= MAX_CA_CERTIFICATE_BYTES:
-                    failures.append('oversize')
-                if size != observed_info.st_size:
-                    failures.append('changed-during-read')
-                if not failures and not re.fullmatch(
-                        rb'-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n',
-                        certificate):
-                    failures.append('invalid-pem')
-        except OSError as caught:
-            error = caught
-            failures.append('symlink' if caught.errno == errno.ELOOP else
-                            'metadata-error' if phase == 'fstat' else 'read-error')
+            info = os.fstat(descriptor)
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o644
+                    and info.st_size == record['bundle_size'], 'public-ca-source')
+            raw = os.read(descriptor, record['bundle_size'] + 1)
+            require(len(raw) == record['bundle_size'] and not os.read(descriptor, 1), 'public-ca-source')
         finally:
-            if descriptor is not None:
-                try:
-                    os.close(descriptor)
-                except OSError as caught:
-                    if 'read-error' not in failures:
-                        failures.append('read-error')
-                    if error is None:
-                        error = caught
-        if failures:
-            report(ordinal, path, failures, info=observed_info, error=error)
-            if 'invalid-pem' in failures:
-                pem_failed = True
-            if any(failure != 'invalid-pem' for failure in failures):
-                file_failed = True
-        else:
-            accepted.append(certificate)
-    if file_failed or pem_failed:
-        raise QualificationError('public-ca-file' if file_failed else 'public-ca-pem')
-    return b''.join(accepted)
+            os.close(descriptor)
+    except OSError:
+        raise QualificationError('public-ca-source', category='os-error') from None
+    require(hashlib.sha256(raw).hexdigest() == record['bundle_sha256'], 'public-ca-source')
+    certificates = split_public_ca_bundle(raw)
+    require(len(certificates) == record['certificate_count'], 'public-ca-source')
+    diagnostics.record('public-ca-bundle', 'passed', certificate_count=len(certificates),
+                       ca_bundle_sha256=hashlib.sha256(raw).hexdigest())
+    return raw
+
 
 def acquisition_options(input_dir, output_dir, uid, gid):
     require(uid > 0 and gid > 0, 'acquisition-worker-user')
@@ -965,7 +947,7 @@ def check_acquisition_worker(receipt, status, capped, artifact_count, diagnostic
                                  exit_status=status, truncated=False)
 
 
-def download_bundle(controller, base, lock):
+def download_bundle(controller, base, lock, ca):
     diagnostics = controller.diagnostics
     root = controller.root
     old = root / 'bundle'
@@ -992,10 +974,8 @@ def download_bundle(controller, base, lock):
             for name, contents in {'plan': plan, 'apt.conf': APT_ACQUISITION_CONFIG.encode('ascii')}.items():
                 (inputs / name).write_bytes(contents)
                 (inputs / name).chmod(0o644)
-        with diagnostics.stage('public-ca'):
-            ca = public_ca_bundle(controller, diagnostics)
-            (inputs / 'public-ca.pem').write_bytes(ca)
-            (inputs / 'public-ca.pem').chmod(0o644)
+        (inputs / 'public-ca.pem').write_bytes(ca)
+        (inputs / 'public-ca.pem').chmod(0o644)
         with controller.container(options, base, argv, create_stage='acquisition-container-creation') as identifier:
             with diagnostics.stage('acquisition-container-isolation'):
                 verify_acquisition_container(controller.object('container', identifier), inputs, staging, uid, gid)
@@ -1025,13 +1005,37 @@ def paragraphs(text):
 
 def verify_metadata(bundle, lock):
     wanted = {row['path']: row for row in lock['packages']}
+    ca_package = lock['public_ca']['package']
     authenticated = set()
+    ca_authenticated = 0
+    snapshot_time = datetime.strptime(SNAPSHOT, '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
     for pocket in POCKETS:
         index_path = bundle / f'{pocket}.Packages.xz'
         signed = (bundle / f'{pocket}.InRelease').read_text(encoding='ascii')
         header, separator, checksums = signed.partition('\nSHA256:\n')
+        components = re.findall(r'^Components: ([^\n]+)$', header, re.MULTILINE)
+        architectures = re.findall(r'^Architectures: ([^\n]+)$', header, re.MULTILINE)
         require(separator and f'\nSuite: {pocket}\n' in header and '\nOrigin: Ubuntu\n' in header
-                and '\nCodename: noble\n' in header, 'release-metadata-identity')
+                and '\nLabel: Ubuntu\n' in header and '\nCodename: noble\n' in header
+                and len(components) == len(architectures) == 1
+                and 'main' in components[0].split() and 'amd64' in architectures[0].split(),
+                'release-metadata-identity')
+        header_fields = {}
+        for line in header.splitlines():
+            if line.startswith(('Date: ', 'Valid-Until: ')):
+                key, value = line.split(': ', 1)
+                require(key not in header_fields, 'release-metadata-identity')
+                header_fields[key] = value
+        require('Date' in header_fields, 'release-metadata-identity')
+        try:
+            published = parsedate_to_datetime(header_fields['Date'])
+            expiry = (parsedate_to_datetime(header_fields['Valid-Until'])
+                      if 'Valid-Until' in header_fields else None)
+        except (TypeError, ValueError):
+            raise QualificationError('release-metadata-identity', category='invalid-data') from None
+        require(published.tzinfo is not None and published <= snapshot_time
+                and (expiry is None or expiry.tzinfo is not None and expiry >= snapshot_time),
+                'release-metadata-identity')
         table = []
         for line in checksums.splitlines():
             if not line.startswith(' '):
@@ -1045,6 +1049,12 @@ def verify_metadata(bundle, lock):
         require(len(index) <= MAX_FILE_SIZE, 'package-index-oversize')
         for fields in paragraphs(index):
             path = fields.get('Filename')
+            if pocket == ca_package['pocket'] and path == ca_package['path']:
+                ca_authenticated += 1
+                expected_ca = [ca_package['name'], ca_package['architecture'], ca_package['version'],
+                               str(ca_package['size']), ca_package['sha256']]
+                observed_ca = [fields.get(name) for name in ('Package', 'Architecture', 'Version', 'Size', 'SHA256')]
+                require(expected_ca == observed_ca and ca_authenticated == 1, 'public-ca-package-identity')
             if path in wanted:
                 row = wanted[path]
                 expected = [row['name'], row['architecture'], row['version'], str(row['size']), row['sha256']]
@@ -1052,6 +1062,7 @@ def verify_metadata(bundle, lock):
                 require(expected == observed, 'signed-package-identity')
                 authenticated.add(path)
     require(set(wanted) == authenticated, 'unsigned-package-path')
+    require(ca_authenticated == 1, 'public-ca-package-identity')
 
 
 def native_preflight():
@@ -1464,6 +1475,8 @@ def operation(action, root, commit, diagnostics):
             project_id = freeze(project, origin[1])
         with diagnostics.stage('dependency-lock'):
             lock = parse_lock((project / LOCK).read_bytes())
+        with diagnostics.stage('public-ca'):
+            ca = admit_public_ca(project, lock, diagnostics)
         receipt = root / 'acquisition.json'
         evidence = {'commit': commit, 'source': origin_id, 'projection': project_id}
         if action == 'acquire':
@@ -1478,7 +1491,7 @@ def operation(action, root, commit, diagnostics):
         with diagnostics.stage('base-image-identity'):
             base = controller.base_image()
         if action == 'acquire':
-            download_bundle(controller, base, lock)
+            download_bundle(controller, base, lock, ca)
         else:
             with diagnostics.stage('artifact-identity'):
                 verify_bundle(root / 'bundle', lock)
