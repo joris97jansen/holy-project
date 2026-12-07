@@ -1477,6 +1477,22 @@ def verified_observation(item, policy):
         if outcome == 'no-common-host-key':
             return offer == [_ECDSA]
         return outcome in ('unknown-host', 'changed-host', 'publickey-refused') and offer == []
+    fallback_fields = {
+        'fallback-comparator': ('output_empty', 'askpass_marker_created',
+                                'method_advertisement_present', 'advertised_methods_expected',
+                                'password_selected', 'server_password_refused', 'expected_refusal'),
+        'fallback-policy-client': ('output_empty', 'askpass_marker_created',
+                                   'explicit_key_offered', 'expected_refusal', 'fallback_selected'),
+    }
+    if kind in fallback_fields:
+        fields = fallback_fields[kind]
+        if not (closed(item, ('kind', 'exit_status', 'failure_classification', *fields)) and
+                type(item['exit_status']) is int and -128 <= item['exit_status'] <= 255 and
+                all(type(item[field]) is bool for field in fields)):
+            return False
+        expected = (p10_comparator_classification(item) if kind == 'fallback-comparator'
+                    else p10_policy_client_classification(item))
+        return item['failure_classification'] == expected
     return False
 
 
@@ -1525,7 +1541,10 @@ def render_protocol_report(transcript, status, project=ROOT, *, diagnostics=None
     observations = report['observations']
     require(isinstance(observations, list) and len(observations) <= 256 and
             all(isinstance(row, list) and len(row) == 2 and isinstance(row[0], str) and row[0] in observed and
-                verified_observation(row[1], policy) for row in observations), 'fixture-observation-shape')
+                verified_observation(row[1], policy) and
+                (row[1]['kind'] not in ('fallback-comparator', 'fallback-policy-client') or
+                 row[0].startswith('rd9a.protocol.test_P10_')) for row in observations),
+            'fixture-observation-shape')
     for case in sorted(PROTOCOL_IDS):
         print(f'{case}: {observed.get(case, "not-run")}', flush=True)
     for case, reason in events:
@@ -1544,7 +1563,8 @@ def render_protocol_report(transcript, status, project=ROOT, *, diagnostics=None
                 'account-specific-authorization', 'publickey-refused'},
         'P03': {'healthy-hybrid'}, 'P04': {'completed-rekey'}, 'P05': {'no-common-kex'},
         'P06': {'no-common-kex'}, 'P07': {'unknown-host'}, 'P08': {'changed-host'},
-        'P09': {'publickey-refused'}, 'P10': {'askpass-control', 'publickey-refused'},
+        'P09': {'publickey-refused'}, 'P10': {'askpass-control', 'askpass-scratch-cleanup',
+                                                   'publickey-refused'},
         'P11': {'no-common-host-key', 'publickey-refused'}, 'P12': {'changed-host', 'publickey-refused'},
         'P13': {'no-listener'}, 'P14': {'unknown-host', 'publickey-refused'},
         'P15': {'fresh-session', 'ambient-proxy-control', 'ambient-agent-authentication-control',
@@ -1572,6 +1592,21 @@ def render_protocol_report(transcript, status, project=ROOT, *, diagnostics=None
         if number == 'P04':
             require(any(len(row['exchanges']) > 1 and row['exchanges'][1]['after_authentication']
                         for row in rows if row['kind'] == 'transport'), 'fixture-missing-rekey-observation')
+        if number == 'P10':
+            comparator = [row for row in rows if row['kind'] == 'fallback-comparator']
+            policy_client = [row for row in rows if row['kind'] == 'fallback-policy-client']
+            require(len(comparator) == len(policy_client) == 1 and
+                    comparator[0]['exit_status'] == policy_client[0]['exit_status'] == 255 and
+                    all(comparator[0][field] is True for field in (
+                        'output_empty', 'askpass_marker_created', 'method_advertisement_present',
+                        'advertised_methods_expected', 'password_selected', 'server_password_refused',
+                        'expected_refusal')) and comparator[0]['failure_classification'] == 'passed' and
+                    all(policy_client[0][field] is True for field in (
+                        'output_empty', 'explicit_key_offered', 'expected_refusal')) and
+                    policy_client[0]['askpass_marker_created'] is False and
+                    policy_client[0]['fallback_selected'] is False and
+                    policy_client[0]['failure_classification'] == 'passed',
+                    'fixture-missing-fallback-evidence')
 
 
 def run_fixture(controller, project, projection_id, image, packages, executables, libraries):
@@ -1735,6 +1770,94 @@ def _matched(pattern, raw):
     return re.search(pattern, raw, re.MULTILINE) is not None
 
 
+_FALLBACK_METHODS = frozenset({b'publickey', b'password', b'keyboard-interactive'})
+
+
+def _p10_authentication_denied(raw):
+    lines = raw.splitlines()
+    if not lines:
+        return False
+    match = re.fullmatch(rb'rd9a@127\.0\.0\.1: Permission denied \(([a-z,-]+)\)\.', lines[-1])
+    if match is None:
+        return False
+    methods = match[1].split(b',')
+    return len(methods) == len(set(methods)) and set(methods) <= _FALLBACK_METHODS
+
+
+def p10_comparator_classification(evidence):
+    for passed, reason in (
+        (evidence['exit_status'] == 255, 'fallback-comparator-exit-status'),
+        (evidence['output_empty'], 'fallback-comparator-output'),
+        (evidence['askpass_marker_created'], 'fallback-comparator-askpass-marker'),
+        (evidence['method_advertisement_present'], 'fallback-comparator-advertisement-missing'),
+        (evidence['advertised_methods_expected'], 'fallback-comparator-advertised-methods'),
+        (evidence['password_selected'], 'fallback-comparator-password-not-selected'),
+        (evidence['server_password_refused'], 'fallback-comparator-server-password-not-refused'),
+        (evidence['expected_refusal'], 'fallback-comparator-refusal'),
+    ):
+        if not passed:
+            return reason
+    return 'passed'
+
+
+def p10_comparator_evidence(receipt, marker_exists, server_password_refused):
+    """Return only bounded observed predicates from the disposable password comparator."""
+    methods = re.findall(_METHODS, receipt.diagnostic, re.MULTILINE)
+    evidence = {
+        'exit_status': receipt.status,
+        'output_empty': not receipt.output,
+        'askpass_marker_created': marker_exists,
+        'method_advertisement_present': bool(methods),
+        'advertised_methods_expected': {frozenset(row.split(b',')) for row in methods} == {_FALLBACK_METHODS},
+        'password_selected': _matched(rb'^debug1: Next authentication method: password$', receipt.diagnostic),
+        'server_password_refused': server_password_refused,
+        'expected_refusal': _p10_authentication_denied(receipt.diagnostic),
+    }
+    return {**evidence, 'failure_classification': p10_comparator_classification(evidence)}
+
+
+def require_p10_comparator(evidence):
+    reason = p10_comparator_classification(evidence)
+    _protocol_require(evidence['failure_classification'] == reason, 'fallback-comparator-classification-inconsistent')
+    _protocol_require(reason == 'passed', reason)
+
+
+def p10_policy_client_classification(evidence):
+    for passed, reason in (
+        (evidence['exit_status'] == 255, 'policy-client-exit-status'),
+        (evidence['output_empty'], 'policy-client-output'),
+        (not evidence['askpass_marker_created'], 'policy-client-askpass-marker'),
+        (evidence['explicit_key_offered'], 'policy-client-explicit-key-not-offered'),
+        (evidence['expected_refusal'], 'policy-client-refusal'),
+        (not evidence['fallback_selected'], 'policy-client-fallback-selected'),
+    ):
+        if not passed:
+            return reason
+    return 'passed'
+
+
+def p10_policy_client_evidence(receipt, marker_exists, fingerprint):
+    """Separate the policy client's observed refusal from comparator observations."""
+    raw = receipt.diagnostic
+    evidence = {
+        'exit_status': receipt.status,
+        'output_empty': not receipt.output,
+        'askpass_marker_created': marker_exists,
+        'explicit_key_offered': _matched(rb'^debug1: Offering public key: .* ED25519 ' +
+                                         re.escape(fingerprint) + rb' explicit$', raw),
+        'expected_refusal': _p10_authentication_denied(raw),
+        'fallback_selected': _matched(rb'^debug1: Next authentication method: '
+                                      rb'(?:password|keyboard-interactive|hostbased|gssapi-with-mic)$', raw),
+    }
+    return {**evidence, 'failure_classification': p10_policy_client_classification(evidence)}
+
+
+def require_p10_policy_client(evidence):
+    reason = p10_policy_client_classification(evidence)
+    _protocol_require(evidence['failure_classification'] == reason, 'policy-client-classification-inconsistent')
+    _protocol_require(reason == 'passed', reason)
+
+
 def classify_ssh_failure(status, output, truncated, *, alias=_ALIAS):
     """Classify a completed SSH refusal only when the protocol stage is proven."""
     if status != 255 or truncated or not isinstance(output, bytes) or len(output) > _PROTOCOL_LIMIT:
@@ -1840,6 +1963,14 @@ def _runtime_options(line):
     fields = line.split()
     separator = fields.index('-')
     return fields[4], (set(fields[5].split(',')), fields[separator + 1])
+
+
+def p10_private_executable_mount(mountinfo):
+    """Admit only Docker's private executable /dev tmpfs for the synthetic helper."""
+    mounted = [options for target, options in map(_runtime_options, mountinfo.splitlines())
+               if target == '/dev']
+    return (len(mounted) == 1 and mounted[0][1] == 'tmpfs' and
+            {'rw', 'nosuid'} <= mounted[0][0] and 'noexec' not in mounted[0][0])
 
 
 def _check_worker(source, expected):
@@ -1949,6 +2080,17 @@ def _wait_for(check, reason, seconds=3):
             return
         time.sleep(0.02)
     raise ProtocolFailure(reason)
+
+
+def p10_server_password_refused(audit):
+    """Observe the pinned daemon's failed-password event without exporting its log."""
+    pattern = rb'^Failed password for rd9a from 127\.0\.0\.1 port [0-9]+ ssh2$'
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if audit.matches(pattern):
+            return True
+        time.sleep(0.02)
+    return False
 
 
 def _sshd_processes():
@@ -2395,8 +2537,26 @@ class ProtocolCases(unittest.TestCase):
 
     def test_P10_no_authentication_fallback(self):
         marker = self.client / 'askpass-called'
-        askpass = self.client / 'askpass'
-        self.client_write(askpass, b'#!/bin/sh\n/usr/bin/touch "$HOME/askpass-called"\n'
+        # /run and /tmp are noexec in the disposable fixture. Docker's /dev is a
+        # separate private tmpfs; admit its exact mount and ownership before use.
+        _protocol_require(p10_private_executable_mount(Path('/proc/self/mountinfo').read_text()),
+                          'p10-private-executable-scratch')
+        device = os.stat('/dev')
+        _protocol_require(not Path('/dev').is_symlink() and stat.S_ISDIR(device.st_mode) and
+                          device.st_uid == 0 and device.st_mode & 0o022 == 0 and
+                          device.st_mode & 0o005 == 0o005, 'p10-private-executable-scratch')
+        helper_temp = tempfile.TemporaryDirectory(prefix='rd9a-askpass-', dir='/dev')
+        helper_dir = Path(helper_temp.name)
+
+        def clean_helper():
+            helper_temp.cleanup()
+            _protocol_require(not helper_dir.exists(), 'p10-askpass-scratch-cleanup')
+            self.mark('askpass-scratch-cleanup')
+
+        self.addCleanup(clean_helper)
+        os.chown(helper_dir, _CLIENT_UID, _CLIENT_UID)
+        askpass = helper_dir / 'askpass'
+        self.client_write(askpass, b'#!/bin/sh\nset -eu\n/usr/bin/touch "$HOME/askpass-called"\n'
                           b'printf "RD9A synthetic wrong password\\n"\n', 0o700)
         environment = {**_protocol_env(self.client), 'SSH_ASKPASS': str(askpass), 'SSH_ASKPASS_REQUIRE': 'force',
                        'DISPLAY': 'rd9a-fixture'}
@@ -2413,25 +2573,25 @@ class ProtocolCases(unittest.TestCase):
                                   not marker.exists(), 'policy-server-fallback-method-advertised')
         alternatives = {'AuthenticationMethods': 'any', 'PasswordAuthentication': 'yes',
                         'KbdInteractiveAuthentication': 'yes'}
-        with self.listener(self.server_profile(changes=alternatives)):
+        _protocol_require(not marker.exists(), 'fallback-comparator-marker-not-fresh')
+        with self.listener(self.server_profile(changes=alternatives)) as audit:
             self.success(self.exchange())
             profile = self.client_profile(changes={'PreferredAuthentications': 'password', 'BatchMode': 'no',
                                                     'PasswordAuthentication': 'yes', 'NumberOfPasswordPrompts': '1'})
             comparator = self.exchange(profile, env=environment)
             self.transport(comparator)
-            _protocol_require(comparator.status == 255 and marker.is_file() and
-                              {frozenset(methods.split(b',')) for methods in
-                               re.findall(_METHODS, comparator.diagnostic, re.MULTILINE)} ==
-                              {frozenset({b'publickey', b'password', b'keyboard-interactive'})} and
-                              _matched(rb'^debug1: Next authentication method: password$', comparator.diagnostic),
-                              'fallback-comparator-not-exercised')
+            comparator_evidence = p10_comparator_evidence(comparator, marker.is_file(),
+                                                          p10_server_password_refused(audit))
+            self.observe('fallback-comparator', **comparator_evidence)
+            require_p10_comparator(comparator_evidence)
             marker.unlink()
+            _protocol_require(not marker.exists(), 'policy-client-marker-not-fresh')
             policy = self.exchange(self.client_profile(identity=self.negative_key), env=environment)
             self.transport(policy)
-            _protocol_require(policy.status == 255 and not policy.output and not marker.exists() and _matched(
-                              rb'^rd9a@127\.0\.0\.1: Permission denied \([a-z,-]+\)\.$', policy.diagnostic) and
-                              not _matched(rb'^debug1: Next authentication method: (?:password|keyboard-interactive|'
-                                           rb'hostbased|gssapi-with-mic)$', policy.diagnostic), 'policy-client-fallback')
+            policy_evidence = p10_policy_client_evidence(policy, marker.exists(),
+                                                         self.fingerprint(self.negative_key))
+            self.observe('fallback-policy-client', **policy_evidence)
+            require_p10_policy_client(policy_evidence)
         self.mark('askpass-control')
 
     def test_P11_disallowed_host_and_user_signatures(self):
@@ -2667,7 +2827,8 @@ PROTOCOL_REFUSALS = frozenset({
     'no-common-kex', 'no-common-host-key', 'no-common-cipher', 'unknown-host', 'changed-host', 'publickey-refused',
 })
 PROTOCOL_EVENTS = PROTOCOL_REFUSALS | frozenset({
-    'healthy-hybrid', 'completed-rekey', 'askpass-control', 'no-listener', 'cleanup-ok', 'fresh-session',
+    'healthy-hybrid', 'completed-rekey', 'askpass-control', 'askpass-scratch-cleanup',
+    'no-listener', 'cleanup-ok', 'fresh-session',
     'case-scratch-cleanup',
     'effective-classical-kex-control', 'effective-environment-control', 'account-specific-authorization',
     'ambient-proxy-control', 'ambient-agent-authentication-control', 'ambient-agent-authentication-refused',

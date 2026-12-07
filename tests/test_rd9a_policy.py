@@ -1441,12 +1441,219 @@ class PolicyCases(unittest.TestCase):
             self.assertNotEqual(0, missing.returncode)
             self.assertNotIn(b'admitted', missing.stdout)
 
+    def check_p10_executable_scratch(self, qualification):
+        """Admit only the fixture's single executable private /dev tmpfs."""
+        row = '32 21 0:7 / /dev rw,nosuid,relatime - tmpfs tmpfs rw\n'
+        self.assertTrue(qualification.p10_private_executable_mount(row))
+        for invalid in (
+            row.replace('rw,nosuid,relatime', 'rw,nosuid,noexec,relatime'),
+            row.replace('rw,nosuid,relatime', 'ro,nosuid,relatime'),
+            row.replace('rw,nosuid,relatime', 'rw,relatime'),
+            row.replace(' - tmpfs tmpfs rw', ' - ext4 /dev/synthetic rw'),
+            row + row.replace('32 21', '33 21'),
+            '32 21 0:7 / /tmp rw,nosuid,relatime - tmpfs tmpfs rw\n',
+        ):
+            with self.subTest(mountinfo=invalid):
+                self.assertFalse(qualification.p10_private_executable_mount(invalid))
+
+    def check_p10_fallback_evidence(self, qualification):
+        """Keep comparator and policy-client proof independently attributable and fail closed."""
+        q = qualification
+        canary = _DIAGNOSTIC_CANARY.encode()
+        methods = b'debug1: Authentications that can continue: publickey,password,keyboard-interactive\n'
+        selected = b'debug1: Next authentication method: password\n'
+        denied = b'rd9a@127.0.0.1: Permission denied (publickey,password,keyboard-interactive).\n'
+        comparator_raw = methods + selected + methods + canary + b'\n' + denied
+        comparator_receipt = q._ProtocolCapture(255, b'', comparator_raw, False)
+        comparator = q.p10_comparator_evidence(comparator_receipt, True, True)
+        self.assertEqual({
+            'exit_status': 255, 'output_empty': True, 'askpass_marker_created': True,
+            'method_advertisement_present': True, 'advertised_methods_expected': True,
+            'password_selected': True, 'server_password_refused': True, 'expected_refusal': True,
+            'failure_classification': 'passed',
+        }, comparator)
+        q.require_p10_comparator(comparator)
+        self.assertNotIn(_DIAGNOSTIC_CANARY, json.dumps(comparator))
+        self.assertTrue(q.verified_observation({'kind': 'fallback-comparator', **comparator}, self.policy))
+        for field, value, reason in (
+            ('exit_status', 0, 'fallback-comparator-exit-status'),
+            ('output_empty', False, 'fallback-comparator-output'),
+            ('askpass_marker_created', False, 'fallback-comparator-askpass-marker'),
+            ('method_advertisement_present', False, 'fallback-comparator-advertisement-missing'),
+            ('advertised_methods_expected', False, 'fallback-comparator-advertised-methods'),
+            ('password_selected', False, 'fallback-comparator-password-not-selected'),
+            ('server_password_refused', False, 'fallback-comparator-server-password-not-refused'),
+            ('expected_refusal', False, 'fallback-comparator-refusal'),
+        ):
+            with self.subTest(comparator_field=field):
+                altered = comparator | {field: value}
+                self.assertEqual(reason, q.p10_comparator_classification(altered))
+                with self.assertRaisesRegex(q.ProtocolFailure, 'fallback-comparator-classification-inconsistent'):
+                    q.require_p10_comparator(altered)
+                altered['failure_classification'] = reason
+                with self.assertRaisesRegex(q.ProtocolFailure, reason):
+                    q.require_p10_comparator(altered)
+        for raw, marker, server_refused, field in (
+            (comparator_raw.replace(methods, b''), True, True, 'method_advertisement_present'),
+            (comparator_raw.replace(methods, b'debug1: Authentications that can continue: publickey,password\n'),
+             True, True, 'advertised_methods_expected'),
+            (comparator_raw.replace(selected, b''), True, True, 'password_selected'),
+            (comparator_raw.replace(denied, b'Connection refused\n'), True, True, 'expected_refusal'),
+            (comparator_raw, False, True, 'askpass_marker_created'),
+            (comparator_raw, True, False, 'server_password_refused'),
+        ):
+            with self.subTest(comparator_observation=field):
+                observed = q.p10_comparator_evidence(q._ProtocolCapture(255, b'', raw, False),
+                                                     marker, server_refused)
+                self.assertFalse(observed[field])
+                self.assertNotIn(_DIAGNOSTIC_CANARY, json.dumps(observed))
+        server_audit = SimpleNamespace(matches=lambda pattern: re.search(
+            pattern, b'Failed password for rd9a from 127.0.0.1 port 41234 ssh2') is not None)
+        self.assertTrue(q.p10_server_password_refused(server_audit))
+        with patch.object(q.time, 'monotonic', side_effect=(0.0, 0.0, 3.0)), patch.object(
+                q.time, 'sleep') as sleep:
+            self.assertFalse(q.p10_server_password_refused(SimpleNamespace(matches=lambda _pattern: False)))
+            sleep.assert_called_once()
+        with self.assertRaisesRegex(q.ProtocolFailure, 'daemon-diagnostic-cap'):
+            q.p10_server_password_refused(SimpleNamespace(
+                matches=Mock(side_effect=q.ProtocolFailure('daemon-diagnostic-cap'))))
+        unrelated = q.p10_comparator_evidence(
+            q._ProtocolCapture(255, b'', b'Connection refused\n', False), False, False)
+        self.assertFalse(unrelated['expected_refusal'])
+        with self.assertRaises(q.ProtocolFailure):
+            q.require_p10_comparator(unrelated)
+
+        fingerprint = b'SHA256:fixture'
+        key_offer = b'debug1: Offering public key: /run/synthetic ED25519 SHA256:fixture explicit\n'
+        policy_raw = methods + key_offer + denied
+        policy_receipt = q._ProtocolCapture(255, b'', policy_raw, False)
+        policy = q.p10_policy_client_evidence(policy_receipt, False, fingerprint)
+        self.assertEqual({
+            'exit_status': 255, 'output_empty': True, 'askpass_marker_created': False,
+            'explicit_key_offered': True, 'expected_refusal': True, 'fallback_selected': False,
+            'failure_classification': 'passed',
+        }, policy)
+        q.require_p10_policy_client(policy)
+        self.assertTrue(q.verified_observation({'kind': 'fallback-policy-client', **policy}, self.policy))
+        for field, value, reason in (
+            ('exit_status', 0, 'policy-client-exit-status'),
+            ('output_empty', False, 'policy-client-output'),
+            ('askpass_marker_created', True, 'policy-client-askpass-marker'),
+            ('explicit_key_offered', False, 'policy-client-explicit-key-not-offered'),
+            ('expected_refusal', False, 'policy-client-refusal'),
+            ('fallback_selected', True, 'policy-client-fallback-selected'),
+        ):
+            with self.subTest(policy_field=field):
+                altered = policy | {field: value}
+                self.assertEqual(reason, q.p10_policy_client_classification(altered))
+                with self.assertRaisesRegex(q.ProtocolFailure, 'policy-client-classification-inconsistent'):
+                    q.require_p10_policy_client(altered)
+                altered['failure_classification'] = reason
+                with self.assertRaisesRegex(q.ProtocolFailure, reason):
+                    q.require_p10_policy_client(altered)
+        fallback = q.p10_policy_client_evidence(
+            q._ProtocolCapture(255, b'', methods + key_offer + selected + denied, False),
+            False, fingerprint)
+        self.assertTrue(fallback['fallback_selected'])
+        with self.assertRaisesRegex(q.ProtocolFailure, 'policy-client-fallback-selected'):
+            q.require_p10_policy_client(fallback)
+        absent_key = q.p10_policy_client_evidence(
+            q._ProtocolCapture(255, b'', methods + denied, False), False, fingerprint)
+        self.assertFalse(absent_key['explicit_key_offered'])
+
+        inconsistent_comparator = {'kind': 'fallback-comparator', **comparator,
+                                   'server_password_refused': False}
+        self.assertFalse(q.verified_observation(inconsistent_comparator, self.policy))
+        inconsistent_policy = {'kind': 'fallback-policy-client', **policy,
+                               'fallback_selected': True}
+        self.assertFalse(q.verified_observation(inconsistent_policy, self.policy))
+        for valid in ({'kind': 'fallback-comparator', **comparator},
+                      {'kind': 'fallback-policy-client', **policy}):
+            for invalid in (
+                valid | {'raw_transcript': _DIAGNOSTIC_CANARY},
+                {key: value for key, value in valid.items() if key != 'exit_status'},
+                valid | {'exit_status': True},
+                valid | {'exit_status': 256},
+                valid | {'output_empty': 1},
+                valid | {'failure_classification': _DIAGNOSTIC_CANARY},
+                {key: value for key, value in valid.items() if key != 'failure_classification'},
+            ):
+                with self.subTest(invalid_fallback_observation=invalid):
+                    self.assertFalse(q.verified_observation(invalid, self.policy))
+
+        case_id = 'rd9a.protocol.test_P10_no_authentication_fallback'
+        cipher = self.policy.ciphers[0]
+        transport = {'kind': 'transport', 'strict_kex': True, 'exchanges': [{
+            'kex': self.policy.kex[0], 'host_key': self.policy.host_key_algorithms[0],
+            'directions': [['server->client', cipher, '<implicit>', 'none'],
+                           ['client->server', cipher, '<implicit>', 'none']],
+            'newkeys_sent': True, 'newkeys_received': True, 'after_authentication': False,
+        }]}
+        authentication = {'kind': 'authenticated', 'method': 'publickey', 'user_signature': 'ssh-ed25519',
+                          'observed_uid': 1500, 'expected_uid': 1500}
+        refusal = {'kind': 'refusal', 'classification': 'publickey-refused', 'peer_offer': []}
+        report = {
+            'cases': {'discovered': [case_id], 'started': 1, 'cases': [[case_id, 'passed']], 'fixtures': []},
+            'events': [[case_id, event] for event in ('cleanup-ok', 'case-scratch-cleanup',
+                                                     'askpass-scratch-cleanup', 'askpass-control',
+                                                     'publickey-refused')],
+            'observations': [[case_id, value] for value in (transport, authentication, refusal,
+                               {'kind': 'fallback-comparator', **comparator},
+                               {'kind': 'fallback-policy-client', **policy})],
+            'linked_libraries': {'/usr/lib/libfixture.so': '0' * 64},
+        }
+        def render(value, status=0):
+            with redirect_stdout(io.StringIO()) as output, patch.object(
+                    q, 'PROTOCOL_IDS', frozenset({case_id})):
+                q.render_protocol_report(json.dumps(value).encode(), status)
+            return output.getvalue()
+
+        self.assertNotIn(_DIAGNOSTIC_CANARY, render(report))
+        missing_cleanup = copy.deepcopy(report)
+        missing_cleanup['events'] = [row for row in missing_cleanup['events']
+                                     if row[1] != 'askpass-scratch-cleanup']
+        with self.assertRaisesRegex(RuntimeError, 'fixture-missing-security-evidence'):
+            render(missing_cleanup)
+        for kind in ('fallback-comparator', 'fallback-policy-client'):
+            missing = copy.deepcopy(report)
+            missing['observations'] = [row for row in missing['observations'] if row[1]['kind'] != kind]
+            with self.subTest(missing_kind=kind), self.assertRaisesRegex(
+                    RuntimeError, 'fixture-missing-fallback-evidence'):
+                render(missing)
+        for field, value in (('askpass_marker_created', False),
+                             ('advertised_methods_expected', False),
+                             ('password_selected', False),
+                             ('server_password_refused', False),
+                             ('expected_refusal', False)):
+            failed = copy.deepcopy(report)
+            row = next(item[1] for item in failed['observations']
+                       if item[1]['kind'] == 'fallback-comparator')
+            row[field] = value
+            row['failure_classification'] = q.p10_comparator_classification(row)
+            with self.subTest(incomplete_comparator=field), self.assertRaisesRegex(
+                    RuntimeError, 'fixture-missing-fallback-evidence'):
+                render(failed)
+        failed = copy.deepcopy(report)
+        failed['observations'][-1][1]['fallback_selected'] = True
+        failed['observations'][-1][1]['failure_classification'] = q.p10_policy_client_classification(
+            failed['observations'][-1][1])
+        with self.assertRaisesRegex(RuntimeError, 'fixture-missing-fallback-evidence'):
+            render(failed)
+        malformed = copy.deepcopy(report)
+        malformed['observations'][-1][1]['raw_transcript'] = _DIAGNOSTIC_CANARY
+        with self.assertRaisesRegex(RuntimeError, 'fixture-observation-shape'):
+            render(malformed)
+        with self.assertRaisesRegex(RuntimeError, 'fixture-mandatory-tests'):
+            render(report, status=1)
+
     def test_rejection_and_receipt_accounting(self):
         import qualify_ssh as qualification
 
         self.check_subprocess_diagnostics(qualification)
         self.check_fixture_install_receipts(qualification)
         self.check_actual_fixture_shell_guards(qualification)
+        self.check_p10_executable_scratch(qualification)
+        self.check_p10_fallback_evidence(qualification)
 
         refused = (b'debug1: Connection established.\n'
                    b'debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6p1\n'
