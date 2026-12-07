@@ -1030,10 +1030,423 @@ class PolicyCases(unittest.TestCase):
         self.assertNotIn('errno', failure)
         self.assertNotIn('http_status', failure)
 
+    def check_fixture_install_receipts(self, qualification):
+        lock = qualification.parse_lock((ROOT / qualification.LOCK).read_bytes())
+        phases = qualification.FIXTURE_PHASES
+        self.assertEqual((
+            'offline-dependency-inventory', 'service-start-suppression',
+            'apt-transaction-preparation', 'apt-dependency-resolution',
+            'apt-dpkg-installation', 'generated-host-key-removal',
+            'synthetic-account-creation', 'synthetic-pam-configuration',
+        ), phases)
+
+        def marker(phase, status):
+            return f'RD9a fixture phase={phase} status={status}\n'.encode('ascii')
+
+        def complete():
+            return b''.join(marker(phase, status) for phase in phases for status in ('started', 'passed'))
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            qualification.parse_fixture_install(complete(), 0, False,
+                                                qualification.StageDiagnostics('qualify'), lock)
+        rows = [json.loads(line.removeprefix('RD9a diagnostic ')) for line in output.getvalue().splitlines()]
+        self.assertEqual([(phase, 'passed') for phase in phases],
+                         [(row['stage'], row['status']) for row in rows if row['status'] == 'passed'])
+        self.assertTrue(all(len(line) <= 400 and line.startswith('RD9a diagnostic ')
+                            for line in output.getvalue().splitlines()))
+
+        def fail(receipt, status=0, truncated=False):
+            def scenario(diagnostics):
+                with diagnostics.stage('offline-package-installation'):
+                    qualification.parse_fixture_install(receipt, status, truncated, diagnostics, lock)
+            return self.diagnostic_failure(qualification, 'qualify', scenario)
+
+        for index, phase in enumerate(phases):
+            preceding = b''.join(marker(name, state) for name in phases[:index]
+                                 for state in ('started', 'passed'))
+            with self.subTest(failed_phase=phase):
+                records = fail(preceding + marker(phase, 'started') +
+                               b'E: ' + _DIAGNOSTIC_CANARY.encode() + b'\n', 43)
+                self.failed_stage(records, phase, classification='fixture-unclassified-failure',
+                                  category='subprocess-exit', exit_status=43)
+                self.failed_stage(records, 'offline-package-installation', exit_status=43)
+
+        for label, receipt, status, truncated in (
+            ('missing', b'', 0, False),
+            ('progress-only', marker(phases[0], 'started'), 0, False),
+            ('duplicate', marker(phases[0], 'started') * 2, 0, False),
+            ('out-of-order', marker(phases[1], 'started') + complete(), 0, False),
+            ('malformed', b'RD9a fixture phase=' + _DIAGNOSTIC_CANARY.encode() + b' status=passed\n', 0, False),
+            ('nonzero-after-complete', complete(), 100, False),
+            ('truncated', complete(), 0, True),
+        ):
+            with self.subTest(label=label):
+                records = fail(receipt, status, truncated)
+                self.failed_stage(records, 'offline-package-installation')
+                self.assertFalse(any(row['stage'] == 'fixture-image-sealing' and row['status'] == 'passed'
+                                     for row in records))
+
+        before_apt = b''.join(marker(phase, state) for phase in phases[:4]
+                              for state in ('started', 'passed'))
+        apt_started = before_apt + marker('apt-dpkg-installation', 'started')
+        inventory_names = sorted(qualification.bundle_inventory(lock))
+        package_rows = {row['name']: row for row in lock['packages']}
+        def artifact_ordinal(name):
+            return inventory_names.index(Path(package_rows[name]['path']).name) + 1
+        adduser_ordinal = artifact_ordinal('adduser')
+        adduser_archive = Path(package_rows['adduser']['path']).name.encode('ascii')
+        cases = (
+            ('apt-local-path-not-absolute',
+             b"E: Internal Error, Pathname to install is not absolute 'adduser_3.137ubuntu1_all.deb'\n",
+             'apt-local-path-not-absolute', adduser_ordinal),
+            ('apt-dependency-resolution',
+             b'E: Unable to correct problems, you have held broken packages.\n',
+             'apt-dependency-resolution', None),
+            ('package-configuration-failed',
+             b'dpkg: error processing package adduser (--configure):\n',
+             'package-configuration-failed', adduser_ordinal),
+            ('package-unpack-failed',
+             b'dpkg: error processing archive /deps/' + adduser_archive + b' (--install):\n',
+             'apt-dpkg-install-failed', adduser_ordinal),
+            ('dpkg-generic-failure',
+             b'E: Sub-process /usr/bin/dpkg returned an error code (1)\n',
+             'apt-dpkg-install-failed', None),
+            ('unknown-error', b'E: ' + _DIAGNOSTIC_CANARY.encode() + b'\n',
+             'fixture-unclassified-failure', None),
+        )
+        for label, detail, classification, ordinal in cases:
+            with self.subTest(label=label):
+                records = fail(apt_started + detail, 100)
+                fields = {'classification': classification, 'category': 'subprocess-exit', 'exit_status': 100}
+                if ordinal is not None:
+                    fields['artifact_ordinal'] = ordinal
+                self.failed_stage(records, 'apt-dpkg-installation', **fields)
+                self.failed_stage(records, 'offline-package-installation', exit_status=100)
+
+        for name, expected in (('openssh-client', 26), ('openssh-server', 27), ('python3', 35)):
+            with self.subTest(package=name):
+                self.assertEqual(expected, artifact_ordinal(name))
+                archive = Path(package_rows[name]['path']).name.encode('ascii')
+                for detail, classification in (
+                    (b'dpkg: error processing package ' + name.encode('ascii') + b' (--configure):\n',
+                     'package-configuration-failed'),
+                    (b'dpkg: error processing archive /deps/' + archive + b' (--install):\n',
+                     'apt-dpkg-install-failed'),
+                ):
+                    records = fail(apt_started + detail, 100)
+                    self.failed_stage(records, 'apt-dpkg-installation', classification=classification,
+                                      artifact_ordinal=expected)
+
+        records = fail(apt_started + b'E: ' + _DIAGNOSTIC_CANARY.encode() + b'\n', 100)
+        self.assertTrue(all(_DIAGNOSTIC_CANARY not in json.dumps(row) for row in records))
+
+        def fixture_controller(diagnostics, receipt, status, *, cleanup_error=False):
+            controller = Mock(root=Path('/tmp/rd9a-fixture'), diagnostics=diagnostics)
+            controller.container.return_value = nullcontext('0' * 64)
+            controller.object.return_value = {
+                'Image': qualification.IMAGE['configuration'],
+                'Config': {'Image': qualification.IMAGE['configuration']},
+                'HostConfig': {'NetworkMode': 'none', 'Privileged': False,
+                               'SecurityOpt': ['no-new-privileges', 'apparmor=docker-default'], 'PortBindings': {},
+                               'PublishAllPorts': False, 'PidMode': '', 'UTSMode': ''},
+                'Mounts': [{'Type': 'bind', 'Destination': '/deps', 'RW': False,
+                            'Source': str(controller.root / 'bundle')}],
+                'AppArmorProfile': 'docker-default',
+            }
+            start = receipt if isinstance(receipt, Exception) else (status, receipt, False)
+            controller.capture.side_effect = [start, (0, b'', False)]
+
+            def checked(reason, *args, **_kwargs):
+                if reason == 'fixture-seal':
+                    return ('sha256:' + '0' * 64).encode('ascii')
+                if reason == 'fixture-image-cleanup' and cleanup_error:
+                    raise OSError(errno.EIO, _DIAGNOSTIC_CANARY)
+                return b''
+
+            controller.checked.side_effect = checked
+            return controller
+
+        diagnostics = qualification.StageDiagnostics('qualify')
+        controller = fixture_controller(diagnostics, complete(), 0)
+        with redirect_stdout(io.StringIO()), qualification.fixture_image(controller,
+                qualification.IMAGE['configuration'], lock) as image:
+            self.assertEqual('sha256:' + '0' * 64, image)
+        self.assertEqual(1, sum(call.args[0] == 'fixture-seal' for call in controller.checked.call_args_list))
+        create_options, _image, argv = controller.container.call_args.args
+        self.assertIn('--security-opt=apparmor=docker-default', create_options)
+        self.assertIn('--security-opt=no-new-privileges', create_options)
+        self.assertEqual(qualification.INSTALL_APPARMOR_GUARD + qualification.INSTALL, argv[1])
+
+        for field in ('Image', 'Config.Image'):
+            controller = None
+
+            def wrong_base(diagnostics):
+                nonlocal controller
+                controller = fixture_controller(diagnostics, complete(), 0)
+                if field == 'Image':
+                    controller.object.return_value['Image'] = 'sha256:' + '1' * 64
+                else:
+                    controller.object.return_value['Config']['Image'] = 'sha256:' + '1' * 64
+                with qualification.fixture_image(controller, qualification.IMAGE['configuration'], lock):
+                    self.fail('unexpected base image must not construct a fixture')
+
+            with self.subTest(wrong_base_field=field):
+                records = self.diagnostic_failure(qualification, 'qualify', wrong_base)
+                self.failed_stage(records, 'fixture-container-isolation',
+                                  classification='fixture-effective-isolation')
+                self.assertFalse(any(call.args[0] == 'fixture-seal' for call in controller.checked.call_args_list))
+                self.assertFalse(any(call.args[0] == 'start' for call in controller.capture.call_args_list))
+
+        for profile in (None, '', 'unconfined', 'wrong-profile'):
+            controller = None
+
+            def wrong_apparmor(diagnostics):
+                nonlocal controller
+                controller = fixture_controller(diagnostics, complete(), 0)
+                controller.object.return_value['AppArmorProfile'] = profile
+                with qualification.fixture_image(controller, qualification.IMAGE['configuration'], lock):
+                    self.fail('unapproved AppArmor profile must not construct a fixture')
+
+            with self.subTest(apparmor_profile=profile):
+                records = self.diagnostic_failure(qualification, 'qualify', wrong_apparmor)
+                self.failed_stage(records, 'fixture-container-isolation',
+                                  classification='fixture-effective-isolation')
+                self.assertFalse(any(call.args[0] == 'start' for call in controller.capture.call_args_list))
+                self.assertFalse(any(call.args[0] == 'fixture-seal' for call in controller.checked.call_args_list))
+        for options in (['no-new-privileges'],
+                        ['no-new-privileges', 'apparmor=unconfined'],
+                        ['apparmor=docker-default']):
+            controller = None
+
+            def wrong_options(diagnostics):
+                nonlocal controller
+                controller = fixture_controller(diagnostics, complete(), 0)
+                controller.object.return_value['HostConfig']['SecurityOpt'] = options
+                with qualification.fixture_image(controller, qualification.IMAGE['configuration'], lock):
+                    self.fail('unapproved security option must not construct a fixture')
+
+            with self.subTest(security_options=options):
+                records = self.diagnostic_failure(qualification, 'qualify', wrong_options)
+                self.failed_stage(records, 'fixture-container-isolation',
+                                  classification='fixture-effective-isolation')
+                self.assertFalse(any(call.args[0] == 'start' for call in controller.capture.call_args_list))
+                self.assertFalse(any(call.args[0] == 'fixture-seal' for call in controller.checked.call_args_list))
+
+        failures = (
+            ('apt-error', apt_started + b'E: ' + _DIAGNOSTIC_CANARY.encode() + b'\n', 100, False),
+            ('missing-receipt', b'', 0, False),
+            ('timeout', subprocess.TimeoutExpired([_DIAGNOSTIC_CANARY], 2,
+                                                 output=_DIAGNOSTIC_CANARY.encode()), 0, False),
+            ('apt-error-plus-cleanup', apt_started + b'E: ' + _DIAGNOSTIC_CANARY.encode() + b'\n', 100, True),
+        )
+        for label, receipt, status, cleanup_error in failures:
+            controller = None
+
+            def failed_fixture(diagnostics):
+                nonlocal controller
+                controller = fixture_controller(diagnostics, receipt, status, cleanup_error=cleanup_error)
+                with qualification.fixture_image(controller, qualification.IMAGE['configuration'], lock):
+                    self.fail('failed installation must not produce an image')
+
+            with self.subTest(label=label):
+                records = self.diagnostic_failure(qualification, 'qualify', failed_fixture)
+                self.failed_stage(records, 'offline-package-installation', **(
+                    {'category': 'subprocess-timeout'} if label == 'timeout' else
+                    {'classification': 'fixture-install-receipt'} if label == 'missing-receipt' else
+                    {'exit_status': 100}))
+                self.assertEqual(0, sum(call.args[0] == 'fixture-seal'
+                                        for call in controller.checked.call_args_list))
+                self.assertFalse(any(row['stage'] == 'fixture-image-sealing' for row in records))
+                cleanup = [row for row in records if row['stage'] == 'cleanup'
+                           and row['status'] in {'passed', 'failed'}]
+                self.assertEqual(1, len(cleanup))
+                self.assertEqual('failed' if cleanup_error else 'passed', cleanup[0]['status'])
+                if cleanup_error:
+                    self.failed_stage(records, 'cleanup', category='os-error', errno=errno.EIO)
+
+    def check_actual_fixture_shell_guards(self, qualification):
+        """Execute the shipped guard expressions with disposable paths and identities."""
+        lock = qualification.parse_lock((ROOT / qualification.LOCK).read_bytes())
+        lines = qualification.INSTALL.splitlines()
+        functions = '\n'.join(line for line in lines if line.startswith(('phase_start()', 'phase_pass()')))
+        self.assertEqual(2, len(functions.splitlines()))
+
+        def phase_body(phase):
+            begin = lines.index(f'phase_start {phase}')
+            end = lines.index(f'phase_pass {phase}', begin)
+            return lines[begin + 1:end]
+
+        def marker(phase, status):
+            return f'RD9a fixture phase={phase} status={status}\n'.encode('ascii')
+
+        with tempfile.TemporaryDirectory(prefix='rd9a-shell-guards-') as scratch:
+            scratch = Path(scratch)
+            def run(phase, commands, environment, *, passes, prelude=''):
+                script = (functions + '\n' + prelude + '\nphase_start ' + phase + '\n'
+                          + commands + '\nphase_pass ' + phase + '\n')
+                result = subprocess.run(['/bin/sh', '-ec', script], cwd=scratch,
+                                        env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', **environment},
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5, check=False)
+                self.assertLessEqual(len(result.stdout), 4096)
+                self.assertIn(marker(phase, 'started'), result.stdout)
+                if passes:
+                    self.assertEqual(0, result.returncode)
+                    self.assertIn(marker(phase, 'passed'), result.stdout)
+                else:
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertNotIn(marker(phase, 'passed'), result.stdout)
+                    prefix = b''.join(marker(name, state) for name in qualification.FIXTURE_PHASES[
+                        :qualification.FIXTURE_PHASES.index(phase)] for state in ('started', 'passed'))
+                    diagnostics = qualification.StageDiagnostics('qualify')
+                    observed = io.StringIO()
+                    with redirect_stdout(observed), self.assertRaises(qualification.QualificationError):
+                        qualification.parse_fixture_install(prefix + result.stdout, result.returncode,
+                                                            False, diagnostics, lock)
+                    self.assertNotIn('fixture-image-sealing', observed.getvalue())
+                return result
+
+            # The entire dependency guard block is extracted from INSTALL. Only the
+            # glob root is replaced, so /bin/sh evaluates the actual test commands.
+            deps = scratch / 'deps'
+            deps.mkdir()
+            archives = [deps / f'{index:02}.deb' for index in range(32)]
+            for archive in archives:
+                archive.write_bytes(b'fixture')
+            dependency = '\n'.join(phase_body('offline-dependency-inventory'))
+            self.assertIn('for archive do', dependency)
+            self.assertIn('[ -f "$archive" ] || exit 1', dependency)
+            self.assertIn('[ -r "$archive" ] || exit 1', dependency)
+            dependency = dependency.replace('/deps/*.deb', '"$RD9A_TEST_DEPS"/*.deb')
+            env = {'RD9A_TEST_DEPS': str(deps)}
+            run('offline-dependency-inventory', dependency, env, passes=True)
+            archives[-1].unlink()
+            run('offline-dependency-inventory', dependency, env, passes=False)
+            archives[-1].write_bytes(b'fixture')
+            for index in (0, 31):
+                with self.subTest(dependency='regular-file', position=index):
+                    archives[index].unlink()
+                    archives[index].mkdir()
+                    run('offline-dependency-inventory', dependency, env, passes=False)
+                    archives[index].rmdir()
+                    archives[index].write_bytes(b'fixture')
+                with self.subTest(dependency='readable-file', position=index):
+                    archives[index].chmod(0)
+                    try:
+                        run('offline-dependency-inventory', dependency, env, passes=False)
+                    finally:
+                        archives[index].chmod(0o600)
+
+            bin_dir = scratch / 'bin'
+            var_dir = scratch / 'var'
+            bin_dir.mkdir()
+            (var_dir / 'dpkg').mkdir(parents=True)
+            (var_dir / 'archives').mkdir()
+            for name in ('apt-get', 'dpkg'):
+                program = bin_dir / name
+                program.write_text('#!/bin/sh\nexit 0\n')
+                program.chmod(0o700)
+            preparation = '\n'.join(phase_body('apt-transaction-preparation'))
+            for source, target in (('/usr/bin/apt-get', '"$RD9A_TEST_BIN/apt-get"'),
+                                   ('/usr/bin/dpkg', '"$RD9A_TEST_BIN/dpkg"'),
+                                   ('/var/lib/dpkg', '"$RD9A_TEST_VAR/dpkg"'),
+                                   ('/var/cache/apt/archives', '"$RD9A_TEST_VAR/archives"')):
+                self.assertIn(source, preparation)
+                preparation = preparation.replace(source, target)
+            env = {'RD9A_TEST_BIN': str(bin_dir), 'RD9A_TEST_VAR': str(var_dir)}
+            run('apt-transaction-preparation', preparation, env, passes=True)
+            for path in (bin_dir / 'apt-get', bin_dir / 'dpkg', var_dir / 'dpkg', var_dir / 'archives'):
+                with self.subTest(preparation=path.name, location=path.parent.name):
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    run('apt-transaction-preparation', preparation, env, passes=False)
+                    if path.parent == bin_dir:
+                        path.write_text('#!/bin/sh\nexit 0\n')
+                        path.chmod(0o700)
+                    else:
+                        path.mkdir()
+
+            host = phase_body('generated-host-key-removal')
+            start = host.index('set -- /etc/ssh/ssh_host_*')
+            postremoval = '\n'.join(host[start:])
+            postremoval = postremoval.replace('set -- /etc/ssh/ssh_host_*',
+                                              'set -- "$RD9A_TEST_ETC"/ssh_host_*')
+            postremoval = postremoval.replace("'/etc/ssh/ssh_host_*'", '"$RD9A_TEST_ETC/ssh_host_*"')
+            postremoval = postremoval.replace('/usr/sbin/policy-rc.d',
+                                              '"$RD9A_TEST_ETC/policy-rc.d"')
+            etc = scratch / 'etc'
+            etc.mkdir()
+            env = {'RD9A_TEST_ETC': str(etc)}
+            run('generated-host-key-removal', postremoval, env, passes=True)
+            for count in (1, 2):
+                for number in range(count):
+                    (etc / f'ssh_host_{number}').write_bytes(b'fixture')
+                with self.subTest(remaining_host_keys=count):
+                    run('generated-host-key-removal', postremoval, env, passes=False)
+                for number in range(count):
+                    (etc / f'ssh_host_{number}').unlink()
+            policy_path = etc / 'policy-rc.d'
+            policy_path.write_text('#!/bin/sh\nexit 101\n')
+            policy_path.chmod(0o700)
+            run('generated-host-key-removal', postremoval, env, passes=False)
+            before_removal = next(line for line in host if line.startswith('[ -x /usr/sbin/policy-rc.d ]'))
+            before_removal = before_removal.replace('/usr/sbin/policy-rc.d',
+                                                    '"$RD9A_TEST_ETC/policy-rc.d"')
+            run('generated-host-key-removal', before_removal, env, passes=True)
+            policy_path.unlink()
+            run('generated-host-key-removal', before_removal, env, passes=False)
+
+            account = phase_body('synthetic-account-creation')
+            uid_checks = [line for line in account if '/usr/bin/id -u' in line]
+            self.assertEqual(2, len(uid_checks))
+            uid_checks = '\n'.join(uid_checks).replace('/usr/bin/id', 'rd9a_test_id')
+            uid_prelude = ("rd9a_test_id() { case \"$2\" in "
+                           "rd9a) printf '%s\\n' \"$RD9A_TEST_UID1\" ;; "
+                           "rd9a-client) printf '%s\\n' \"$RD9A_TEST_UID2\" ;; "
+                           "*) exit 1 ;; esac; }")
+            run('synthetic-account-creation', uid_checks,
+                {'RD9A_TEST_UID1': '1500', 'RD9A_TEST_UID2': '1501'}, passes=True,
+                prelude=uid_prelude)
+            for first, second in (('1499', '1501'), ('1500', '1499')):
+                with self.subTest(account_uids=(first, second)):
+                    run('synthetic-account-creation', uid_checks,
+                        {'RD9A_TEST_UID1': first, 'RD9A_TEST_UID2': second}, passes=False,
+                        prelude=uid_prelude)
+
+            # The worker must observe an enforced Docker profile before INSTALL.
+            self.assertIn('/proc/self/attr/current', qualification.INSTALL_APPARMOR_GUARD)
+            profile = scratch / 'apparmor-profile'
+            guard = qualification.INSTALL_APPARMOR_GUARD.replace('/proc/self/attr/current',
+                                                                 '"$RD9A_TEST_PROFILE"')
+            for value, passes in (('docker-default (enforce)\n', True),
+                                  ('unconfined\n', False),
+                                  ('docker-default (complain)\n', False)):
+                with self.subTest(worker_apparmor=value.strip()):
+                    profile.write_text(value)
+                    result = subprocess.run(['/bin/sh', '-ec', guard + '\nprintf "admitted\\n"\n'],
+                                            cwd=scratch, env={'PATH': '/usr/bin:/bin',
+                                                              'RD9A_TEST_PROFILE': str(profile)},
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            timeout=5, check=False)
+                    self.assertEqual(0 if passes else 1, result.returncode)
+                    self.assertEqual(b'admitted\n' if passes else b'', result.stdout)
+            profile.unlink()
+            missing = subprocess.run(['/bin/sh', '-ec', guard + '\nprintf "admitted\\n"\n'],
+                                     cwd=scratch, env={'PATH': '/usr/bin:/bin',
+                                                       'RD9A_TEST_PROFILE': str(profile)},
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5,
+                                     check=False)
+            self.assertNotEqual(0, missing.returncode)
+            self.assertNotIn(b'admitted', missing.stdout)
+
     def test_rejection_and_receipt_accounting(self):
         import qualify_ssh as qualification
 
         self.check_subprocess_diagnostics(qualification)
+        self.check_fixture_install_receipts(qualification)
+        self.check_actual_fixture_shell_guards(qualification)
 
         refused = (b'debug1: Connection established.\n'
                    b'debug1: Remote protocol version 2.0, remote software version OpenSSH_9.6p1\n'

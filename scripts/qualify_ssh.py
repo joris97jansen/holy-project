@@ -120,7 +120,11 @@ acquisition-worker-preparation acquisition-container-creation acquisition-contai
 acquisition-worker-execution acquisition-worker-initialization acquisition-worker-isolation
 acquisition-worker-artifact-download acquisition-worker-artifact-size acquisition-worker-artifact-output artifact-identity
 archive-signature signed-package-metadata source-reconciliation acquisition-receipt cleanup
-container-creation offline-package-installation installed-package-identity executable-identity
+container-creation fixture-container-isolation offline-package-installation
+offline-dependency-inventory service-start-suppression apt-transaction-preparation
+apt-dependency-resolution apt-dpkg-installation generated-host-key-removal
+synthetic-account-creation synthetic-pam-configuration fixture-image-sealing
+installed-package-identity executable-identity
 linked-library-identity fixture-isolation protocol-execution mandatory-receipt
 '''.split())
 DIAGNOSTIC_CATEGORIES = frozenset('''
@@ -147,7 +151,9 @@ snapshot-acquisition-worker bundle-already-present bundle-inventory bundle-byte-
 archive-signature archive-signer release-metadata-identity signed-package-index-identity
 signed-package-identity unsigned-package-path source-changed-during-qualification
 source-acquisition-drift acquisition-receipt-exists container-create container-id
-container-cleanup-inspection container-cleanup fixture-image-cleanup offline-package-install
+container-cleanup-inspection container-cleanup fixture-image-cleanup offline-package-install fixture-install-receipt fixture-unclassified-failure
+apt-local-path-not-absolute apt-dependency-resolution apt-dpkg-install-failed
+package-configuration-failed
 fixture-seal fixture-image-identity installed-identity-inventory installed-package-identity
 installed-executable-identity missing-executable-identity installed-closure-drift
 installed-executable-drift fixture-effective-isolation fixture-effective-mounts
@@ -1186,23 +1192,139 @@ def verify_archive_signatures(controller, base):
                 'archive-signer')
 
 
+FIXTURE_PHASES = (
+    'offline-dependency-inventory', 'service-start-suppression',
+    'apt-transaction-preparation', 'apt-dependency-resolution', 'apt-dpkg-installation',
+    'generated-host-key-removal', 'synthetic-account-creation', 'synthetic-pam-configuration',
+)
+FIXTURE_MARKER = re.compile(rb'RD9a fixture phase=([a-z-]+) status=(started|passed)\Z')
+
+# This script runs only in the disposable, network-denied installation container.
+# The explicit phase lines are parsed by the controller; APT output remains private.
 INSTALL = r'''
 export DEBIAN_FRONTEND=noninteractive
 umask 022
+phase_start() { printf 'RD9a fixture phase=%s status=started\n' "$1"; }
+phase_pass() { printf 'RD9a fixture phase=%s status=passed\n' "$1"; }
+phase_start offline-dependency-inventory
+set -- /deps/*.deb
+[ "$#" -eq 32 ] || exit 1
+for archive do
+    [ -f "$archive" ] || exit 1
+    [ -r "$archive" ] || exit 1
+done
+phase_pass offline-dependency-inventory
+phase_start service-start-suppression
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 /bin/chmod 0755 /usr/sbin/policy-rc.d
-/usr/bin/apt-get --no-download --no-install-recommends --yes \
+[ -x /usr/sbin/policy-rc.d ] || exit 1
+phase_pass service-start-suppression
+phase_start apt-transaction-preparation
+[ -x /usr/bin/apt-get ] || exit 1
+[ -x /usr/bin/dpkg ] || exit 1
+[ -w /var/lib/dpkg ] || exit 1
+[ -w /var/cache/apt/archives ] || exit 1
+phase_pass apt-transaction-preparation
+phase_start apt-dependency-resolution
+/usr/bin/apt-get --simulate --no-install-recommends --yes \
     -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- install /deps/*.deb
+phase_pass apt-dependency-resolution
+phase_start apt-dpkg-installation
+/usr/bin/apt-get --no-install-recommends --yes \
+    -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- install /deps/*.deb
+phase_pass apt-dpkg-installation
+phase_start generated-host-key-removal
+[ -x /usr/sbin/policy-rc.d ] || exit 1
 /bin/rm -f /etc/ssh/ssh_host_* /usr/sbin/policy-rc.d
+set -- /etc/ssh/ssh_host_*
+[ "$#" -eq 1 ] || exit 1
+[ "$1" = '/etc/ssh/ssh_host_*' ] || exit 1
+[ ! -e /usr/sbin/policy-rc.d ] || exit 1
+phase_pass generated-host-key-removal
+phase_start synthetic-account-creation
 /usr/sbin/groupadd -g 1500 rd9a
 /usr/sbin/groupadd -g 1501 rd9a-client
 /usr/sbin/useradd -M -u 1500 -g rd9a -d /run/rd9a-home -s /bin/sh -p 'RD9A-fixture-no-local-auth-hash' rd9a
 /usr/sbin/useradd -M -u 1501 -g rd9a-client -d /run/rd9a-client -s /bin/sh -p 'RD9A-fixture-no-local-auth-hash' rd9a-client
 /usr/sbin/usermod -aG rd9a rd9a-client
 /usr/sbin/usermod -aG rd9a -p 'RD9A-fixture-no-local-auth-hash' root
+[ "$(/usr/bin/id -u rd9a)" = 1500 ] || exit 1
+[ "$(/usr/bin/id -u rd9a-client)" = 1501 ] || exit 1
+phase_pass synthetic-account-creation
+phase_start synthetic-pam-configuration
 printf '%s\n' 'auth required pam_deny.so' 'account required pam_unix.so' \
     'session required pam_permit.so' > /etc/pam.d/sshd
+[ -s /etc/pam.d/sshd ] || exit 1
+phase_pass synthetic-pam-configuration
 '''
+
+# Runtime context is checked before invoking APT, in addition to pre-start inspect.
+# Kept separate from INSTALL so emulated package-order diagnostics remain possible.
+INSTALL_APPARMOR_GUARD = r'''
+profile=$(/bin/cat /proc/self/attr/current) || exit 1
+[ "$profile" = 'docker-default (enforce)' ] || exit 1
+'''
+
+
+def fixture_install_failure(output, phase, lock):
+    """Classify only recognized, lock-bound package-manager diagnostics."""
+    ordinals = {name: number for number, name in enumerate(sorted(bundle_inventory(lock)), 1)}
+    names = {Path(row['path']).name: ordinals[Path(row['path']).name] for row in lock['packages']}
+    packages = {}
+    for row in lock['packages']:
+        packages.setdefault(row['name'], []).append(ordinals[Path(row['path']).name])
+    for line in output.splitlines():
+        if phase == 'apt-dpkg-installation':
+            match = re.fullmatch(rb"E: Internal Error, Pathname to install is not absolute '([A-Za-z0-9_.+~-]+\.deb)'", line)
+            if match and match.group(1).decode('ascii') in names:
+                return 'apt-local-path-not-absolute', names[match.group(1).decode('ascii')]
+            match = re.fullmatch(rb'dpkg: error processing package ([a-z0-9][a-z0-9.+-]+) \(\-\-configure\):', line)
+            if match and len(packages.get(match.group(1).decode('ascii'), [])) == 1:
+                return 'package-configuration-failed', packages[match.group(1).decode('ascii')][0]
+            match = re.fullmatch(rb'dpkg: error processing archive /deps/([A-Za-z0-9_.+~-]+\.deb) \(\-\-install\):', line)
+            if match and match.group(1).decode('ascii') in names:
+                return 'apt-dpkg-install-failed', names[match.group(1).decode('ascii')]
+            if line == b'E: Sub-process /usr/bin/dpkg returned an error code (1)':
+                return 'apt-dpkg-install-failed', None
+        if phase in ('apt-dependency-resolution', 'apt-dpkg-installation') and line == b'E: Unable to correct problems, you have held broken packages.':
+            return 'apt-dependency-resolution', None
+    return 'fixture-unclassified-failure', None
+
+
+def parse_fixture_install(output, status, truncated, diagnostics, lock):
+    """Require every ordered phase and a successful outer Docker process before sealing."""
+    if truncated:
+        raise QualificationError('offline-package-install', category='subprocess-output-truncated',
+                                 exit_status=status, truncated=True)
+    observed = []
+    for line in output.splitlines():
+        if line.startswith(b'RD9a fixture'):
+            match = FIXTURE_MARKER.fullmatch(line)
+            require(match is not None, 'fixture-install-receipt')
+            observed.append((match.group(1).decode('ascii'), match.group(2).decode('ascii')))
+            require(len(observed) <= 2 * len(FIXTURE_PHASES), 'fixture-install-receipt')
+    index = 0
+    active = None
+    for phase, state in observed:
+        require(index < len(FIXTURE_PHASES) and phase == FIXTURE_PHASES[index], 'fixture-install-receipt')
+        if active is None:
+            require(state == 'started', 'fixture-install-receipt')
+            active = phase
+        else:
+            require(state == 'passed' and phase == active, 'fixture-install-receipt')
+            diagnostics.record(phase, 'passed')
+            active = None
+            index += 1
+    if status != 0:
+        if active is not None:
+            classification, ordinal = fixture_install_failure(output, active, lock)
+            diagnostics.record(active, 'failed', classification=classification, category='subprocess-exit',
+                               exit_status=status, truncated=False, artifact_ordinal=ordinal)
+        raise QualificationError('offline-package-install', category='subprocess-exit',
+                                 exit_status=status, truncated=False)
+    require(active is None and index == len(FIXTURE_PHASES), 'fixture-install-receipt')
+
+
 PACKAGE_QUERY = r"${db:Status-Abbrev}\t${Package}\t${Architecture}\t${Version}\n"
 
 
@@ -1238,16 +1360,38 @@ def installed_inventory(controller, image, lock):
     return packages, executables
 
 
+def verify_install_container(controller, identifier, base):
+    """Admit only the expected offline fixture construction container."""
+    container = controller.object('container', identifier)
+    host = container['HostConfig']
+    mounts = container['Mounts']
+    require(container['Image'] == base and container['Config']['Image'] == base
+            and host['NetworkMode'] == 'none' and host['Privileged'] is False
+            and host['SecurityOpt'] == ['no-new-privileges', 'apparmor=docker-default']
+            and not host['PortBindings'] and not host['PublishAllPorts']
+            and host['PidMode'] == '' and host['UTSMode'] == ''
+            and container.get('AppArmorProfile') == 'docker-default'
+            and len(mounts) == 1 and mounts[0]['Type'] == 'bind'
+            and mounts[0]['Destination'] == '/deps' and mounts[0]['RW'] is False
+            and mounts[0]['Source'] == str(controller.root / 'bundle'),
+            'fixture-effective-isolation')
+
+
 @contextmanager
-def fixture_image(controller, base):
+def fixture_image(controller, base, lock):
     options = ['--pull=never', '--network=none', '--platform=linux/amd64', '--security-opt=no-new-privileges',
+               '--security-opt=apparmor=docker-default',
                '--mount', bind(controller.root / 'bundle', '/deps'), '--entrypoint', '/bin/sh']
     tag = f'rd9a-fixture:{random_names.token_hex(12)}'
     primary = False
     try:
-        with controller.container(options, base, ['-ec', INSTALL]) as identifier:
+        with controller.container(options, base, ['-ec', INSTALL_APPARMOR_GUARD + INSTALL]) as identifier:
+            with controller.diagnostics.stage('fixture-container-isolation'):
+                verify_install_container(controller, identifier, base)
             with controller.diagnostics.stage('offline-package-installation'):
-                controller.checked('offline-package-install', 'start', '--attach', identifier, timeout=180)
+                status, output, truncated = controller.capture('start', '--attach', identifier, timeout=180)
+                parse_fixture_install(output, status, truncated, controller.diagnostics, lock)
+            with controller.diagnostics.stage('fixture-image-sealing'):
                 image = controller.checked('fixture-seal', 'commit', identifier, tag, timeout=90).decode().strip()
                 require(image.startswith('sha256:') and valid_digest(image[7:]), 'fixture-image-identity')
         yield image
@@ -1500,7 +1644,7 @@ def operation(action, root, commit, diagnostics):
         with diagnostics.stage('signed-package-metadata'):
             verify_metadata(root / 'bundle', lock)
         if action == 'qualify':
-            with fixture_image(controller, base) as image:
+            with fixture_image(controller, base, lock) as image:
                 packages, executables = installed_inventory(controller, image, lock)
                 run_fixture(controller, project, project_id, image, packages, executables, lock['linked_libraries'])
         with diagnostics.stage('source-reconciliation'):
