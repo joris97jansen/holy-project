@@ -1,11 +1,11 @@
 ---
-- name: Guard retired cloud infrastructure execution
+- name: Block legacy cloud provisioning
   hosts: localhost
   connection: local
   gather_facts: false
   tasks:
-    - name: Refuse deployment during RD1
+    - name: Refuse legacy execution
       ansible.builtin.fail:
-        msg: cloud.yml is retired during RD1. See docs/runbooks/offline-validation.md.
+        msg: cloud.yml is retired. See README.md for the current workflow.
       tags:
         - always

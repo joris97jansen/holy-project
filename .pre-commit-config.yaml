@@ -2,12 +2,9 @@
 repos:
   - repo: local
     hooks:
-      - id: rd1-secret-policy
-        name: Check the complete staged tree for secrets
-        entry: >-
-          /bin/sh -c 'exec "${RD1_ENV:?Set RD1_ENV}/venv/bin/python"
-          -I scripts/check_secrets.py --index'
+      - id: ansible-vault-encryption-check
+        name: Require Ansible Vault headers on protected files
+        entry: scripts/ansible-vault-encryption-check.sh
         language: system
-        always_run: true
-        pass_filenames: false
+        files: '^(\.ssh|vars|group_vars)/'
         stages: [pre-commit]

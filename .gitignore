@@ -1,0 +1,33 @@
+# Local credentials and authentication state
+.env
+.env.*
+!.env.example
+.envrc
+.netrc
+auth.json
+credentials.json
+.aws/
+.codex/
+.hcloud/
+.ssh/
+.vault[-_]pass*
+vault[-_]pass*
+
+# Private keys and local key bundles
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk
+id_rsa
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local development files
+.ansible/
+.venv/
+__pycache__/
+*.retry
+.DS_Store
