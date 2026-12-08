@@ -1,11 +1,11 @@
 ---
-- name: Guard retired server infrastructure execution
+- name: Block legacy server provisioning
   hosts: localhost
   connection: local
   gather_facts: false
   tasks:
-    - name: Refuse deployment during RD1
+    - name: Refuse legacy execution
       ansible.builtin.fail:
-        msg: server.yml is retired during RD1. See docs/runbooks/offline-validation.md.
+        msg: server.yml is retired. See README.md for the current workflow.
       tags:
         - always

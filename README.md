@@ -1,40 +1,49 @@
 # holy-project
 
-An Ansible-managed foundation for a small, reproducible remote engineering host. The first target is Borrowser. The intended names are `holy-project`, `holy-server` and `holy-firewall`. `holy-orchestrator` is reserved for later work.
+This is the Ansible repository for `holy-server`, an affordable Hetzner Cloud
+host intended to run Codex continuously to develop The Borrowser and, eventually,
+Continuum.
 
-## Current release boundary
+## Repository layout
 
-RD1 provides **offline repository validation**. `local.yml`, `cloud.yml`, `server.yml` and `bootstrap.sh` refuse deployment. The old web-hosting tasks are retired from the current tree. Existing servers, firewalls, workloads and credentials are outside the repository migration.
+| Path | Purpose |
+| --- | --- |
+| `cloud.yml`, `local.yml`, `server.yml` | Refuse calls to the retired cloud, workstation and server playbooks. |
+| `bootstrap.sh` | Refuses calls to the retired bootstrap script. |
+| `tasks/update_packages.yml` | Reusable Ubuntu apt maintenance tasks for a future playbook. |
+| `.ssh/`, `vars/` | Historical Ansible Vault files preserved for a separately approved migration. |
+| `Makefile` | Local syntax checks and the macOS clipboard command for reviewing changes. |
+| `.gitignore` | Common local credential, authentication and development paths to exclude from Git. |
+| `.pre-commit-config.yaml`, `scripts/` | Optional pre-commit hook that checks for Vault headers on protected files. |
 
-### 1. Prepare a validation environment
+## Local workflow
 
-On a native arm64 Mac, start with Git and an available Python 3.12 or newer for the tooling helper. Use a short private directory outside the checkout and your home directory. The helper installs the exact locked controller separately from the bootstrap Python.
+Work from the repository root with Git, Make, Bash and `ansible-core` on your
+`PATH`. The clipboard command uses `pbcopy` on macOS. To enable the optional
+Vault header check, install `pre-commit` and run `pre-commit install`.
 
-```bash
-BOOTSTRAP_PYTHON=/absolute/path/to/python3
-RD1_ENV=$(mktemp -d /private/tmp/holy-rd1.XXXXXXXX)
-export RD1_ENV
-"$BOOTSTRAP_PYTHON" -I scripts/rd1_tools.py acquire --root "$RD1_ENV"
-"$BOOTSTRAP_PYTHON" -I scripts/rd1_tools.py install --root "$RD1_ENV"
-```
+Run `make check` to check Git whitespace, shell syntax and Ansible playbook
+syntax locally. Then review `git status --short` and `git diff HEAD`, and open
+any untracked files. On macOS, `make cuc-diff` copies unstaged changes and
+untracked files that Git reports after applying its ignore rules. Inspect the
+copied diff before sharing it. A diff can still contain secrets in tracked files
+or at paths the ignore rules miss.
 
-Acquisition downloads public, integrity-pinned artifacts. Installation uses the verified local bundle. The [offline validation runbook](docs/runbooks/offline-validation.md) covers a transferred bundle, platform qualification, dependency refresh and recovery from an incomplete setup.
+Store real credentials, local authentication state and encryption recovery
+material outside the repository checkout. The Vault hook checks only the file
+header. Verify encryption validity and recoverability separately.
 
-### 2. Validate a local candidate
+## Deployment status
 
-```bash
-"$RD1_ENV/venv/bin/python" -I scripts/validate.py suite --root "$RD1_ENV" --candidate
-"$RD1_ENV/venv/bin/python" -I scripts/check_secrets.py --index
-```
+Deployment is pending. Until the replacement playbooks and inventory are
+available, use the local workflow above and leave the historical Vault files
+in place. The package maintenance tasks are currently unused.
 
-The suite checks the staged tree, unstaged work and nonignored untracked candidates. The second command checks the complete effective Git index, as the pre-commit hook does. The suite requires isolated execution and reports an unavailable platform lane as incomplete. Native Linux x86-64 uses the GitHub-hosted Ubuntu qualification definition with an isolated, credential-free filesystem and network namespace.
-
-### 3. Review boundaries before publication
-
-Read the [migration record](docs/rd1-migration.md) and [runbook index](docs/runbooks/README.md). Review a source-bound candidate manifest, full diff and actual check results. Hosted qualification is a separate step on the published candidate. Publication, live provisioning, credential migration and AWS execution each require their own authorization.
-
-## Proposed first host
-
-`holy-server` starts with **Hetzner CX33**, native x86-64 Ubuntu 24.04 LTS in Nuremberg if available, four shared vCPUs, 8 GB RAM, 80 GB system disk and one 100 GB encrypted engineering volume. Start with one active implementation agent, sequential review when needed and at most one heavy workload. Actual allocation, prices and workload suitability are later acceptance evidence. The working estimate is €21.20 per month before VAT, or €25.65 including Dutch VAT, using indicative volume and backup rates.
-
-The accepted design keeps hybrid post-quantum administrative SSH on private connectivity, strict host identity verification, operator-unlocked LUKS2 storage, independent encrypted backups and separate authority for work, review, administration and AWS. A reboot leaves the engineering volume locked until the operator unlocks it. AWS qualification retains Borrowser's existing AG4 controller. These are downstream requirements. [Migration and capacity gates](docs/rd1-migration.md)
+The intended workflow is to review the inventory and the Ansible changes,
+verify the target host and private access, and run the approved playbook from
+an operator workstation. Subsequent issues will establish the Hetzner x86-64
+Ubuntu LTS host, Tailscale, OpenSSH with hybrid post-quantum key exchange,
+LUKS2 engineering storage and automatic security updates. They will also add
+non-root Codex sessions in tmux, the Borrowser development environment,
+encrypted backup and recovery, and continuous execution of approved Borrowser
+GitHub issues.
