@@ -1,0 +1,38 @@
+default_permissions = "holy-development"
+allowed_permission_profiles = { holy-development = true }
+allowed_approval_policies = ["on-request"]
+allowed_approvals_reviewers = ["user"]
+allowed_login_methods = ["chatgpt"]
+cli_auth_credentials_store = "file"
+allow_login_shell = false
+
+[permissions.holy-development.network]
+enabled = false
+
+[permissions.holy-development.filesystem]
+":minimal" = "read"
+"~/borrowser" = "read"
+"~/.agents/skills" = "read"
+"{{ holy_engineer_home }}/.local/bin" = "read"
+"{{ holy_engineer_home }}/.local/opt" = "read"
+"{{ holy_rust_proxies }}" = "read"
+"{{ holy_engineer_env.RUSTUP_HOME }}" = "read"
+"~/.cargo" = "write"
+"~/.cache/tmp" = "write"
+"/tmp/tmux-{{ holy_dev_home.stat.uid }}" = "deny"
+"~/.codex/auth.json" = "deny"
+"~/.codex/.credentials.json" = "deny"
+"~/.codex/secrets" = "deny"
+"~/.config/gh" = "deny"
+"~/.cargo/credentials" = "deny"
+"~/.cargo/credentials.toml" = "deny"
+"~/.git-credentials" = "deny"
+"~/.config/git/credentials" = "deny"
+"~/.ssh" = "deny"
+
+[permissions.holy-development.filesystem.":workspace_roots"]
+"." = "write"
+".git" = "read"
+".agents" = "read"
+".codex" = "read"
+".aws" = "read"

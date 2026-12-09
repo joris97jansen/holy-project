@@ -1,14 +1,15 @@
 # holy-project
 
 Ansible configuration for `holy-server`, a persistent Hetzner Cloud host for
-future Borrowser and Continuum development. HS2 configures the host, direct
-OpenSSH access, updates and encrypted engineering storage. Codex, development tooling,
-persistent sessions and production backups belong to later issues.
+Borrowser development. HS2 configures the host, direct OpenSSH access, updates
+and encrypted engineering storage. HS3 provides a persistent Codex workflow
+with tmux. Live commissioning verified the interactive sandbox and a
+disposable edit-and-test run during complete client disconnection.
 
 | Path | Purpose |
 | --- | --- |
 | `inventory/example.yml` | Public example to copy outside the checkout. |
-| `playbooks/`, `tasks/` | Provision, configure and mount engineering storage. |
+| `playbooks/`, `tasks/` | Provision the host, configure it, mount engineering storage and install development tooling. |
 | `ansible.cfg`, `requirements.*`, `Makefile` | Controller settings, dependencies and entry points. |
 | `cloud.yml`, `local.yml`, `server.yml`, `bootstrap.sh` | Guards for the retired entry points. |
 | `.ssh/`, `vars/` | Historical Vault files. Leave these untouched. |
@@ -340,3 +341,245 @@ HS2 is accepted after recording live resource capacity, a clean repeated
 provision/configure/storage run, the SSH and public ingress checks, LUKS and
 account checks, security update status, independent Console access and a
 controlled reboot with manual storage recovery.
+
+## Install or update the development environment
+
+After review and authorization for live configuration, use the existing pinned
+admin connection and private inventory on the Mac. Follow the [unlock
+procedure](#maintain-reboot-and-recover) if the engineering Volume is locked.
+Stop engineering workloads before updating tooling.
+
+```sh
+export INVENTORY="$HOME/.config/holy-server/inventory.yml"
+make development
+```
+
+The playbook requires the open LUKS2 mapping and filesystem recorded in the
+inventory, mounted at `/srv/engineering`. Ubuntu Noble's signed APT repositories
+provide Git, GitHub CLI, tmux, Bubblewrap, measurement tools and Borrowser's
+Linux build dependencies. The playbook loads Ubuntu's AppArmor profile for
+`/usr/bin/bwrap`. It seeds Codex's native managed policy in
+`/etc/codex/requirements.toml`, then tests it as `holy-engineer` with
+synthetic credential files and a disposable tmux socket. Existing TOML is
+preserved. If provisioning reports conflicting settings, reconcile the
+reported keys with the templates and rerun. Remove legacy `sandbox_mode`
+and `sandbox_workspace_write` settings when migrating a user config.
+
+Codex 0.175.0 and Rustup 1.29.1 come from checksum-pinned upstream Linux
+releases. Update the version and corresponding SHA-256 together in
+`playbooks/development.yml`, review the upstream release, and rerun the playbook.
+Rustup selects Rust and its components from Borrowser's `rust-toolchain.toml`
+when prepared in the checkout. The initial inspected pin is Rust 1.92.0 with
+`rustfmt`, `clippy` and `rust-analyzer` on native AMD64. Repeat checkout
+preparation after the repository pin changes.
+Re-run the commissioning checks after tooling updates. [Codex release](https://github.com/openai/codex/releases/tag/rust-v0.175.0) · [Rustup release](https://blog.rust-lang.org/2026/09/01/Rustup-1.29.1/) · [OpenAI Linux sandbox setup](https://learn.chatgpt.com/docs/sandboxing#prerequisites)
+
+## Connect and authenticate
+
+Use the Mac Terminal or VS Code's integrated terminal with the existing pinned
+SSH alias. Use a login shell so the storage check and engineering environment
+run before you start tools. VS Code Remote SSH requires a separate integration
+decision because SSH forwarding is disabled.
+
+```sh
+ssh -F ~/.config/holy-server/ssh_config holy-engineering
+```
+
+As `holy-engineer`, enable device-code login in ChatGPT security settings or
+have the workspace admin permit it. Use the URL and one-time code presented in
+the terminal and confirm the account in the browser. Run login outside tmux or
+any recording session. Sign out with `codex logout` when retiring access.
+[OpenAI authentication](https://learn.chatgpt.com/docs/auth)
+
+```sh
+codex login --device-auth
+codex login status
+```
+
+For GitHub, create an expiring fine-grained token restricted to
+`joris97jansen/borrowser`. Set **Contents**, **Metadata**, **Issues**,
+**Pull requests**, **Actions**, and **Commit statuses** to **Read-only**.
+Grant zero account permissions. This scope supports Borrowser's existing
+engineering and qualification workflows and is available for future HS5 use
+after its own authorization. Publication and merging still require separate
+approval. Use the hidden prompt below. GitHub CLI stores the token in
+`$GH_CONFIG_DIR/hosts.yml` inside the private encrypted home. Check file
+permissions without printing its contents. Revoke expired or retired
+credentials in GitHub and run `gh auth logout --hostname github.com`.
+[GitHub token permissions](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) · [GitHub CLI login](https://cli.github.com/manual/gh_auth_login)
+
+```bash
+if read -rsp 'Borrowser read-only GitHub token: ' borrowser_token; then
+    printf '\n'
+    printf '%s\n' "$borrowser_token" | gh auth login --hostname github.com \
+        --git-protocol https --with-token --insecure-storage &&
+        gh auth setup-git --hostname github.com
+fi
+unset borrowser_token
+gh auth status --hostname github.com
+gh api repos/joris97jansen/borrowser --jq .full_name
+```
+
+Keep admin keys, infrastructure credentials and personal auth caches off the
+engineering host. Future publication requires separate approval. Use an
+authorized operator checkout or a short-lived repository-scoped credential
+with only the permissions the approved publish step needs. Keep write
+credentials out of the running agent session.
+
+## Work on Borrowser in tmux
+
+Clone with full history. Read Borrowser's README, toolchain file, Makefile
+and CI workflows from the checkout. Provision only approved existing personal
+instructions in `$CODEX_HOME/AGENTS.md` and skills in `~/.agents/skills` if
+needed. Verify the skills and their local dependencies on Linux. Follow
+Borrowser's intake, planning, dedicated branch, implementation, independent
+ChatGPT review and source-bound qualification steps. Obtain separate
+authorization for publication, merging and AWS operations.
+
+```sh
+gh repo clone joris97jansen/borrowser "$HOME/borrowser"
+cd "$HOME/borrowser"
+# Prepare the approved checkout or worktree after creating the issue branch.
+(
+    set -e
+    unset RUSTUP_TOOLCHAIN
+    rustup install --no-self-update
+    RUSTUP_AUTO_INSTALL=0 rustup show active-toolchain
+    test "$(rustc -vV | sed -n 's/^host: //p')" = x86_64-unknown-linux-gnu
+    rustup target list --installed | grep -Fx x86_64-unknown-linux-gnu
+    cargo fmt --version
+    cargo clippy --version
+    rust-analyzer --version
+    cargo fetch --locked
+)
+```
+
+Confirm that Rustup reports the checkout's `rust-toolchain.toml` as the active
+source and that preparation succeeds before launching Codex. The proxies under
+`~/.local/share/rust-proxies/bin` dispatch to toolchains in `$RUSTUP_HOME`.
+Cargo keeps its writable dependency cache in `$CARGO_HOME`.
+
+```sh
+tmux new-session -A -s borrowser
+# In the pane, change to the prepared branch or worktree before starting Codex.
+codex --no-daemon
+```
+
+Use `--no-daemon` with Codex 0.175.0 for fresh and resumed sessions. The
+embedded app server runs from the pinned installation under `~/.local/opt`,
+which the command sandbox can read. The shared background server's executable
+under `$CODEX_HOME/packages` is outside the sandbox's readable paths.
+[Codex CLI options](https://learn.chatgpt.com/docs/cli/reference)
+
+Keep worktrees under the engineering home. Verify `holy-development` and
+operator approvals via `/status`. Ordinary commands have workspace, Cargo
+cache and encrypted scratch write access. Git metadata is protected. The
+profile keeps the memory-backed tmux socket and credential files outside
+ordinary command access and disables command networking. The Codex client
+itself can authenticate and refresh credentials. Command shells inherit the
+environment from the checked login instead of rerunning its mount check inside
+the sandbox. Use the operator shell for
+GitHub access and dependency downloads. Explicitly approved out-of-sandbox
+commands run with the engineering account's access, which may include its
+credentials. Keep secrets out of command arguments and the launch environment.
+[Codex permission profiles](https://learn.chatgpt.com/docs/permissions)
+
+Use one engineering workload at a time. Cargo, Borrowser's Clippy targets
+and Rust test harnesses default to one worker. Review commands that explicitly
+override parallelism.
+
+Detach with `Ctrl-b d` and exit SSH. Reconnect using the same alias, run
+`tmux ls` and `tmux attach-session -t borrowser`, and inspect the pane and
+repository diff. Reply to an approval prompt only after reviewing the
+requested action. To stop, interrupt the active turn with `Ctrl-c`, run
+`/exit`, and exit the pane shell when work has stopped. If the CLI has
+exited, run `codex --no-daemon resume` from the same checkout and select the
+session, or pass its ID to `resume`. tmux survives client disconnects. After a
+server reboot, unlock the Volume and start a new tmux session to inspect and
+resume persisted work.
+
+If engineering login fails, check the mount and UUID from the pinned admin
+connection. If Codex's sandbox fails, inspect the installed `bwrap` and
+AppArmor profile before starting work. If a build runs out of space or is
+killed, check the encrypted scratch directory, filesystem usage, and the
+kernel journal before retrying. Keep swap disabled. HS4 covers backups and
+recovery. Complete its required recovery verification before using the server
+for valuable unattended work.
+
+## Commission HS3 and record measurements
+
+1. Apply `make development` and repeat it to check idempotence. From a fresh
+   engineering login record `id`, `codex --version`, `gh --version`,
+   `tmux -V`, `rustup --version`, and installed APT versions and origins with
+   `dpkg-query -W` and `apt-cache policy` for the playbook's package list.
+   Verify `sudo -n id` is denied and audit effective grants as admin with
+   `sudo -n -l -U holy-engineer`. Inspect the engineering account's credential
+   locations and environment variable **names** for unexpected admin, AWS,
+   Hetzner or forwarded agent access. Record the playbook's positive and
+   negative diagnostic probes. They exercise the named Linux sandbox with
+   synthetic state.
+2. Verify the token expires, selects only `joris97jansen/borrowser`, grants
+   read-only access to Contents, Metadata, Issues, Pull requests, Actions, and
+   Commit statuses, and has zero account permissions. Confirm authenticated
+   reads of repository metadata, contents, issues, pull requests, workflow
+   runs, and commit statuses without printing credentials. Authenticate Codex
+   and clone as above. Record Borrowser's commit and tree, then record
+   `rustc -vV`, `cargo -V`, `rustup component list --installed` and
+   `rustup target list --installed` from the checkout. Use `findmnt -T` on the
+   checkout, its target directory, `$CODEX_HOME`, `$GH_CONFIG_DIR`,
+   `$CARGO_HOME`, `$RUSTUP_HOME` and `$TMPDIR` after they exist. They should all
+   resolve to the encrypted Volume.
+   Check that `/tmp` and `/var/tmp` remain tmpfs and `swapon --show` is empty.
+3. Before starting a workload, record `vmstat 1 11`, `free -m`, and
+   `df -h / /srv/engineering /tmp /var/tmp`. Use a private evidence directory
+   under the encrypted home. After fetching dependencies, run the application's
+   debug build and the focused addressing lane sequentially:
+
+   ```sh
+   evidence=$(mktemp -d "$HOME/hs3-acceptance.XXXXXXXX")
+   /usr/bin/time -v -o "$evidence/build.time" cargo build --bin borrowser --locked --offline
+   /usr/bin/time -v -o "$evidence/test.time" cargo test -p addressing --locked --offline
+   /usr/bin/time -v -o "$evidence/conformance.time" env CARGO_NET_OFFLINE=true make conformance-addressing
+   ```
+
+   Record exit status, duration and peak process RSS for each. Sample
+   `vmstat 1` during the runs and record engineering-account cgroup
+   `memory.current` and `memory.peak` from
+   `/sys/fs/cgroup/user.slice/user-$(id -u).slice/` where available. The cgroup
+   peak may include earlier work and filesystem cache. During Codex work, also
+   sample `ps -C codex -o pid,etimes,pcpu,rss,comm`. Repeat the disk and tmpfs
+   readings, and use `du -sh` for the checkout, caches and scratch directory.
+   These builds and tests provide HS3 commissioning evidence. Borrowser's
+   full qualification runs through its existing GitHub Actions and any
+   separately approved conformance lanes.
+4. Create an isolated local branch from the recorded commit. In the interactive
+   session, verify the active profile and review mode with `/status`, run a
+   focused offline command, and confirm a write to a new file such as
+   `$HOME/hs3-approval-probe` requests operator approval. Deny the request
+   and confirm the file is absent. This checks the interactive policy and
+   approval path.
+   Assign one small
+   disposable task such as adding a deterministic addressing regression case
+   and running its targeted Cargo test offline. Start it in tmux, record the
+   pane PID and UTC time, and close every Mac SSH connection to the server
+   while the turn is in progress. On reconnect, compare the SSH journal's UTC
+   disconnect and reconnect times with the Codex session's timestamped edit and
+   test records. Inspect the diff and test outcome in the same tmux session.
+   Verify attachment from both terminal clients. If an approval interrupts the
+   run, confirm it waits safely and obtain a run with actual edit and test
+   activity inside the disconnected interval. Keep the disposable branch local.
+
+### Initial CPX22 measurements
+
+With one Cargo worker and no swap, the offline debug build took 12m 41s and
+peaked at 1,471 MiB process RSS. The addressing tests took 34s (51 passed) and
+the focused conformance lane took 8m 32s (22 passed, 2 unsupported). Idle RAM
+use was 441 MiB. The lowest available memory sampled during those runs was
+2,547 MiB, and the kernel recorded no OOM events.
+
+Codex added a disposable regression and passed all 52 addressing tests while
+the MacBook was disconnected. That 28.1s turn used 2.26 CPU seconds in the
+Codex process and peaked at 253 MiB sampled RSS. Reattachment worked from
+Mac Terminal and VS Code's integrated terminal. At closeout the OS disk used
+2.1 GiB and the encrypted Volume used 7.0 GiB. Keep one engineering workload
+at a time on the current CPX22.
