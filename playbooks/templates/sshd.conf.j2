@@ -1,0 +1,13 @@
+KexAlgorithms {{ holy_ssh_kex | join(',') }}
+PermitRootLogin no
+PubkeyAuthentication yes
+GSSAPIKeyExchange no
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+AuthorizedKeysFile .ssh/authorized_keys
+AllowUsers holy-admin holy-engineer
+DisableForwarding yes
+PermitUserEnvironment no
+PermitUserRC no

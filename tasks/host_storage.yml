@@ -1,0 +1,66 @@
+---
+- name: Read active swap
+  ansible.builtin.command: swapon --noheadings --show=NAME
+  register: holy_swap
+  changed_when: false
+
+- name: Disable active swap
+  ansible.builtin.command: swapoff --all
+  changed_when: true
+  when: holy_swap.stdout | trim | length > 0
+
+- name: Remove swap entries from fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^[^#\s]+\s+\S+\s+swap(?:\s|$)'
+    state: absent
+
+- name: Block normal systemd swap activation at boot
+  ansible.builtin.systemd_service:
+    name: swap.target
+    masked: true
+
+- name: Prevent crash dump collectors from starting
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    masked: true
+  loop:
+    - apport.service
+    - systemd-coredump.socket
+    - kdump-tools.service
+
+- name: Disable userspace core files and IP forwarding
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-holy-server.conf
+    sysctl_set: true
+    reload: false
+  loop:
+    - {name: kernel.core_pattern, value: '|/bin/false'}
+    - {name: net.ipv4.ip_forward, value: '0'}
+    - {name: net.ipv6.conf.all.forwarding, value: '0'}
+
+- name: Set the PAM hard limit for core files
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/90-holy-server.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: "* hard core 0\n"
+
+- name: Put scratch space on memory-backed filesystems
+  ansible.posix.mount:
+    path: "{{ item }}"
+    src: tmpfs
+    fstype: tmpfs
+    opts: rw,nosuid,nodev,mode=1777,size=1G
+    dump: '0'
+    passno: '0'
+    state: mounted
+  # Keep the pipelined module payload visible while mounting /tmp.
+  environment:
+    TMPDIR: /run
+  loop:
+    - /tmp
+    - /var/tmp

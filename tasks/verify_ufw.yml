@@ -1,0 +1,58 @@
+---
+- name: Read configured UFW user rules
+  ansible.builtin.command: ufw show added
+  environment:
+    LC_ALL: C
+  changed_when: false
+  register: holy_ufw_added
+  no_log: true
+
+- name: Read active UFW status and default policies
+  ansible.builtin.command: ufw status verbose
+  environment:
+    LC_ALL: C
+  changed_when: false
+  register: holy_ufw_status
+  no_log: true
+
+- name: Read the UFW IPv6 setting
+  ansible.builtin.slurp:
+    src: /etc/default/ufw
+  register: holy_ufw_defaults
+  no_log: true
+
+- name: Read persisted IPv6 user rules
+  ansible.builtin.slurp:
+    src: /etc/ufw/user6.rules
+  register: holy_ufw_ipv6_rules
+  no_log: true
+
+- name: Reject unexpected UFW rules or a different active policy
+  vars:
+    # UFW reports an explicit IPv4-only allowance with this canonical spelling.
+    holy_ufw_ssh_rule: 'ufw allow 22/tcp'
+    # UFW reports routing as disabled when kernel forwarding is off.
+    holy_ufw_default_policies:
+      - 'Default: deny (incoming), allow (outgoing), deny (routed)'
+      - 'Default: deny (incoming), allow (outgoing), disabled (routed)'
+    holy_ufw_rules: "{{ holy_ufw_added.stdout_lines | select('match', '^ufw ') | list }}"
+    holy_ufw_active_rules: >-
+      {{ holy_ufw_status.stdout_lines | map('trim') | map('regex_replace', '\s+', ' ')
+         | select('search', ' (ALLOW|DENY|REJECT|LIMIT) (IN|OUT|FWD) ') | list }}
+  ansible.builtin.assert:
+    that:
+      - holy_ufw_rules in [[], [holy_ufw_ssh_rule]]
+      # The canonical listing alone does not distinguish an inactive IPv6 rule.
+      - "(holy_ufw_ipv6_rules.content | b64decode) is not search('(?m)^### tuple ### ')"
+      - >-
+        (holy_ufw_allow_inactive | default(false) and 'Status: inactive' in holy_ufw_status.stdout_lines)
+        or (
+          'Status: active' in holy_ufw_status.stdout_lines
+          and holy_ufw_default_policies | intersect(holy_ufw_status.stdout_lines) | length == 1
+          and 'DEFAULT_FORWARD_POLICY="DROP"' in (holy_ufw_defaults.content | b64decode).splitlines()
+          and (holy_ufw_defaults.content | b64decode | regex_findall('(?m)^IPV6=(.*)$')) == ['yes']
+          and holy_ufw_rules == [holy_ufw_ssh_rule]
+          and holy_ufw_active_rules == ['22/tcp ALLOW IN Anywhere']
+        )
+    fail_msg: >-
+      UFW differs from the approved SSH policy. Inspect 'ufw show added' and 'ufw status verbose' in the Hetzner Console.

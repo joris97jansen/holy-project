@@ -1,0 +1,305 @@
+---
+- name: Provision or verify the approved Hetzner resources
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    holy_api: https://api.hetzner.cloud/v1
+    holy_api_token: "{{ lookup('ansible.builtin.env', 'HCLOUD_TOKEN', default=undef()) }}"
+    holy_labels:
+      managed-by: holy-project
+    holy_cloud_rules:
+      - direction: in
+        protocol: tcp
+        port: "22"
+        source_ips: ['0.0.0.0/0']
+  module_defaults:
+    group/hetzner.hcloud.all:
+      api_endpoint: "{{ holy_api }}"
+    ansible.builtin.uri:
+      headers:
+        Authorization: "Bearer {{ holy_api_token }}"
+      follow_redirects: none
+      use_netrc: false
+  tasks:
+    - name: Require an explicit action and a single intended server
+      ansible.builtin.assert:
+        that:
+          - groups.get('holy_server', []) == ['holy-server']
+          - lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0
+          - not ansible_check_mode
+          - holy_volume_gb is integer and 10 <= holy_volume_gb <= 10240
+          - holy_server_type is match('^[a-z0-9]+$')
+          - holy_location is match('^[a-z0-9]+$')
+          - holy_server_id is none or (holy_server_id is integer and holy_server_id > 0)
+          - holy_firewall_id is none or (holy_firewall_id is integer and holy_firewall_id > 0)
+          - holy_volume_id is none or (holy_volume_id is integer and holy_volume_id > 0)
+          - >-
+            (holy_create | default(false) | bool)
+            or (holy_server_id is not none and holy_firewall_id is not none and holy_volume_id is not none)
+        fail_msg: Supply the recorded numeric IDs, or explicitly authorize initial creation in the dedicated project.
+
+    - name: Read project servers
+      hetzner.hcloud.server_info:
+        api_token: "{{ holy_api_token }}"
+      register: holy_servers
+      no_log: true
+
+    - name: Read firewalls named holy-firewall
+      hetzner.hcloud.firewall_info:
+        api_token: "{{ holy_api_token }}"
+        name: holy-firewall
+      register: holy_firewalls
+      no_log: true
+
+    - name: Read volumes named holy-engineering
+      hetzner.hcloud.volume_info:
+        api_token: "{{ holy_api_token }}"
+        name: holy-engineering
+      register: holy_volumes
+      no_log: true
+
+    - name: Require recorded identities or absence before creation
+      ansible.builtin.assert:
+        that:
+          - holy_servers.hcloud_server_info | map(attribute='id') | list == ([holy_server_id] if holy_server_id else [])
+          - holy_firewalls.hcloud_firewall_info | map(attribute='id') | list == ([holy_firewall_id] if holy_firewall_id else [])
+          - holy_volumes.hcloud_volume_info | map(attribute='id') | list == ([holy_volume_id] if holy_volume_id else [])
+          - holy_server_id is none or holy_firewall_id is not none
+          - holy_volume_id is none or holy_server_id is not none
+        fail_msg: Unexpected, missing or unrecorded resource. Review the project in Hetzner Console and stop on drift.
+
+    - name: Check the recorded firewall and inbound policy
+      vars:
+        holy_firewall: "{{ holy_firewalls.hcloud_firewall_info | first }}"
+        holy_rule: "{{ holy_firewall.rules | first | default({}) }}"
+      ansible.builtin.assert:
+        that:
+          - holy_firewall.labels['managed-by'] | default('') == 'holy-project'
+          - holy_firewall.applied_to | map(attribute='type') | list == (['server'] if holy_server_id else [])
+          - holy_firewall.applied_to | map(attribute='server') | map('int') | list == ([holy_server_id] if holy_server_id else [])
+          - holy_firewall.rules | length == 1
+          - holy_rule.direction == 'in' and holy_rule.protocol == 'tcp'
+          - holy_rule.port | string == '22'
+          - holy_rule.source_ips == holy_cloud_rules[0].source_ips
+        fail_msg: The recorded firewall attachment or inbound policy differs from the planned state.
+      when: holy_firewall_id is not none
+
+    - name: Check the recorded engineering volume
+      vars:
+        holy_volume: "{{ holy_volumes.hcloud_volume_info | first }}"
+      ansible.builtin.assert:
+        that:
+          - holy_volume.labels['managed-by'] | default('') == 'holy-project'
+          - holy_volume.location == holy_location
+          - holy_volume.size | int == holy_volume_gb
+          - holy_volume.server == 'holy-server'
+          - holy_volume.linux_device == '/dev/disk/by-id/scsi-0HC_Volume_' ~ holy_volume_id
+        fail_msg: The approved volume's size, location, attachment or device path differs from the inventory.
+      when: holy_volume_id is not none
+
+    - name: Reject protection drift on recorded resources before making cloud changes
+      ansible.builtin.assert:
+        that:
+          - >-
+            holy_server_id is none or (holy_servers.hcloud_server_info[0].delete_protection
+            and holy_servers.hcloud_server_info[0].rebuild_protection)
+          - holy_volume_id is none or holy_volumes.hcloud_volume_info[0].delete_protection
+        fail_msg: >-
+          A recorded server lacks delete or rebuild protection, or the recorded Volume lacks delete protection.
+          Confirm the affected resource in Hetzner Console and explicitly authorize repair with holy_repair_protection=true.
+      when: not (holy_repair_protection | default(false) | bool)
+
+    - name: Preflight the new server inputs
+      when: holy_server_id is none
+      block:
+        - name: Check SSH inputs
+          ansible.builtin.import_tasks: ../tasks/validate_ssh.yml
+
+        - name: Require the qualified Ubuntu bootstrap algorithm and the recorded SSH key ID
+          ansible.builtin.assert:
+            that:
+              - holy_ssh_kex == ['sntrup761x25519-sha512@openssh.com']
+              - holy_hetzner_ssh_key_id is integer and holy_hetzner_ssh_key_id > 0
+
+        - name: Read the registered bootstrap SSH key
+          hetzner.hcloud.ssh_key_info:
+            api_token: "{{ holy_api_token }}"
+            id: "{{ holy_hetzner_ssh_key_id }}"
+          register: holy_provider_key
+          no_log: true
+
+        - name: Read the proposed server type
+          hetzner.hcloud.server_type_info:
+            api_token: "{{ holy_api_token }}"
+            name: "{{ holy_server_type }}"
+          register: holy_type
+          no_log: true
+
+        - name: Read the supported Ubuntu LTS image
+          hetzner.hcloud.image_info:
+            api_token: "{{ holy_api_token }}"
+            name: ubuntu-24.04
+            architecture: x86
+            type: system
+          register: holy_image
+          no_log: true
+
+        - name: Verify the bootstrap key, x86 server type and Ubuntu image
+          ansible.builtin.assert:
+            that:
+              - holy_provider_key.hcloud_ssh_key_info | length == 1
+              - holy_provider_key.hcloud_ssh_key_info[0].public_key.split()[:2] == holy_admin_key.split()[:2]
+              - holy_type.hcloud_server_type_info | length == 1
+              - holy_type.hcloud_server_type_info[0].architecture == 'x86'
+              - >-
+                holy_type.hcloud_server_type_info[0].locations
+                | selectattr('name', 'equalto', holy_location)
+                | selectattr('available', 'equalto', true)
+                | list | length == 1
+              - holy_image.hcloud_image_info | length == 1
+              - holy_image.hcloud_image_info[0].status == 'available'
+              - holy_image.hcloud_image_info[0].type == 'system'
+          no_log: true
+
+    # The collection's present state can also update a same-name resource.
+    # POST on a resource collection is create-only, including on concurrent name conflicts.
+    - name: Create the SSH firewall before exposing a server
+      ansible.builtin.uri:
+        url: "{{ holy_api }}/firewalls"
+        method: POST
+        status_code: 201
+        body_format: json
+        body:
+          name: holy-firewall
+          labels: "{{ holy_labels }}"
+          rules: "{{ holy_cloud_rules }}"
+      register: holy_new_firewall
+      changed_when: true
+      no_log: true
+      when: holy_firewall_id is none
+
+    - name: Select the verified or newly created firewall ID
+      ansible.builtin.set_fact:
+        holy_target_firewall_id: "{{ holy_firewall_id or holy_new_firewall.json.firewall.id }}"
+
+    - name: Create the server with its SSH firewall attached
+      ansible.builtin.uri:
+        url: "{{ holy_api }}/servers"
+        method: POST
+        status_code: 201
+        body_format: json
+        body:
+          name: holy-server
+          server_type: "{{ holy_server_type }}"
+          location: "{{ holy_location }}"
+          image: "{{ holy_image.hcloud_image_info[0].id }}"
+          public_net:
+            enable_ipv4: true
+            enable_ipv6: true
+          firewalls:
+            - firewall: "{{ holy_target_firewall_id }}"
+          ssh_keys: ["{{ holy_hetzner_ssh_key_id }}"]
+          labels: "{{ holy_labels }}"
+          start_after_create: false
+          user_data: "{{ lookup('ansible.builtin.template', 'cloud-init.yml.j2') }}"
+      register: holy_new_server
+      changed_when: true
+      no_log: true
+      when: holy_server_id is none
+
+    - name: Wait for server creation and firewall attachment
+      ansible.builtin.include_tasks: ../tasks/wait_hcloud_action.yml
+      loop: >-
+        {{ [] if holy_new_server is skipped
+           else [holy_new_server.json.action] + (holy_new_server.json.next_actions | default([])) }}
+      loop_control:
+        loop_var: holy_action
+        label: "{{ holy_action.command }}"
+      when: holy_new_server is not skipped
+
+    - name: Read the exact server before attaching storage
+      vars:
+        holy_target_server_id: "{{ holy_server_id or holy_new_server.json.server.id }}"
+      ansible.builtin.uri:
+        url: "{{ holy_api }}/servers/{{ holy_target_server_id }}"
+      register: holy_server_details
+      no_log: true
+
+    - name: Check the server configuration and firewall attachment
+      vars:
+        holy_server: "{{ holy_server_details.json.server }}"
+      ansible.builtin.assert:
+        that:
+          - holy_server.name == 'holy-server'
+          - holy_server.labels['managed-by'] | default('') == 'holy-project'
+          - holy_server.image.name == 'ubuntu-24.04'
+          - holy_server.image.architecture == 'x86'
+          - holy_server.server_type.name == holy_server_type
+          - (holy_server.location.name | default('')) == holy_location or (holy_server.datacenter.location.name | default('')) == holy_location
+          - holy_server.public_net.firewalls | map(attribute='id') | list == [holy_target_firewall_id]
+          - holy_server.public_net.firewalls[0].status == 'applied'
+          - holy_server.public_net.ipv4.ip is string and holy_server.public_net.ipv4.ip | length > 0
+          - holy_server.public_net.ipv6.ip is string and holy_server.public_net.ipv6.ip | length > 0
+          - holy_server.private_net | length == 0
+          - holy_server.public_net.floating_ips | length == 0
+          - not holy_server.rescue_enabled
+          - holy_server.backup_window is none
+        fail_msg: The approved server's image, type, location or networking differs from the inventory.
+
+    - name: Create and attach an unformatted engineering volume
+      ansible.builtin.uri:
+        url: "{{ holy_api }}/volumes"
+        method: POST
+        status_code: 201
+        body_format: json
+        body:
+          name: holy-engineering
+          size: "{{ holy_volume_gb }}"
+          server: "{{ holy_server_details.json.server.id }}"
+          automount: false
+          labels: "{{ holy_labels }}"
+      register: holy_new_volume
+      changed_when: true
+      no_log: true
+      when: holy_volume_id is none
+
+    - name: Wait for volume creation and attachment
+      ansible.builtin.include_tasks: ../tasks/wait_hcloud_action.yml
+      loop: >-
+        {{ [] if holy_new_volume is skipped
+           else [holy_new_volume.json.action] + (holy_new_volume.json.next_actions | default([])) }}
+      loop_control:
+        loop_var: holy_action
+        label: "{{ holy_action.command }}"
+      when: holy_new_volume is not skipped
+
+    - name: Protect the exact server from deletion and rebuild
+      hetzner.hcloud.server:
+        api_token: "{{ holy_api_token }}"
+        id: "{{ holy_server_details.json.server.id }}"
+        state: created
+        delete_protection: true
+        rebuild_protection: true
+      no_log: true
+      when:
+        - holy_server_id is none or holy_repair_protection | default(false) | bool
+        - not (holy_server_details.json.server.protection.delete and holy_server_details.json.server.protection.rebuild)
+
+    - name: Protect the exact volume from deletion
+      hetzner.hcloud.volume:
+        api_token: "{{ holy_api_token }}"
+        id: "{{ holy_volume_id or holy_new_volume.json.volume.id }}"
+        delete_protection: true
+      no_log: true
+      when:
+        - holy_volume_id is none or holy_repair_protection | default(false) | bool
+        - holy_volume_id is none or not holy_volumes.hcloud_volume_info[0].delete_protection
+
+    - name: Start the new server after the firewall and protections are in place
+      hetzner.hcloud.server:
+        api_token: "{{ holy_api_token }}"
+        id: "{{ holy_server_details.json.server.id }}"
+        state: started
+      no_log: true
+      when: holy_new_server is not skipped

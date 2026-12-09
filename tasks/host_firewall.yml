@@ -1,0 +1,45 @@
+---
+- name: Check UFW for unexpected rules before initial setup or maintenance
+  ansible.builtin.import_tasks: verify_ufw.yml
+  vars:
+    holy_ufw_allow_inactive: true
+
+- name: Enable the firewall on first configuration
+  when: "'Status: inactive' in holy_ufw_status.stdout_lines"
+  block:
+    - name: Require an independent recovery path before enabling UFW
+      ansible.builtin.assert:
+        that: holy_console_verified | default(false) | bool
+        fail_msg: Test independent Hetzner Console login and sudo, then run configure with holy_console_verified=true.
+
+    - name: Enable UFW IPv6 coverage
+      ansible.builtin.lineinfile:
+        path: /etc/default/ufw
+        regexp: '^IPV6='
+        line: IPV6=yes
+
+    - name: Allow inbound TCP 22 over IPv4
+      community.general.ufw:
+        rule: allow
+        direction: in
+        proto: tcp
+        port: '22'
+        from_ip: '0.0.0.0/0'
+
+    - name: Deny other incoming and routed connections
+      community.general.ufw:
+        policy: deny
+        direction: "{{ item }}"
+      loop: [incoming, routed]
+
+    - name: Permit outbound connections
+      community.general.ufw:
+        policy: allow
+        direction: outgoing
+
+    - name: Enable the Ubuntu firewall
+      community.general.ufw:
+        state: enabled
+
+- name: Verify the active host firewall
+  ansible.builtin.import_tasks: verify_ufw.yml

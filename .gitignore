@@ -31,3 +31,7 @@ id_rsa
 __pycache__/
 *.retry
 .DS_Store
+
+# Keep only the public inventory example in Git.
+inventory/*
+!inventory/example.yml
