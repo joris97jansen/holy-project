@@ -1,0 +1,252 @@
+---
+- name: Install development tooling on the unlocked engineering Volume
+  hosts: holy_server
+  remote_user: holy-admin
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    holy_volume_device: "/dev/disk/by-id/scsi-0HC_Volume_{{ holy_volume_id }}"
+    holy_mapper: /dev/mapper/holy-engineering
+    holy_mountpoint: /srv/engineering
+    holy_engineer_home: /srv/engineering/holy-engineer
+    holy_codex_version: '0.175.0'
+    holy_codex_archive: codex-package-x86_64-unknown-linux-musl.tar.gz
+    holy_codex_sha256: b9ee41b79c26c8317001828fc6dd4ea30b38c8b191ec53ae8d56bf3148672281
+    holy_rustup_version: '1.29.1'
+    holy_rustup_sha256: dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
+    holy_codex_release: "{{ holy_engineer_home }}/.local/opt/codex-{{ holy_codex_version }}"
+    holy_rust_proxies: "{{ holy_engineer_home }}/.local/share/rust-proxies"
+    holy_engineer_env:
+      CODEX_HOME: "{{ holy_engineer_home }}/.codex"
+      CODEX_SQLITE_HOME: "{{ holy_engineer_home }}/.codex"
+      XDG_CONFIG_HOME: "{{ holy_engineer_home }}/.config"
+      XDG_CACHE_HOME: "{{ holy_engineer_home }}/.cache"
+      XDG_DATA_HOME: "{{ holy_engineer_home }}/.local/share"
+      XDG_STATE_HOME: "{{ holy_engineer_home }}/.local/state"
+      GH_CONFIG_DIR: "{{ holy_engineer_home }}/.config/gh"
+      RUSTUP_HOME: "{{ holy_engineer_home }}/.rustup"
+      CARGO_HOME: "{{ holy_engineer_home }}/.cargo"
+      TMPDIR: "{{ holy_engineer_home }}/.cache/tmp"
+      TMUX_TMPDIR: /tmp
+      CARGO_BUILD_JOBS: '1'
+      CLIPPY_JOBS: '1'
+      RUST_TEST_THREADS: '1'
+  tasks:
+    - name: Require the commissioned host and recorded storage identities
+      ansible.builtin.assert:
+        that:
+          - groups['holy_server'] == ['holy-server']
+          - ansible_user == 'holy-admin'
+          - holy_server_id is integer and holy_server_id > 0
+          - ansible_port | default(22) | int == 22
+          - holy_volume_id is integer and holy_volume_id > 0
+          - holy_luks_uuid is match('^[a-f0-9-]{36}$')
+          - holy_filesystem_uuid is match('^[a-f0-9-]{36}$')
+
+    - name: Verify the IPv4 SSH connection
+      ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Read platform facts on the intended host
+      ansible.builtin.setup:
+        gather_subset: ['!all', min]
+
+    - name: Require Ubuntu Noble AMD64
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.architecture == 'x86_64'
+
+    - name: Verify the encrypted engineering device
+      ansible.builtin.import_tasks: ../tasks/verify_engineering_device.yml
+
+    - name: Require the verified device already mounted at the engineering mountpoint
+      ansible.builtin.command: "findmnt --raw --noheadings --output MAJ:MIN --mountpoint {{ holy_mountpoint }}"
+      register: holy_dev_mount
+      changed_when: false
+      failed_when: holy_dev_mount.rc != 0 or holy_dev_mount.stdout != (holy_mapping.stdout | from_json).blockdevices[0]['maj:min']
+
+    - name: Inspect the engineering home
+      ansible.builtin.stat:
+        path: "{{ holy_engineer_home }}"
+        follow: false
+      register: holy_dev_home
+
+    - name: Verify the private home already provisioned by HS2
+      ansible.builtin.assert:
+        that:
+          - holy_dev_home.stat.isdir | default(false)
+          - holy_dev_home.stat.pw_name == 'holy-engineer'
+          - holy_dev_home.stat.gr_name == 'holy-engineer'
+          - holy_dev_home.stat.mode == '0700'
+
+    - name: Require the home to be on the verified mount
+      ansible.builtin.command: "findmnt --raw --noheadings --output MAJ:MIN --target {{ holy_engineer_home }}"
+      register: holy_dev_home_mount
+      changed_when: false
+      failed_when: holy_dev_home_mount.rc != 0 or holy_dev_home_mount.stdout != holy_dev_mount.stdout
+
+    - name: Require the expected engineering login home and shell
+      ansible.builtin.command: getent passwd holy-engineer
+      register: holy_dev_account
+      changed_when: false
+      failed_when: holy_dev_account.rc != 0 or not holy_dev_account.stdout.endswith(':' ~ holy_engineer_home ~ ':/bin/bash')
+
+    - name: Require logind to preserve processes after SSH logout
+      ansible.builtin.command:
+        argv: [busctl, get-property, org.freedesktop.login1, /org/freedesktop/login1, org.freedesktop.login1.Manager, KillUserProcesses]
+      register: holy_dev_logind
+      changed_when: false
+      failed_when: holy_dev_logind.rc != 0 or holy_dev_logind.stdout != 'b false'
+
+    - name: Install Ubuntu tooling and Borrowser's Linux build dependencies
+      ansible.builtin.apt:
+        name:
+          - acl
+          - apparmor
+          - apparmor-profiles
+          - bubblewrap
+          - build-essential
+          - ca-certificates
+          - curl
+          - gh
+          - git
+          - libegl1-mesa-dev
+          - libgl1-mesa-dev
+          - libssl-dev
+          - libwayland-dev
+          - libx11-dev
+          - libxcursor-dev
+          - libxi-dev
+          - libxkbcommon-dev
+          - libxrandr-dev
+          - pkg-config
+          - python3
+          - ripgrep
+          - time
+          - tmux
+        state: present
+        install_recommends: false
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install Ubuntu's Bubblewrap AppArmor profile when absent
+      ansible.builtin.copy:
+        src: /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+        dest: /etc/apparmor.d/bwrap-userns-restrict
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0644'
+        force: false
+      register: holy_dev_bwrap_profile
+
+    - name: Load the Bubblewrap profile while retaining Ubuntu's user namespace restriction
+      ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+      changed_when: holy_dev_bwrap_profile.changed
+
+    - name: Create the Codex managed configuration directory
+      ansible.builtin.file:
+        path: /etc/codex
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Seed the managed engineering policy
+      ansible.builtin.template:
+        src: codex-requirements.toml.j2
+        dest: /etc/codex/requirements.toml
+        owner: root
+        group: root
+        mode: '0644'
+        force: false
+
+    - name: Install user tooling without administrative privileges
+      become: true
+      become_user: holy-engineer
+      environment: "{{ holy_engineer_env }}"
+      block:
+        - name: Create development directories inside the engineering home
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: '0700'
+          loop:
+            - "{{ holy_codex_release }}"
+            - "{{ holy_engineer_home }}/.local/bin"
+            - "{{ holy_engineer_env.CODEX_HOME }}"
+            - "{{ holy_engineer_env.GH_CONFIG_DIR }}"
+            - "{{ holy_engineer_env.CARGO_HOME }}"
+            - "{{ holy_engineer_env.TMPDIR }}"
+
+        - name: Download the pinned official Codex package
+          ansible.builtin.get_url:
+            url: "https://github.com/openai/codex/releases/download/rust-v{{ holy_codex_version }}/{{ holy_codex_archive }}"
+            dest: "{{ holy_engineer_env.XDG_CACHE_HOME }}/codex-{{ holy_codex_version }}.tar.gz"
+            checksum: "sha256:{{ holy_codex_sha256 }}"
+            mode: '0600'
+          register: holy_codex_download
+
+        - name: Unpack Codex together with its matching helpers
+          ansible.builtin.unarchive:
+            src: "{{ holy_codex_download.dest }}"
+            dest: "{{ holy_codex_release }}"
+            remote_src: true
+
+        - name: Select the installed Codex release
+          ansible.builtin.file:
+            src: "{{ holy_codex_release }}/bin/codex"
+            dest: "{{ holy_engineer_home }}/.local/bin/codex"
+            state: link
+            follow: false
+
+        - name: Seed Codex settings while preserving existing user configuration
+          ansible.builtin.template:
+            src: codex-config.toml.j2
+            dest: "{{ holy_engineer_env.CODEX_HOME }}/config.toml"
+            mode: '0600'
+            force: false
+
+        - name: Download the pinned official Rustup installer
+          ansible.builtin.get_url:
+            url: "https://static.rust-lang.org/rustup/archive/{{ holy_rustup_version }}/x86_64-unknown-linux-gnu/rustup-init"
+            dest: "{{ holy_engineer_env.XDG_CACHE_HOME }}/rustup-init-{{ holy_rustup_version }}"
+            checksum: "sha256:{{ holy_rustup_sha256 }}"
+            mode: '0700'
+          register: holy_rustup_download
+
+        - name: Check that Rustup and the required proxies match the pinned installer
+          ansible.builtin.stat:
+            path: "{{ holy_rust_proxies }}/bin/{{ item }}"
+            follow: true
+            checksum_algorithm: sha256
+          loop: [rustup, cargo, rustc, cargo-fmt, rustfmt, cargo-clippy, clippy-driver, rust-analyzer]
+          register: holy_rustup_installed
+
+        - name: Install Rustup without selecting a global Rust toolchain
+          ansible.builtin.command:
+            argv: ["{{ holy_rustup_download.dest }}", -y, --no-modify-path, --default-toolchain, none]
+          environment: "{{ holy_engineer_env | combine({'CARGO_HOME': holy_rust_proxies}) }}"
+          when: holy_rustup_installed.results | map(attribute='stat.checksum', default='') | unique | list != [holy_rustup_sha256]
+          changed_when: true
+
+        - name: Verify the installed policy with disposable files and a tmux socket
+          ansible.builtin.script:
+            cmd: "../scripts/check-development-sandbox.py {{ holy_engineer_home }}/.local/bin/codex"
+            executable: /usr/bin/python3
+          environment: "{{ holy_engineer_env | combine(holy_codex_policy_check) }}"
+          vars:
+            holy_codex_policy_check:
+              HOLY_CODEX_CONFIG: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-config.toml.j2') }}"
+              HOLY_CODEX_REQUIREMENTS: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2') }}"
+          changed_when: false
+
+    - name: Enable the checked engineering environment for Bash login shells
+      ansible.builtin.template:
+        src: development-profile.sh.j2
+        dest: /etc/profile.d/holy-development.sh
+        owner: root
+        group: root
+        mode: '0644'

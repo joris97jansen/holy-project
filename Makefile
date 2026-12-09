@@ -1,19 +1,19 @@
-.PHONY: check lint deps provision configure storage cuc-diff
+.PHONY: check lint deps provision configure storage development cuc-diff
 
 ANSIBLE_PLAYBOOK ?= ansible-playbook
-HS2_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/storage.yml
+HOST_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/storage.yml playbooks/development.yml
 
 check:
 	git diff HEAD --check
 	sh -n bootstrap.sh
 	bash -n scripts/ansible-vault-encryption-check.sh
-	@set -e; for playbook in cloud.yml local.yml server.yml $(HS2_PLAYBOOKS); do \
+	@set -e; for playbook in cloud.yml local.yml server.yml $(HOST_PLAYBOOKS); do \
 		$(ANSIBLE_PLAYBOOK) -i inventory/example.yml --syntax-check "$$playbook"; \
 	done
 
 lint:
 	yamllint --strict -d '{extends: default, rules: {line-length: disable}}' requirements.yml inventory/example.yml playbooks/*.yml tasks/*.yml
-	ansible-lint --offline $(HS2_PLAYBOOKS)
+	ansible-lint --offline $(HOST_PLAYBOOKS)
 
 deps:
 	python -m pip install -r requirements.txt
@@ -21,7 +21,7 @@ deps:
 
 # These targets connect to real infrastructure. Supply an external inventory explicitly.
 export INVENTORY
-provision configure storage:
+provision configure storage development:
 	@test -n "$$INVENTORY" && test -f "$$INVENTORY" || { echo 'Set INVENTORY to your private inventory file.' >&2; exit 64; }
 	$(ANSIBLE_PLAYBOOK) -i "$$INVENTORY" playbooks/$@.yml $(ARGS)
 

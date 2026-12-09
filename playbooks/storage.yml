@@ -31,54 +31,8 @@
     - name: Require the active host firewall before configuring storage
       ansible.builtin.import_tasks: ../tasks/verify_ufw.yml
 
-    - name: Resolve the exact Hetzner device
-      ansible.builtin.command: "readlink -e {{ holy_volume_device }}"
-      register: holy_disk
-      changed_when: false
-
-    - name: Read LUKS metadata from that device
-      ansible.builtin.command: "cryptsetup luksDump {{ holy_volume_device }}"
-      register: holy_luks
-      changed_when: false
-      no_log: true
-
-    - name: Check LUKS2, AES-256-XTS, Argon2id and the recorded LUKS UUID
-      ansible.builtin.assert:
-        that:
-          - holy_luks.stdout is search('(?m)^Version:\s+2$')
-          - holy_luks.stdout is search('(?m)^\s+cipher:\s+aes-xts-plain64$')
-          - holy_luks.stdout is search('(?m)^UUID:\s+' ~ holy_luks_uuid ~ '$')
-          - holy_luks.stdout | regex_findall('(?m)^\s+Key:\s+(\d+) bits$') | unique | list == ['512']
-          - holy_luks.stdout | regex_findall('(?m)^\s+PBKDF:\s+(\S+)$') | unique | list == ['argon2id']
-      no_log: true
-
-    - name: Read the active cryptsetup mapping
-      ansible.builtin.command: cryptsetup status holy-engineering
-      register: holy_crypt_status
-      changed_when: false
-
-    - name: Require the mapping to back onto the approved device
-      ansible.builtin.assert:
-        that:
-          - holy_crypt_status.stdout is search('(?m)^\s+device:\s+' ~ (holy_disk.stdout | regex_escape) ~ '$')
-          - holy_crypt_status.stdout is search('(?m)^\s+type:\s+LUKS2$')
-
-    - name: Inspect the unlocked mapping
-      ansible.builtin.command:
-        argv: [lsblk, --nodeps, --json, --output, "TYPE,FSTYPE,UUID,MAJ:MIN", "{{ holy_mapper }}"]
-      register: holy_mapping
-      changed_when: false
-      no_log: true
-
-    - name: Require the recorded LUKS device's ext4 mapper and filesystem UUID
-      vars:
-        holy_block: "{{ (holy_mapping.stdout | from_json).blockdevices | first }}"
-      ansible.builtin.assert:
-        that:
-          - holy_block.type == 'crypt'
-          - holy_block.fstype == 'ext4'
-          - holy_block.uuid == holy_filesystem_uuid
-      no_log: true
+    - name: Verify the encrypted engineering device
+      ansible.builtin.import_tasks: ../tasks/verify_engineering_device.yml
 
     - name: Check the mountpoint on the root disk
       ansible.builtin.stat:
