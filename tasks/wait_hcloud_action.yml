@@ -1,0 +1,10 @@
+---
+- name: Wait for the Hetzner action to complete
+  ansible.builtin.uri:
+    url: "{{ holy_api }}/actions/{{ holy_action.id }}"
+  register: holy_action_result
+  until: (holy_action_result.json.action.status | default('running')) in ['success', 'error']
+  failed_when: (holy_action_result.json.action.status | default('running')) == 'error'
+  retries: 45
+  delay: 2
+  no_log: true

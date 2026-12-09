@@ -1,0 +1,15 @@
+---
+- name: Read SSH connection endpoints
+  ansible.builtin.command: printenv SSH_CONNECTION
+  become: false
+  changed_when: false
+  register: holy_ssh_connection
+  no_log: true
+
+- name: Require SSH over IPv4 on TCP 22
+  ansible.builtin.assert:
+    that:
+      - holy_ssh_connection.stdout.split() | length == 4
+      - (holy_ssh_connection.stdout.split()[0] | ansible.utils.ipv4('address')) == holy_ssh_connection.stdout.split()[0]
+      - holy_ssh_connection.stdout.split()[3] == '22'
+    fail_msg: Connect over IPv4 on port 22, or use the Hetzner Console to recover access.

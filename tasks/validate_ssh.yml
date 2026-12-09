@@ -1,0 +1,27 @@
+---
+- name: Validate the SSH public keys and hybrid-only algorithm list
+  ansible.builtin.assert:
+    that:
+      - holy_admin_key is match(holy_ed25519_pattern)
+      - holy_engineer_key is match(holy_ed25519_pattern)
+      - holy_admin_key.split()[1] != holy_engineer_key.split()[1]
+      - holy_ssh_kex is sequence and holy_ssh_kex is not string
+      - holy_ssh_kex | length > 0
+      - holy_ssh_kex | unique | length == holy_ssh_kex | length
+      - (holy_ssh_kex | reject('match', holy_hybrid_pattern) | list | length) == 0
+  vars:
+    holy_ed25519_pattern: '^ssh-ed25519 [A-Za-z0-9+/]{68}( [^\r\n]+)?$'
+    holy_hybrid_pattern: '^(mlkem768x25519-sha256|sntrup761x25519-sha512(@openssh\.com)?)$'
+  no_log: true
+
+- name: Read the controller OpenSSH key exchange support
+  ansible.builtin.command: ssh -Q kex
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  register: holy_controller_kex
+
+- name: Require a shared algorithm before applying an SSH policy
+  ansible.builtin.assert:
+    that: holy_ssh_kex | intersect(holy_controller_kex.stdout_lines) | length > 0
+    fail_msg: The controller's OpenSSH client must support at least one selected hybrid algorithm.

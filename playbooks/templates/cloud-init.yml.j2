@@ -1,0 +1,17 @@
+#cloud-config
+disable_root: true
+allow_public_ssh_keys: false
+ssh_pwauth: false
+users:
+  - name: holy-admin
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL:ALL) NOPASSWD:ALL'
+    ssh_authorized_keys:
+      - {{ holy_admin_key | to_json }}
+write_files:
+  - path: /etc/ssh/sshd_config.d/00-holy-server.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+{{ lookup('ansible.builtin.template', 'sshd.conf.j2') | indent(6, first=true) }}

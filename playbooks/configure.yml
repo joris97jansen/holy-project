@@ -1,0 +1,162 @@
+---
+- name: Configure holy-server
+  hosts: holy_server
+  remote_user: holy-admin
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Require the recorded server and a single inventory target
+      ansible.builtin.assert:
+        that:
+          - groups['holy_server'] == ['holy-server']
+          - holy_server_id is integer and holy_server_id > 0
+          - ansible_user == 'holy-admin'
+          - ansible_port | default(22) | int == 22
+
+    - name: Verify the IPv4 SSH connection before making changes
+      ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Check SSH inputs
+      ansible.builtin.import_tasks: ../tasks/validate_ssh.yml
+
+    - name: Wait for first-boot setup from Hetzner
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+
+    - name: Gather host facts
+      ansible.builtin.setup:
+
+    - name: Confirm the host matches the supported baseline
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['hostname'] == 'holy-server'
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ansible_facts['distribution_version'] == '24.04'
+          - ansible_facts['architecture'] == 'x86_64'
+
+  tasks:
+    - name: Install Ubuntu security and package updates
+      ansible.builtin.import_tasks: ../tasks/update_packages.yml
+
+    - name: Install the host packages
+      ansible.builtin.apt:
+        name:
+          - cryptsetup
+          - logrotate
+          - openssh-server
+          - ufw
+          - unattended-upgrades
+        install_recommends: false
+        state: present
+
+    - name: Configure and verify the host firewall
+      ansible.builtin.import_tasks: ../tasks/host_firewall.yml
+
+    - name: Configure unattended Ubuntu security updates and manual reboots
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/52holy-server
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          Unattended-Upgrade::Automatic-Reboot "false";
+
+    - name: Enable the Ubuntu upgrade and log rotation timers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - apt-daily.timer
+        - apt-daily-upgrade.timer
+        - logrotate.timer
+
+    - name: Confirm sshd supports the selected hybrid allowlist
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, -T, -o, "KexAlgorithms={{ holy_ssh_kex | join(',') }}"]
+      changed_when: false
+
+    - name: Install the SSH policy before later distribution drop-ins
+      ansible.builtin.template:
+        src: sshd.conf.j2
+        dest: /etc/ssh/sshd_config.d/00-holy-server.conf
+        owner: root
+        group: root
+        mode: '0644'
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Reload ssh
+
+    - name: Query sshd's effective policy for both accounts
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - -T
+          - -C
+          - "user={{ item }},host=operator,addr={{ holy_ssh_connection.stdout.split()[0] }},laddr={{ holy_ssh_connection.stdout.split()[2] }},lport=22"
+      changed_when: false
+      register: holy_effective_ssh
+      loop: [holy-admin, holy-engineer, root]
+      no_log: true
+
+    - name: Enforce the effective SSH policy
+      ansible.builtin.assert:
+        that:
+          - "'kexalgorithms ' ~ (holy_ssh_kex | join(',')) in item.stdout_lines"
+          - "'permitrootlogin no' in item.stdout_lines"
+          - "'pubkeyauthentication yes' in item.stdout_lines"
+          - "'authenticationmethods publickey' in item.stdout_lines"
+          - "'passwordauthentication no' in item.stdout_lines"
+          - "'kbdinteractiveauthentication no' in item.stdout_lines"
+          - "'authorizedkeysfile .ssh/authorized_keys' in item.stdout_lines"
+          - item.stdout_lines | select('match', '^allowusers ') | list == ['allowusers holy-admin', 'allowusers holy-engineer']
+          - "'gssapikeyexchange no' in item.stdout_lines"
+          - "'disableforwarding yes' in item.stdout_lines"
+          - "'trustedusercakeys none' in item.stdout_lines"
+          - "'authorizedkeyscommand none' in item.stdout_lines"
+      loop: "{{ holy_effective_ssh.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      no_log: true
+
+    - name: Restrict the administrative home to its owner
+      ansible.builtin.file:
+        path: /home/holy-admin
+        state: directory
+        owner: holy-admin
+        group: holy-admin
+        mode: '0700'
+
+    - name: Install the dedicated admin's only SSH key
+      ansible.posix.authorized_key:
+        user: holy-admin
+        key: "{{ holy_admin_key }}"
+        exclusive: true
+      no_log: true
+
+    - name: Remove any provider-injected root SSH keys
+      ansible.builtin.file:
+        path: /root/.ssh/authorized_keys
+        state: absent
+
+    # Read-only query accepts either supported Ubuntu activation mode.
+    - name: Verify the Ubuntu SSH listener has an active systemd unit  # noqa command-instead-of-module
+      ansible.builtin.command: systemctl is-active ssh.socket ssh.service
+      changed_when: false
+
+    - name: Apply SSH policy before testing a new connection
+      ansible.builtin.meta: flush_handlers
+
+    - name: Verify a fresh, host-key-verified admin connection after applying SSH and firewall policy
+      ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Configure storage safety on the operating system
+      ansible.builtin.import_tasks: ../tasks/host_storage.yml
+
+  handlers:
+    - name: Reload ssh
+      ansible.builtin.systemd_service:
+        name: ssh.service
+        state: reloaded

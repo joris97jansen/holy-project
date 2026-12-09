@@ -1,12 +1,29 @@
-.PHONY: check cuc-diff
+.PHONY: check lint deps provision configure storage cuc-diff
+
+ANSIBLE_PLAYBOOK ?= ansible-playbook
+HS2_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/storage.yml
 
 check:
 	git diff HEAD --check
 	sh -n bootstrap.sh
 	bash -n scripts/ansible-vault-encryption-check.sh
-	@set -e; for playbook in cloud.yml local.yml server.yml; do \
-		ansible-playbook -i localhost, --syntax-check "$$playbook"; \
+	@set -e; for playbook in cloud.yml local.yml server.yml $(HS2_PLAYBOOKS); do \
+		$(ANSIBLE_PLAYBOOK) -i inventory/example.yml --syntax-check "$$playbook"; \
 	done
+
+lint:
+	yamllint --strict -d '{extends: default, rules: {line-length: disable}}' requirements.yml inventory/example.yml playbooks/*.yml tasks/*.yml
+	ansible-lint --offline $(HS2_PLAYBOOKS)
+
+deps:
+	python -m pip install -r requirements.txt
+	ansible-galaxy collection install -r requirements.yml
+
+# These targets connect to real infrastructure. Supply an external inventory explicitly.
+export INVENTORY
+provision configure storage:
+	@test -n "$$INVENTORY" && test -f "$$INVENTORY" || { echo 'Set INVENTORY to your private inventory file.' >&2; exit 64; }
+	$(ANSIBLE_PLAYBOOK) -i "$$INVENTORY" playbooks/$@.yml $(ARGS)
 
 # Copy unstaged tracked changes and untracked files as zero-context diffs.
 cuc-diff: SHELL := /bin/bash

@@ -1,0 +1,168 @@
+---
+- name: Mount verified encrypted storage and configure the engineering account
+  hosts: holy_server
+  remote_user: holy-admin
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    holy_volume_device: "/dev/disk/by-id/scsi-0HC_Volume_{{ holy_volume_id }}"
+    holy_mapper: /dev/mapper/holy-engineering
+    holy_mountpoint: /srv/engineering
+    holy_engineer_home: /srv/engineering/holy-engineer
+  tasks:
+    - name: Require the intended server and the recorded device identities
+      ansible.builtin.assert:
+        that:
+          - groups['holy_server'] == ['holy-server']
+          - ansible_user == 'holy-admin'
+          - holy_server_id is integer and holy_server_id > 0
+          - ansible_port | default(22) | int == 22
+          - holy_volume_id is integer and holy_volume_id > 0
+          - holy_luks_uuid is match('^[a-f0-9-]{36}$')
+          - holy_filesystem_uuid is match('^[a-f0-9-]{36}$')
+
+    - name: Check SSH inputs
+      ansible.builtin.import_tasks: ../tasks/validate_ssh.yml
+
+    - name: Verify the IPv4 SSH connection
+      ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Require the active host firewall before configuring storage
+      ansible.builtin.import_tasks: ../tasks/verify_ufw.yml
+
+    - name: Resolve the exact Hetzner device
+      ansible.builtin.command: "readlink -e {{ holy_volume_device }}"
+      register: holy_disk
+      changed_when: false
+
+    - name: Read LUKS metadata from that device
+      ansible.builtin.command: "cryptsetup luksDump {{ holy_volume_device }}"
+      register: holy_luks
+      changed_when: false
+      no_log: true
+
+    - name: Check LUKS2, AES-256-XTS, Argon2id and the recorded LUKS UUID
+      ansible.builtin.assert:
+        that:
+          - holy_luks.stdout is search('(?m)^Version:\s+2$')
+          - holy_luks.stdout is search('(?m)^\s+cipher:\s+aes-xts-plain64$')
+          - holy_luks.stdout is search('(?m)^UUID:\s+' ~ holy_luks_uuid ~ '$')
+          - holy_luks.stdout | regex_findall('(?m)^\s+Key:\s+(\d+) bits$') | unique | list == ['512']
+          - holy_luks.stdout | regex_findall('(?m)^\s+PBKDF:\s+(\S+)$') | unique | list == ['argon2id']
+      no_log: true
+
+    - name: Read the active cryptsetup mapping
+      ansible.builtin.command: cryptsetup status holy-engineering
+      register: holy_crypt_status
+      changed_when: false
+
+    - name: Require the mapping to back onto the approved device
+      ansible.builtin.assert:
+        that:
+          - holy_crypt_status.stdout is search('(?m)^\s+device:\s+' ~ (holy_disk.stdout | regex_escape) ~ '$')
+          - holy_crypt_status.stdout is search('(?m)^\s+type:\s+LUKS2$')
+
+    - name: Inspect the unlocked mapping
+      ansible.builtin.command:
+        argv: [lsblk, --nodeps, --json, --output, "TYPE,FSTYPE,UUID,MAJ:MIN", "{{ holy_mapper }}"]
+      register: holy_mapping
+      changed_when: false
+      no_log: true
+
+    - name: Require the recorded LUKS device's ext4 mapper and filesystem UUID
+      vars:
+        holy_block: "{{ (holy_mapping.stdout | from_json).blockdevices | first }}"
+      ansible.builtin.assert:
+        that:
+          - holy_block.type == 'crypt'
+          - holy_block.fstype == 'ext4'
+          - holy_block.uuid == holy_filesystem_uuid
+      no_log: true
+
+    - name: Check the mountpoint on the root disk
+      ansible.builtin.stat:
+        path: "{{ holy_mountpoint }}"
+        follow: false
+      register: holy_path
+
+    - name: Refuse to use a symlink or nondirectory mountpoint
+      ansible.builtin.assert:
+        that: not holy_path.stat.exists or holy_path.stat.isdir
+
+    - name: Read any current mount at the exact mountpoint
+      ansible.builtin.command: "findmnt --raw --noheadings --output MAJ:MIN --mountpoint {{ holy_mountpoint }}"
+      changed_when: false
+      failed_when: holy_current_mount.rc not in [0, 1]
+      register: holy_current_mount
+
+    - name: Refuse to replace an unexpected mount
+      ansible.builtin.assert:
+        that: holy_current_mount.rc == 1 or holy_current_mount.stdout == (holy_mapping.stdout | from_json).blockdevices[0]['maj:min']
+
+    - name: Check that the unmounted directory is empty
+      when: holy_current_mount.rc == 1 and holy_path.stat.exists
+      block:
+        - name: Look for existing files, including hidden files
+          ansible.builtin.find:
+            paths: ["{{ holy_mountpoint }}"]
+            hidden: true
+            file_type: any
+          register: holy_underlying_dir
+
+        - name: Refuse to hide files on the root disk
+          ansible.builtin.assert:
+            that: holy_underlying_dir.matched == 0
+
+    - name: Create a root-owned mountpoint
+      ansible.builtin.file:
+        path: "{{ holy_mountpoint }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Persist the UUID mount without attempting unlock at boot
+      ansible.posix.mount:
+        path: "{{ holy_mountpoint }}"
+        src: "UUID={{ holy_filesystem_uuid }}"
+        fstype: ext4
+        opts: noauto,nosuid,nodev
+        dump: '0'
+        passno: '0'
+        state: mounted
+
+    - name: Verify the mount before creating any engineering state
+      ansible.builtin.command: "findmnt --raw --noheadings --output MAJ:MIN --mountpoint {{ holy_mountpoint }}"
+      register: holy_mounted_device
+      changed_when: false
+      failed_when: holy_mounted_device.stdout != (holy_mapping.stdout | from_json).blockdevices[0]['maj:min']
+
+    - name: Create the private engineering group
+      ansible.builtin.group:
+        name: holy-engineer
+
+    - name: Create the nonprivileged engineering user
+      ansible.builtin.user:
+        name: holy-engineer
+        group: holy-engineer
+        groups: ''
+        shell: /bin/bash
+        home: "{{ holy_engineer_home }}"
+        create_home: false
+        password_lock: true
+
+    - name: Create the engineering home on the verified filesystem
+      ansible.builtin.file:
+        path: "{{ holy_engineer_home }}"
+        state: directory
+        owner: holy-engineer
+        group: holy-engineer
+        mode: '0700'
+
+    - name: Install the engineering SSH key inside the protected home
+      ansible.posix.authorized_key:
+        user: holy-engineer
+        key: "{{ holy_engineer_key }}"
+        exclusive: true
+      no_log: true

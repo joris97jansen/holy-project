@@ -1,0 +1,27 @@
+---
+all:
+  vars:
+    holy_server_type: cx33
+    holy_location: nbg1
+    holy_volume_gb: 100
+
+    # Fill in the numeric IDs in the private copy.
+    holy_server_id: null
+    holy_firewall_id: null
+    holy_volume_id: null
+    holy_hetzner_ssh_key_id: null
+    holy_luks_uuid: ""
+    holy_filesystem_uuid: ""
+
+    holy_admin_key: ""
+    holy_engineer_key: ""
+    # Noble OpenSSH 9.6p1 supports this hybrid algorithm.
+    holy_ssh_kex:
+      - sntrup761x25519-sha512@openssh.com
+
+  children:
+    holy_server:
+      hosts:
+        holy-server:
+          ansible_host: holy-admin
+          ansible_user: holy-admin
