@@ -1,0 +1,175 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 077
+
+state={{ holy_mountpoint }}/.holy-backup
+capture=$state/capture
+freeze_record=/run/holy-backup/frozen-slice
+
+fail() {
+    printf 'Backup failed. %s\n' "$1" >&2
+    exit 1
+}
+
+monotonic_centiseconds() {
+    local uptime
+    read -r uptime _ < /proc/uptime
+    printf '%s\n' "${uptime/./}"
+}
+
+thaw_engineering() {
+    if [[ -f "$freeze_record" ]]; then
+        local slice requested finished elapsed
+        read -r slice requested < "$freeze_record" &&
+            timeout -k 2s 10s systemctl thaw "$slice" &&
+            finished=$(monotonic_centiseconds) &&
+            rm -f -- "$freeze_record" || return 1
+        elapsed=$((10#$finished - 10#$requested))
+        printf 'Engineering slice thaw confirmed %d.%02d seconds after freeze request.\n' "$((elapsed / 100))" "$((elapsed % 100))"
+    fi
+}
+
+if [[ "${1:-}" == --check-credentials ]]; then
+    /usr/local/bin/holy-engineering-shell --check || fail 'Engineering storage is unavailable.'
+    credentials={{ holy_mountpoint }}/.holy-backup-credentials
+    [[ ! -L "$credentials" && -d "$credentials" && $(stat -c '%u:%g:%a' -- "$credentials") == '0:0:700' &&
+       $(findmnt -rn -o TARGET --target "$credentials") == {{ holy_mountpoint }} ]] ||
+        fail 'The encrypted credential directory is invalid.'
+    for name in restic-password aws-access-key-id aws-secret-access-key; do
+        file=$credentials/$name
+        [[ ! -L "$file" && -f "$file" && -s "$file" && $(stat -c '%u:%g:%a:%h' -- "$file") == '0:0:600:1' &&
+           $(findmnt -rn -o TARGET --target "$file") == {{ holy_mountpoint }} ]] ||
+            fail 'An encrypted credential file is missing or unsafe.'
+    done
+    exit 0
+fi
+
+verify_working_directory() {
+    local device working_mount
+    [[ ! -L "$state" && $(stat -c '%u:%a:%F' -- "$state") == '0:700:directory' ]] &&
+        device=$(findmnt --uniq -rn -o MAJ:MIN --target {{ holy_mountpoint }}) &&
+        working_mount=$(findmnt --uniq -rn -o MAJ:MIN,FSROOT --target "$state") &&
+        [[ "$working_mount" == "$device /" || "$working_mount" == "$device /.holy-backup" ]]
+}
+
+if [[ "${1:-}" == --cleanup ]]; then
+    thaw_engineering || fail 'Could not thaw the engineering user slice.'
+    if /usr/local/bin/holy-engineering-shell --check && verify_working_directory; then
+        rm -rf --one-file-system -- "$capture"
+    fi
+    exit 0
+fi
+
+/usr/local/bin/holy-engineering-shell --check || fail 'Engineering storage is unavailable.'
+verify_working_directory || fail 'The private working directory is invalid.'
+for name in restic-password aws-access-key-id aws-secret-access-key; do
+    [[ -n "${CREDENTIALS_DIRECTORY:-}" && -s "$CREDENTIALS_DIRECTORY/$name" ]] ||
+        fail 'A required systemd credential is unavailable.'
+done
+[[ ! -e "$freeze_record" ]] || fail 'A previous thaw needs recovery.'
+# systemd may bind-mount the working directory for ReadWritePaths.
+mounts=$(findmnt -rn -o TARGET)
+if awk -v prefix={{ holy_mountpoint }}/ -v working="$state" \
+    'index($0, prefix) == 1 && $0 != working { found = 1 } END { exit !found }' <<< "$mounts"; then
+    fail 'The engineering Volume contains a nested mount.'
+fi
+
+# Systemd serializes starts of this unit. Keep temporary output and diagnostics
+# on the encrypted Volume and release the slice before SQLite checks or upload.
+rm -rf --one-file-system -- "$capture"
+mkdir -p -- "$capture/engineering" "$capture/operations" "$RESTIC_CACHE_DIR" "$TMPDIR"
+diagnostics=$state/last-run.log
+: > "$diagnostics"
+uid=$(id -u holy-engineer)
+slice=user-$uid.slice
+systemctl start "$slice"
+[[ $(systemctl show -p FreezerState --value "$slice") == running ]] ||
+    fail 'The engineering user slice is already suspended.'
+requested=$(monotonic_centiseconds)
+printf '%s %s\n' "$slice" "$requested" > "$freeze_record"
+trap 'thaw_engineering' EXIT
+timeout -k 2s 10s systemctl freeze "$slice" >> "$diagnostics" 2>&1 ||
+    fail 'Could not suspend engineering processes.'
+
+check_frozen() {
+    [[ $(systemctl show -p FreezerState --value "$slice") == frozen ]] ||
+        fail 'The engineering slice did not stay frozen.'
+    local membership status=0
+    membership=$(ps -u "$uid" -o cgroup=) || status=$?
+    if (( status > 1 )) || grep -qvF "/user.slice/$slice/" <<< "${membership:-/user.slice/$slice/}"; then
+        fail 'An engineering process is outside its user slice.'
+    fi
+}
+
+check_frozen
+captured=$(date -u +%s)
+timeout -k 2s 90s /usr/local/sbin/holy-backup-capture \
+    {{ holy_engineer_home }} "$capture/engineering" /etc/holy-backup/filter holy-engineer >> "$diagnostics" 2>&1 ||
+    fail 'Capture or Git coverage check failed or exceeded its time limit. See the private capture log.'
+check_frozen
+thaw_engineering || fail 'Could not thaw the engineering user slice.'
+trap - EXIT
+
+cd "$capture"
+# Reject copies taken during a Git lock-protected update. Other file edits
+# can be mid-write, as they can after a host crash.
+locks=$(find engineering -type d -name .git -prune -print0 |
+    xargs -0r -I '{}' find '{}' -name '*.lock' -print -quit)
+[[ -z "$locks" ]] || fail 'A Git transaction was in progress. Retry at the next quiet point.'
+
+shopt -s nullglob
+if [[ -L engineering/.codex ]]; then
+    fail 'Codex state must be stored directly on the engineering Volume.'
+fi
+for sidecar in engineering/.codex/*.sqlite-wal engineering/.codex/*.sqlite-journal; do
+    if [[ ! -f "${sidecar%-*}" || -L "$sidecar" ]]; then
+        fail 'A Codex SQLite sidecar is invalid or its database is missing.'
+    fi
+done
+for database in engineering/.codex/*.sqlite; do
+    [[ -f "$database" && ! -L "$database" ]] || fail 'A staged Codex SQLite file is invalid.'
+    result=$(sqlite3 -batch -bail -init /dev/null "$database" \
+        'PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE; PRAGMA quick_check;' 2>> "$diagnostics") ||
+        fail 'Could not checkpoint the staged Codex SQLite database.'
+    [[ "$result" == $'delete\nok' ]] || fail 'A staged Codex SQLite database failed validation.'
+done
+# Restore this as a reference and compare it with the managed Ansible policy.
+cp -p /etc/codex/requirements.toml operations/
+
+if (
+    AWS_ACCESS_KEY_ID=$(cat "$CREDENTIALS_DIRECTORY/aws-access-key-id") || exit 1
+    AWS_SECRET_ACCESS_KEY=$(cat "$CREDENTIALS_DIRECTORY/aws-secret-access-key") || exit 1
+    RESTIC_PASSWORD_FILE=$CREDENTIALS_DIRECTORY/restic-password
+    [[ -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" ]] || exit 1
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY RESTIC_PASSWORD_FILE
+    exec {{ holy_restic_binary }} --json -o s3.region=eu-central-1 -o s3.bucket-lookup=path --limit-upload 8192 \
+        backup --host holy-server --read-concurrency 1 engineering operations
+) > "$state/restic.jsonl" 2>> "$diagnostics"; then
+    summary=$(python3 - "$state/restic.jsonl" <<'PYTHON'
+import json
+import re
+import sys
+
+with open(sys.argv[1]) as output:
+    for line in output:
+        message = json.loads(line)
+        if message.get("message_type") != "summary":
+            continue
+        snapshot = message.get("snapshot_id", "")
+        if not re.fullmatch(r"[a-f0-9]{64}", snapshot):
+            break
+        print(f'{snapshot} {int(message["data_added_packed"])}')
+        sys.exit(0)
+sys.exit(1)
+PYTHON
+    ) || fail 'Restic did not confirm a complete snapshot.'
+else
+    status=$?
+    fail "Restic exited with status $status. A partial snapshot may exist. See the private backup log."
+fi
+
+printf '%s %s\n' "$captured" "$summary" > "$state/last-success.new"
+mv -T -- "$state/last-success.new" "$state/last-success"
+printf 'Backup complete. Capture epoch, snapshot ID and added packed bytes are %s %s.\n' "$captured" "$summary"

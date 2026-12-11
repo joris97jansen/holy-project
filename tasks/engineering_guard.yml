@@ -1,0 +1,9 @@
+---
+- name: Install the engineering storage guard and login shell
+  ansible.builtin.template:
+    src: engineering-shell.sh.j2
+    dest: /usr/local/bin/holy-engineering-shell
+    owner: root
+    group: root
+    mode: '0755'
+    validate: /bin/bash -n %s

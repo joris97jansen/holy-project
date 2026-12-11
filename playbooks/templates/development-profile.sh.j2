@@ -1,14 +1,8 @@
 # Bash login shells, including tmux's default pane shell.
 if [ "$(id -un)" = holy-engineer ]; then
-    if [ "$HOME" != {{ holy_engineer_home }} ] ||
-       ! holy_volume=$(lsblk --nodeps --noheadings --raw --output MAJ:MIN,UUID {{ holy_mapper }}) ||
-       ! holy_mounted=$(findmnt --raw --noheadings --output MAJ:MIN --mountpoint {{ holy_mountpoint }}) ||
-       [ "$holy_volume" != "$holy_mounted {{ holy_filesystem_uuid }}" ] ||
-       [ "$(findmnt --raw --noheadings --output MAJ:MIN --target {{ holy_engineer_home }})" != "$holy_mounted" ]; then
-        printf '%s\n' 'The verified engineering Volume must be unlocked and mounted.' >&2
+    if [ "$HOME" != {{ holy_engineer_home }} ] || ! /usr/local/bin/holy-engineering-shell --check; then
         exit 1
     fi
-    unset holy_volume holy_mounted
     umask 077
 {% for name, value in holy_engineer_env.items() %}
     export {{ name }}={{ value | quote }}

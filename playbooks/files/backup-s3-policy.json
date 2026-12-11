@@ -1,0 +1,127 @@
+{
+  "writer": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "s3:GetBucketLocation",
+        "Resource": "arn:aws:s3:::BUCKET_NAME"
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:ListBucket",
+        "Resource": "arn:aws:s3:::BUCKET_NAME",
+        "Condition": {"StringLike": {"s3:prefix": "holy-server/*"}}
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::BUCKET_NAME/holy-server/*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+        "Resource": [
+          "arn:aws:s3:::BUCKET_NAME/holy-server/data/*",
+          "arn:aws:s3:::BUCKET_NAME/holy-server/index/*",
+          "arn:aws:s3:::BUCKET_NAME/holy-server/snapshots/*",
+          "arn:aws:s3:::BUCKET_NAME/holy-server/locks/*"
+        ]
+      },
+      {
+        "Effect": "Allow",
+        "Action": "s3:DeleteObject",
+        "Resource": "arn:aws:s3:::BUCKET_NAME/holy-server/locks/*"
+      }
+    ]
+  },
+  "recovery": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": ["s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetBucketObjectLockConfiguration"],
+        "Resource": "arn:aws:s3:::BUCKET_NAME"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+        "Resource": "arn:aws:s3:::BUCKET_NAME",
+        "Condition": {"StringLike": {"s3:prefix": "holy-server/*"}}
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:GetObjectRetention"],
+        "Resource": "arn:aws:s3:::BUCKET_NAME/holy-server/*"
+      }
+    ]
+  },
+  "maintenance_additions": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "s3:ListBucketMultipartUploads",
+        "Resource": "arn:aws:s3:::BUCKET_NAME"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+        "Resource": "arn:aws:s3:::BUCKET_NAME/holy-server/*"
+      }
+    ]
+  },
+  "approved_version_deletion_only": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "s3:DeleteObjectVersion",
+        "Resource": [
+          "arn:aws:s3:::BUCKET_NAME/holy-server/data/*",
+          "arn:aws:s3:::BUCKET_NAME/holy-server/index/*",
+          "arn:aws:s3:::BUCKET_NAME/holy-server/snapshots/*",
+          "arn:aws:s3:::BUCKET_NAME/holy-server/locks/*"
+        ]
+      }
+    ]
+  },
+  "bucket_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:*",
+        "Resource": ["arn:aws:s3:::BUCKET_NAME", "arn:aws:s3:::BUCKET_NAME/*"],
+        "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+      }
+    ]
+  },
+  "bucket_configuration": {
+    "region": "eu-central-1",
+    "PublicAccessBlockConfiguration": {
+      "BlockPublicAcls": true,
+      "IgnorePublicAcls": true,
+      "BlockPublicPolicy": true,
+      "RestrictPublicBuckets": true
+    },
+    "OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]},
+    "VersioningConfiguration": {"Status": "Enabled"},
+    "ServerSideEncryptionConfiguration": {
+      "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+    },
+    "ObjectLockConfiguration": {
+      "ObjectLockEnabled": "Enabled",
+      "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 14}}
+    },
+    "LifecycleConfiguration": {
+      "Rules": [{
+        "ID": "AbortIncompleteBackupUploads",
+        "Status": "Enabled",
+        "Filter": {"Prefix": "holy-server/"},
+        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}
+      }]
+    }
+  }
+}

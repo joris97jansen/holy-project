@@ -96,12 +96,15 @@
       ansible.builtin.group:
         name: holy-engineer
 
+    - name: Install the storage guard for engineering entry points
+      ansible.builtin.import_tasks: ../tasks/engineering_guard.yml
+
     - name: Create the nonprivileged engineering user
       ansible.builtin.user:
         name: holy-engineer
         group: holy-engineer
         groups: ''
-        shell: /bin/bash
+        shell: /usr/local/bin/holy-engineering-shell
         home: "{{ holy_engineer_home }}"
         create_home: false
         password_lock: true
