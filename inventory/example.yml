@@ -12,6 +12,9 @@ all:
     holy_hetzner_ssh_key_id: null
     holy_luks_uuid: ""
     holy_filesystem_uuid: ""
+    # After separate destination approval, provide the private S3 URI.
+    holy_backup_repository: ""
+    holy_backup_schedule: false
 
     holy_admin_key: ""
     holy_engineer_key: ""

@@ -1,0 +1,146 @@
+---
+- name: Install scheduled Restic backups for the engineering Volume
+  hosts: holy_server
+  remote_user: holy-admin
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    holy_volume_device: "/dev/disk/by-id/scsi-0HC_Volume_{{ holy_volume_id }}"
+    holy_mapper: /dev/mapper/holy-engineering
+    holy_mountpoint: /srv/engineering
+    holy_engineer_home: /srv/engineering/holy-engineer
+    holy_restic_version: '0.20.0'
+    holy_restic_archive: "restic_{{ holy_restic_version }}_linux_amd64.bz2"
+    holy_restic_sha256: 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+    holy_restic_binary: "/usr/local/bin/restic-{{ holy_restic_version }}"
+  tasks:
+    - name: Require commissioned identities and the approved destination URI
+      ansible.builtin.assert:
+        that:
+          - groups['holy_server'] == ['holy-server']
+          - ansible_user == 'holy-admin'
+          - holy_server_id is integer and holy_server_id > 0
+          - ansible_port | default(22) | int == 22
+          - holy_volume_id is integer and holy_volume_id > 0
+          - holy_luks_uuid is match('^[a-f0-9-]{36}$')
+          - holy_filesystem_uuid is match('^[a-f0-9-]{36}$')
+          - holy_backup_repository | default('') is match('^s3:https://s3[.]eu-central-1[.]amazonaws[.]com/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/holy-server$')
+      no_log: true
+
+    - name: Verify the IPv4 SSH connection
+      ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Read platform facts on the intended host
+      ansible.builtin.setup:
+        gather_subset: ['!all', min]
+
+    - name: Require Ubuntu Noble AMD64
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.architecture == 'x86_64'
+
+    - name: Verify the encrypted engineering device
+      ansible.builtin.import_tasks: ../tasks/verify_engineering_device.yml
+
+    - name: Verify the mounted engineering Volume
+      ansible.builtin.command: /usr/local/bin/holy-engineering-shell --check
+      changed_when: false
+
+    - name: Read the guarded engineering account
+      ansible.builtin.command: getent passwd holy-engineer
+      register: holy_backup_engineer
+      changed_when: false
+      failed_when: >-
+        holy_backup_engineer.rc != 0 or
+        not holy_backup_engineer.stdout.endswith(':' ~ holy_engineer_home ~ ':/usr/local/bin/holy-engineering-shell')
+
+    - name: Install capture and verification dependencies from Ubuntu
+      ansible.builtin.apt:
+        name: [bzip2, ca-certificates, git, python3, rsync, sqlite3]
+        install_recommends: false
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Download the checksum-pinned Restic release
+      ansible.builtin.get_url:
+        url: "https://github.com/restic/restic/releases/download/v{{ holy_restic_version }}/{{ holy_restic_archive }}"
+        dest: "/var/cache/{{ holy_restic_archive }}"
+        checksum: "sha256:{{ holy_restic_sha256 }}"
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Install the pinned Restic executable atomically
+      ansible.builtin.shell: |
+        set -eu
+        tmp=$(mktemp /usr/local/bin/.restic.XXXXXXXX)
+        trap 'rm -f -- "$tmp"' EXIT
+        bzip2 -dc /var/cache/{{ holy_restic_archive }} > "$tmp"
+        chmod 0755 "$tmp"
+        mv -T -- "$tmp" {{ holy_restic_binary }}
+      args:
+        executable: /bin/bash
+        creates: "{{ holy_restic_binary }}"
+
+    - name: Create the private configuration, credential and working directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+        follow: false
+      loop:
+        - /etc/holy-backup
+        - "{{ holy_mountpoint }}/.holy-backup"
+        - "{{ holy_mountpoint }}/.holy-backup-credentials"
+
+    - name: Install the capture rules
+      ansible.builtin.copy:
+        src: backup-filter
+        dest: /etc/holy-backup/filter
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Install the backup runner
+      ansible.builtin.template:
+        src: engineering-backup.sh.j2
+        dest: /usr/local/sbin/holy-engineering-backup
+        owner: root
+        group: root
+        mode: '0700'
+        validate: /bin/bash -n %s
+
+    - name: Install the capture and Git coverage check
+      ansible.builtin.copy:
+        src: ../scripts/backup-capture.py
+        dest: /usr/local/sbin/holy-backup-capture
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Verify the encrypted credential directory before enabling the timer
+      ansible.builtin.command: /usr/local/sbin/holy-engineering-backup --check-credentials
+      changed_when: false
+      when: holy_backup_schedule | default(false) | bool
+
+    - name: Install the native backup service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: [holy-backup-storage.service, holy-backup.service, holy-backup.timer]
+      no_log: true
+
+    - name: Set the requested schedule state
+      ansible.builtin.systemd_service:
+        name: holy-backup.timer
+        daemon_reload: true
+        enabled: "{{ holy_backup_schedule | default(false) | bool }}"
+        state: "{{ (holy_backup_schedule | default(false) | bool) | ternary('started', 'stopped') }}"

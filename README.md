@@ -9,7 +9,7 @@ disposable edit-and-test run during complete client disconnection.
 | Path | Purpose |
 | --- | --- |
 | `inventory/example.yml` | Public example to copy outside the checkout. |
-| `playbooks/`, `tasks/` | Provision the host, configure it, mount engineering storage and install development tooling. |
+| `playbooks/`, `tasks/` | Provision the host, configure storage and software, and install engineering backups. |
 | `ansible.cfg`, `requirements.*`, `Makefile` | Controller settings, dependencies and entry points. |
 | `cloud.yml`, `local.yml`, `server.yml`, `bootstrap.sh` | Guards for the retired entry points. |
 | `.ssh/`, `vars/` | Historical Vault files. Leave these untouched. |
@@ -306,24 +306,58 @@ operator-controlled. Use `make configure` to reapply host policy and update
 packages. Review `systemctl list-timers 'apt-*'`, `sudo unattended-upgrade --dry-run`
 and `/var/log/unattended-upgrades/`. Check `/run/reboot-required` after updates.
 
-Before a controlled reboot, end engineering sessions and stop workloads.
-Unmount with `sudo umount /srv/engineering` and close with
-`sudo cryptsetup close holy-engineering`. If unmount reports busy, identify and
-stop the processes before proceeding. Reboot via `sudo systemctl reboot`.
-Verify administrative SSH and independent Console access after boot, and
-verify engineering SSH fails while the mount is absent. Unlock interactively:
+Once a controlled reboot is authorized, verify pinned admin SSH, an
+independent Hetzner Console login with sudo, and access to the off-host
+LUKS recovery material. End engineering sessions and stop workloads.
+With HS4 installed, record whether the timer was enabled, disable it
+temporarily, and wait for any active backup to finish. Take a final manual
+backup and refresh the independent recovery manifest for that snapshot.
+
+```sh
+systemctl is-enabled holy-backup.timer
+sudo systemctl disable --now holy-backup.timer
+sudo systemctl start holy-backup.service
+systemctl is-active holy-backup.timer holy-backup.service
+systemctl show "user-$(id -u holy-engineer).slice" -p FreezerState
+sudo test ! -e /run/holy-backup/frozen-slice
+ps -u holy-engineer -o pid,etimes,comm
+```
+
+Verify the new recovery point off-host. Proceed once both units are idle,
+the engineering slice has thawed, and no engineering processes remain.
+
+```sh
+sudo umount /srv/engineering &&
+sudo cryptsetup close holy-engineering &&
+sudo systemctl reboot
+```
+
+If unmount reports busy, identify and stop the processes before proceeding.
+After boot, verify admin SSH and Console access. Use pinned engineering SSH
+to try interactive login and a non-interactive command. Both should be
+rejected while the Volume is locked. An explicit
+`sudo systemctl start holy-backup.service` should
+fail storage preflight. Use `findmnt --mountpoint /srv/engineering` and
+`sudo ls -A /srv/engineering` to confirm the unmounted OS directory stays
+empty. Unlock interactively:
 
 ```sh
 sudo cryptsetup open /dev/disk/by-id/scsi-0HC_Volume_VOLUME_ID holy-engineering
 sudo mount /srv/engineering
-findmnt --mountpoint /srv/engineering
+sudo /usr/local/bin/holy-engineering-shell --check
+sudo /usr/local/sbin/holy-engineering-backup --check-credentials
 ```
 
 The stable provider by-id path names the encrypted device. The fstab entry
 names the ext4 UUID with `noauto`. Use the exact mapper name `holy-engineering`
 when unlocking or closing the Volume. Admin SSH and Console access work
-independently of the Volume. Protected work can resume after the operator
-unlocks and mounts it. If SSH access is unavailable, use the Console, or
+independently of the Volume. Verify the last-success marker still identifies
+the recorded recovery point, then verify engineering login and resume a
+persisted disposable Codex session in a new tmux session. Run a manual
+backup and check the new marker. If the timer was enabled before the test,
+run `sudo systemctl enable --now holy-backup.timer` and check its next run
+and the backup journal.
+If SSH access is unavailable, use the Console, or
 the [Hetzner root password reset](https://docs.hetzner.com/cloud/servers/how-to-rescue/reset-password/)
 and Console login when needed. Restore access by checking the two firewalls
 and the SSH service.
@@ -347,7 +381,8 @@ controlled reboot with manual storage recovery.
 After review and authorization for live configuration, use the existing pinned
 admin connection and private inventory on the Mac. Follow the [unlock
 procedure](#maintain-reboot-and-recover) if the engineering Volume is locked.
-Stop engineering workloads before updating tooling.
+Stop engineering workloads before updating tooling. Run `make storage` before
+the first HS4 development update to install the guarded engineering login shell.
 
 ```sh
 export INVENTORY="$HOME/.config/holy-server/inventory.yml"
@@ -583,3 +618,540 @@ Codex process and peaked at 253 MiB sampled RSS. Reattachment worked from
 Mac Terminal and VS Code's integrated terminal. At closeout the OS disk used
 2.1 GiB and the encrypted Volume used 7.0 GiB. Keep one engineering workload
 at a time on the current CPX22.
+
+## Engineering backups and disaster recovery
+
+The approved HS4 destination is a dedicated AWS S3 Standard bucket in
+Frankfurt. See [commissioning results](#commissioning-results) for the
+live qualification status. Restic 0.20.0
+comes from the checksum-pinned upstream release. TLS authenticates the
+endpoint and protects transport. AWS Signature Version 4 authenticates the
+scoped writer. Restic uses AES-256-CTR for client-side encryption,
+Poly1305-AES for integrity, and salted scrypt to derive the keys that protect
+the repository master key in each key file. Object Lock and IAM control
+deletion independently. AES-256 provides a margin against known generic
+quantum search. The SSH hybrid KEX setting does not govern the backup TLS
+connection. [Restic design](https://restic.readthedocs.io/en/stable/100_references.html#design) · [Installation](https://restic.readthedocs.io/en/stable/020_installation.html)
+
+### Destination and credentials
+
+December 2026 list rates below use €1 = $1.088 and 21% VAT. The existing
+server is €27.48/month. Actual charges depend on rates, tax, versions,
+requests and restored bytes.
+
+| Destination | Incremental cost and recovery trade-off |
+| --- | --- |
+| AWS S3 Standard, Frankfurt | About €0.68–€1.36/month for 25–50 GiB before requests, including VAT. PUT/LIST cost $0.0054 per 1,000 and GET $0.00043 per 1,000 before VAT. Ingress is free and the first 100 GB/month of internet egress is free across eligible AWS services and regions. The first paid tier is $0.09/GB before VAT. IAM can limit lock deletion to a separate prefix. Version history survives writer overwrites, and Object Lock can protect those versions even from maintenance identities for a fixed period. [Frankfurt rates](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/eu-central-1/index.json) · [S3 pricing](https://aws.amazon.com/s3/pricing/) |
+| Backblaze B2, Amsterdam | About €0.12–€0.31/month including VAT at 25–50 GB. The first 10 GB are free, paid storage is $6.95/TB before VAT, and egress is free up to three times average stored data and $0.01/GB thereafter. HTTPS, scoped keys and Object Lock are available. Confirm that the proposed key permits Restic's lock handling and denies deletion of repository versions before adopting this backend. [B2 pricing](https://www.backblaze.com/cloud-storage/pricing) · [B2 Object Lock](https://www.backblaze.com/docs/cloud-storage-object-lock) |
+| Hetzner Storage Box BX11, Germany | €3.87/month including VAT for 1 TB, with included traffic. Pin the verified SFTP host key. The storage login can delete or replace the live repository. Provider-controlled read-only snapshots can preserve earlier views within the schedule and slot limits. It shares the provider with holy-server. [Storage Box pricing](https://www.hetzner.com/storage/storage-box/) · [Snapshot controls](https://docs.hetzner.com/storage/storage-box/snapshots/) |
+
+AWS separates the provider and location from holy-server. A compromised
+writer could read data, upload bogus backups, shadow good objects and
+generate storage and request charges. Restore from independently recorded
+provider versions in that case. Object Lock applies per object version from its upload date.
+Restic deduplication can leave current snapshots relying on older packs,
+so keep the version-deletion restriction in force and leave data expiration
+disabled. [S3 Object Lock considerations](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)
+
+After separate authorization, configure the destination off-host using the
+[reviewed policy and bucket configuration](playbooks/files/backup-s3-policy.json).
+Replace `BUCKET_NAME` privately. Each IAM entry is a separate policy document.
+
+1. Enable S3 Block Public Access, bucket-owner-enforced ownership, versioning,
+   default SSE-S3 and Object Lock with 14-day **compliance** retention. Require
+   HTTPS in the bucket policy. Leave current and noncurrent data expiration
+   disabled. The lifecycle rule aborts incomplete multipart uploads after
+   seven days. Set a €5/month backup-resource billing alert and monitor
+   versions. Use the equivalent billing currency and account for tax when
+   setting the threshold. AWS Budgets notifications can lag charges and
+   do not cap spending. [AWS Budgets](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html)
+2. With the off-host maintenance identity, run `restic init` at the
+   `holy-server/` prefix using an independently generated recovery password.
+   Use `restic key add` to add a separate routine password. Generate both
+   with at least 256 bits of randomness. Keep the two passwords and AWS
+   recovery and maintenance access in the operator's independent recovery
+   store alongside the inventory, host trust records, and LUKS material.
+   The separate recovery identity needs bucket and version listing and
+   object and version reads. Reserve destructive grants for maintenance.
+3. Use same-account dedicated identities. Attach `writer` as the routine IAM
+   policy and permissions boundary. Keep the bucket policy deny-only and
+   avoid any additional grants to the writer. Attach `recovery` to the
+   off-host recovery identity and combine it with `maintenance_additions`
+   for the off-host maintenance identity. Grant
+   `approved_version_deletion_only` separately for authorized permanent
+   deletion. Bucket setup and IAM administration use a separate operator
+   identity. [IAM permissions boundaries](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html)
+4. The pinned Restic S3 client lists from prefixes ending with a slash,
+   uses object HEAD and GET for reads, computes Content-MD5 for uploads,
+   and removes locks with ordinary DeleteObject. It selects a 200 MiB
+   multipart part size. Its upload path creates, uploads parts, completes
+   or attempts to abort the initiated upload. The writer has scoped
+   PutObject and AbortMultipartUpload. Off-host maintenance can inspect
+   incomplete uploads and their parts. A killed process may leave one
+   until the lifetime rule aborts it. Qualify both single-part and multipart
+   operations on the actual locked bucket. [Pinned backend](https://github.com/restic/restic/blob/v0.20.0/internal/backend/s3/s3.go) · [S3 API permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
+
+Run `make backup` with scheduling disabled to create the credential
+directory on the verified Volume. Install three single-line root:root
+mode `0600` files named `restic-password`, `aws-access-key-id` and
+`aws-secret-access-key` under root:root mode `0700`
+`/srv/engineering/.holy-backup-credentials`. For example, from a private
+root Bash session with the Volume unlocked and the backup timer stopped:
+
+```bash
+(
+  set -e
+  umask 077
+  /usr/local/bin/holy-engineering-shell --check
+  dir=/srv/engineering/.holy-backup-credentials
+  for name in restic-password aws-access-key-id aws-secret-access-key; do
+    IFS= read -rs -p "$name: " value
+    printf '\n'
+    test -n "$value"
+    temp=$(mktemp "$dir/.credential.XXXXXXXX")
+    printf '%s\n' "$value" > "$temp"
+    unset value
+    mv -T -- "$temp" "$dir/$name"
+  done
+  /usr/local/sbin/holy-engineering-backup --check-credentials
+)
+```
+
+`holy-backup-storage.service` checks the host mount and the ownership,
+mode and device of the credential sources before the backup service
+starts. systemd's `LoadCredential` copies them into a temporary read-only
+service credentials directory before setting up the backup mount
+namespace. The runner checks the actual mounted device again inside that
+namespace before it uses the copies. The persistent sources sit outside
+the engineering home and its backup. `/etc/holy-backup` holds the filter.
+The engineering account cannot read either credential location. Host root
+can obtain routine material while the Volume is unlocked. Pause backups
+before credential rotation or storage changes. [systemd credentials](https://www.freedesktop.org/software/systemd/man/255/systemd.exec.html#LoadCredential=ID:PATH)
+
+To rotate an AWS writer key, replace the files, verify a backup and revoke
+the old key off-host. Revoke a suspected stolen key immediately. Changing a
+Restic password changes a wrapper around the master key. Someone with the
+master key can still read data encrypted under it, including previously
+copied data. After master-key compromise, initialize a new repository and
+use new credentials. Preserve the old repository separately for incident
+recovery. [Restic threat model](https://restic.readthedocs.io/en/stable/100_references.html#threat-model)
+
+### Capture and scheduling
+
+The engineering shell checks the actual mounted device, raw LUKS UUID,
+mapping dependency, ext4 UUID, and filesystem root for interactive and
+non-interactive logins. Use that guarded shell for admin-launched engineer
+commands. The backup service checks the same identities, pins the mount in
+a private namespace and rejects nested mounts. Keep the underlying
+mountpoint empty. After a reboot, work remains unavailable until the
+operator unlocks and mounts the Volume.
+
+The service freezes the systemd engineering user slice during the rsync
+copy and Git coverage check in root-only scratch on the same Volume.
+The backup unit requires the engineering user slice and starts after it.
+This keeps the slice available through capture and cleanup when no
+engineering processes are running.
+Those two operations share a 90-second timeout. The freeze and thaw
+requests each have a separate 10-second timeout, and each timeout has a
+two-second kill grace. Checks around the copy and systemd stop cleanup
+can extend the suspension beyond 90 seconds. The journal measures from
+the initial freeze request through confirmed thaw, including cleanup
+after a killed capture. Unresponsive kernel I/O or systemd can delay
+recovery beyond those deadlines.
+The slice thaws before database checks and upload. A detected engineering
+process outside the slice or a Git transaction lock fails the capture. Use
+the usual SSH/tmux entry points and schedule root-launched maintenance
+outside captures. Files and rollouts are captured at a process-pause point.
+An application can still have buffered writes or an interrupted edit, as
+after a crash. For a deliberate checkpoint, finish the turn and Git
+operations first. The service copies selected SQLite files with their WAL
+or rollback journals, then checkpoints and quick-checks only the staged
+copies. [systemd freezer](https://www.freedesktop.org/software/systemd/man/255/systemctl.html) · [Codex SQLite layout](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/state/src/sqlite.rs)
+
+See `playbooks/files/backup-filter` for exact rules. The backup includes
+repositories, linked worktrees, Git metadata, staged, unstaged and untracked
+work, private evidence and approved skills under the engineering home.
+Keep each primary repository, worktree and required Git object store there.
+The capture also includes a reference copy of managed Codex policy. The
+filter excludes common secret stores, GitHub CLI credentials, shell history,
+Cargo download caches, Rust and Codex installations, and disposable
+caches. It skips a default Cargo `target` directory only when the parent
+has a Cargo manifest and Cargo's cache tag is present. Source directories
+called `target` are otherwise included. The three public TLS fixtures in
+`crates/net/testdata` are included with all worktree edits. Other
+`.pem`, `.key`, `.p12` and `.pfx` files remain excluded by default.
+Sockets and devices are skipped. The
+Codex allowlist retains config, instructions, rules, skills, rollouts,
+session index and the pinned state, goal, memory, queue and thread history
+databases. Client auth, daemon packages, and diagnostic logs are excluded.
+Review the allowlist on Codex upgrades and requalify resumption. Secrets
+entered into workspaces, Git history, config or conversations can still be
+backed up. Reauthenticate after recovery.
+
+The capture checks every copied Git worktree against its source index
+and non-ignored untracked paths, and checks that its Git and common
+metadata directories were staged. A tracked or non-ignored file that
+would be omitted fails the run. Review the encrypted capture log for
+the path and either relocate genuine auth material to an excluded
+store or review a precise filter exception for engineering data. A
+repository beneath an intentionally excluded directory is outside
+scope. Keep source repositories and external Git object stores within
+the included home or qualify their recovery separately. Run the
+disposable regression with `python3 scripts/test-backup-capture.py`
+using rsync 3 and the pinned Restic executable on PATH or in `RESTIC_BIN`.
+
+After approval, use the pinned admin connection and private inventory.
+Run `make storage`, `make development` and `make backup`. Set
+`holy_backup_repository` to
+`s3:https://s3.eu-central-1.amazonaws.com/<bucket>/holy-server`.
+`holy_backup_schedule` defaults to false. With the destination initialized
+and credentials installed, run a manual backup. Complete native failure
+qualification and independently restore the backup through a successful
+targeted test and actual Codex resumption. Then set the schedule to true,
+rerun `make backup`, and verify a timer-triggered backup.
+
+```sh
+sudo systemctl start holy-backup.service
+sudo systemctl status holy-backup-storage.service holy-backup.service holy-backup.timer
+systemctl list-timers holy-backup.timer
+sudo journalctl -u holy-backup-storage.service -u holy-backup.service --since today
+```
+
+The timer coalesces overlapping starts and attempts catch-up after a missed
+calendar run. Start a manual backup after unlock if the catch-up failed
+while locked. The service uses one Restic reader, 75% of one CPU, a
+768 MiB memory ceiling, idle I/O priority, and an 8 MiB/s upload limit.
+Each capture reads and stages the selected files before Restic deduplicates
+uploads. Allow space for a second copy of selected files and the cache. An hourly
+recovery point is the target in healthy operation. Capture and upload times,
+outages, and locked storage can extend that interval. See the
+[commissioning results](#commissioning-results) for measured resource
+use and outstanding recovery checks. Only exit zero with a snapshot ID
+advances the success marker. Restic exit 3 can leave a partial snapshot.
+If an interrupted run leaves a repository lock, verify no backup or
+maintenance is active before using `restic unlock` from the recovery
+environment with lock-removal permission. Avoid removing active locks.
+
+### Integrity and maintenance
+
+Keep all completed snapshots initially for at least 14 days. After that,
+retain at least seven days of hourly history and independently verified
+weekly points as space permits. Run `restic check --read-data` from the
+recovery environment with the writer quiesced. For read-only credentials,
+use `restic --no-lock check --read-data` within that window. The journal
+records run outcomes. The encrypted root-only directory
+`/srv/engineering/.holy-backup` has the last attempt's private diagnostics.
+
+Before removing anything, stop the timer, let the current backup finish,
+and compare snapshot IDs with provider object version creation times and
+your off-host recovery record. Keep a known-good point even after long
+outages. Investigate unknown snapshots before deleting. Use `restic forget
+--dry-run <ids>` before approving `restic forget <ids>`. Review
+`restic prune --dry-run` before using `restic prune` to reclaim unreferenced
+data. Use the off-host maintenance identity. S3 may retain noncurrent
+versions after prune. Permanently delete them only after verifying the
+remaining repository and required version history. Avoid automated
+expiration based on client timestamps or tags.
+[Restic append-only retention guidance](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode)
+
+### Restore and resume
+
+In the independent recovery environment, verify the expected encrypted
+mount and use a new directory on it for the target, cache and scratch.
+Set `RESTIC_REPOSITORY` and supply the independent password through
+`RESTIC_PASSWORD_FILE` or the prompt. Use the approved recovery identity.
+Quiesce the writer for the check and choose a previously verified full
+`SNAPSHOT_ID`.
+
+```sh
+restic --no-lock snapshots
+restic --no-lock check --read-data
+restic --no-lock ls "$SNAPSHOT_ID"
+restic --no-lock restore "$SNAPSHOT_ID" --target "$RESTORE_DIR" --verify
+```
+
+Use `--include '<exact path from restic ls>'` for one file.
+
+#### Reconstruct from version history
+
+After an independently verified backup, pause both writer and maintenance
+and record the bucket, prefix, Restic repository ID from `restic cat config`,
+full snapshot ID, and expected Git and Codex evidence off-host. Record the
+full provider key-to-version mapping while the repository is quiescent.
+Include the snapshot object's version and every then-current config, key,
+index, snapshot and pack version, including packs first uploaded for older
+snapshots. Keep this manifest with the verified snapshot ID independently
+of holy-server. Refresh it for each point designated for disaster recovery.
+Compare it with maintenance plans before permanently deleting versions.
+
+Collect the mapping with the read-only AWS identity, using the AWS CLI's
+automatic pagination. Keep these records in the off-host recovery store.
+The current delete markers remain part of the evidence. A key whose latest
+entry is a delete marker has no current object to copy. A deleted snapshot
+cannot be recorded as the verified point.
+
+```bash
+aws s3api list-object-versions --bucket "$bucket" --prefix holy-server/ --output json > "$record/versions.json"
+jq '{
+  objects: [.Versions[]? | select(.IsLatest) | {Key, VersionId, LastModified}],
+  deleted: [.DeleteMarkers[]? | select(.IsLatest) | {Key, VersionId, LastModified}]
+}' "$record/versions.json" > "$record/manifest.json"
+jq -e --arg key "holy-server/snapshots/$SNAPSHOT_ID" \
+  '.objects[] | select(.Key == $key and (.VersionId | type == "string"))' "$record/manifest.json"
+```
+
+After a suspected compromise, revoke the writer key. Use the exact version
+IDs from the independent manifest, regardless of which versions or delete
+markers are now current. Set `REBUILT_REPO` to a new directory on the
+verified encrypted recovery filesystem and set `REPOSITORY_ID` from the
+independently recorded Restic configuration. Use the recovery identity
+for versioned GETs and keep the original bucket intact for investigation.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  mkdir -- "$REBUILT_REPO"
+  jq -r '.objects[] | [.Key, .VersionId] | @tsv' "$record/manifest.json" > "$record/objects.tsv"
+  while IFS=$'\t' read -r key version; do
+    [[ "$key" == holy-server/* && -n "$version" && "$version" != null ]]
+    rel=${key#holy-server/}
+    [[ "$rel" == locks/* ]] && continue
+    [[ "$rel" =~ ^(config|(keys|index|snapshots)/[a-f0-9]{64}|data/[a-f0-9]{2}/[a-f0-9]{64})$ ]]
+    path="$REBUILT_REPO/$rel"
+    mkdir -p -- "${path%/*}"
+    aws s3api get-object --bucket "$bucket" --key "$key" --version-id "$version" "$path" >/dev/null
+  done < "$record/objects.tsv"
+  export RESTIC_REPOSITORY="$REBUILT_REPO"
+  restic cat config | jq -e --arg id "$REPOSITORY_ID" '.id == $id'
+  restic check --read-data
+  restic restore "$SNAPSHOT_ID" --target "$RESTORE_DIR" --verify
+)
+```
+
+Compare the recovered repository ID with the record and verify the restored
+engineering state. A date alone can be ambiguous if versions share a
+second or uploads interleave. Use the version IDs for a qualified point.
+
+Restore the main repository and linked worktrees together. Prefer the
+same canonical home path and engineering UID on an isolated recovery
+host. After relocation use `git -C <primary> worktree repair <restored-worktree>`
+for each moved worktree. This writes Git pointers, so run it with the original
+workspace inaccessible and all arguments inside recovery. Compare remote identity, `git fsck --full`,
+`git worktree list --porcelain`, refs, stashes, `git diff --cached --binary
+--full-index`, `git diff --binary --full-index`, untracked file hashes, and
+modes with off-host evidence.
+
+After complete server loss, re-establish independent Console access and
+pinned SSH, commission replacement storage through HS2, and use HS3 to
+install tooling and managed policy. Import verified files with engineering
+processes stopped, keeping the replacement SSH authorization. Reconcile
+restored Codex settings and rules with the managed policy, reinstall the
+checkout's toolchain and dependencies, and reauthenticate. Run a focused
+Borrowser test. In the recovered worktree, use
+`codex --no-daemon resume <session-id>`. Prefer the original absolute
+engineering home and worktree paths, since the SQLite index can refer to
+rollouts by their original paths.
+
+If recovering at a different path, retain the verified restored databases.
+In the isolated Codex configuration set `sqlite_home` to an empty directory
+on the encrypted recovery filesystem. Define a recovery permission profile
+there and select it explicitly on resume. The read-only rehearsal used:
+
+```sh
+codex --no-daemon resume \
+  -c 'default_permissions="hs4-recovery"' \
+  -c 'approvals_reviewer="user"' \
+  -a on-request --cd "$RECOVERED_WORKTREE" "$SESSION_ID"
+```
+
+Backfill can reconstruct the index from the restored rollouts. Preserve
+the original databases for state fields stored only in SQLite. Review
+the last turn, prior approvals and pending commands before issuing new
+instructions.
+
+After SSH disconnection, reattach to the running tmux session. After
+Codex termination, resume the persisted session. After an interrupted
+build or test, inspect the workspace and command output, then rerun the
+specific approved command when its effects are understood. Keep approvals,
+publication, cloud operations, and issue selection operator-controlled.
+
+### Health and commissioning
+
+Inspect load and memory with `uptime`, `top` and `free -h`. Inspect OOMs with
+`sudo journalctl -k -g 'Out of memory|oom-kill'`. Check the expected mount
+before inspecting `df -h / /srv/engineering`. Use
+`loginctl user-status holy-engineer`, `ps -u holy-engineer -o pid,etimes,pcpu,rss,comm`,
+and `tmux ls` from the engineering login for running work. Inspect
+`systemctl --failed`, the backup service result and journal, and the
+[apt and reboot checks](#maintain-reboot-and-recover).
+
+Treat a missing marker, negative age or age over 90 minutes as unhealthy.
+A failed service also needs investigation while the previous point is fresh.
+
+```sh
+sudo /usr/local/bin/holy-engineering-shell --check &&
+sudo bash -ec '
+  read -r captured snapshot packed < /srv/engineering/.holy-backup/last-success
+  age=$(( $(date +%s) - captured ))
+  printf "Snapshot %s  Age %s seconds  New packed bytes %s\n" "$snapshot" "$age" "$packed"
+  ((age >= 0 && age <= 5400))
+'
+```
+
+For live acceptance, use a disposable repository with the exact bucket
+settings and policies. Demonstrate successful backup and lock cleanup,
+and interrupt an upload before retrying. Exercise an upload above the
+multipart threshold under an approved test budget. Confirm the writer
+gets AccessDenied for ordinary deletes outside locks, version-specific
+deletes including locks, writes to config and keys, and retention changes.
+Independently verify versioning and compliance retention.
+
+Create disposable Borrowser work with commits,
+staged and unstaged edits, untracked files and a real disposable Codex
+session. Record the expected Git state, permissions, hashes and session ID
+off-host. Take a first backup, change the fixture and let the timer take a
+second. Measure wall time, freeze duration, unit CPU time, memory peak,
+minimum available RAM, filesystem use, network byte deltas, and packed
+growth. Use `systemctl show holy-backup.service -p CPUUsageNSec -p MemoryPeak`,
+`ip -s link` and samples during the run. Read the unit's journal for CPU
+and memory accounting if systemd has already released its cgroup. Verify a restore without the
+original workspace or Volume and time it through the targeted test and
+actual Codex resumption. Check billed usage before increasing retention.
+
+Record a verified point using the version manifest. With the disposable
+writer, shadow at least one referenced data pack, its index, and the
+recorded snapshot object. Include a pack reused from the first backup
+in the second. Exercise a delete marker on disposable data through the
+maintenance identity. Reconstruct the entire repository from the
+off-host manifest with the recovery identity. Run
+`restic check --read-data`, restore the recorded snapshot, and compare
+Git history, working-tree changes and Codex state. Use only disposable
+data for destructive or shadowing tests.
+
+After separate reboot approval, follow the
+[controlled reboot procedure](#maintain-reboot-and-recover). Test incorrect
+identity only in an isolated disposable mount namespace. Interrupt a
+disposable capture and confirm the user slice thaws, including after a
+forced kill. Confirm engineering processes resume after capture and upload
+failures, and confirm only a complete backup advances the success marker.
+If cleanup leaves the slice frozen, stop the timer and service and
+run `sudo /usr/local/sbin/holy-engineering-backup --cleanup` from the
+admin login. It thaws the recorded slice and removes staged scratch.
+If needed, thaw manually with `sudo systemctl thaw user-$(id -u holy-engineer).slice`.
+Record results privately. HS4 and the independent HS2 ingress checks
+retain their own acceptance status.
+
+#### Commissioning results
+
+The corrected guards selected the visible LUKS-backed filesystem in the
+actual service mount namespace. Isolated tests rejected a missing mount,
+a wrong device, an incorrect filesystem root on the same device, and a
+nested mount. The underlying OS mountpoint stayed empty. The pinned
+engineering login and a fresh linked-worktree tmux pane passed after the
+correction. A disposable Codex process was terminated during a read-only
+command. The same session resumed and completed a new read-only turn.
+
+The first protected manual backup completed in 14.22 seconds. The
+engineering slice took 4.58 seconds from the freeze request to confirmed
+thaw. The service used 6.44 CPU seconds, with a 348 MiB peak and at least
+3.13 GiB of available host memory. The staged copy peaked at about
+135 MiB, and the Restic cache used 1.42 MiB. The interface sent 39.0 MiB
+and received 0.75 MiB. Restic reported 38.5 MiB of new packed data.
+Capture rejection, an outside-slice process, service stop, forced
+termination, a temporary endpoint failure and interrupted upload all
+preserved the previous success marker. Engineering resumed, and a
+subsequent manual incremental backup succeeded.
+
+An off-host read-only recovery identity passed `restic check --read-data`
+and restored the verified snapshot to an independent encrypted filesystem
+in 7.07 seconds. The restored worktree matched the expected Git state,
+including staged and unstaged TLS edits and untracked source. It passed
+51 focused Borrowser tests in 34.99 seconds. The genuine Codex rollout
+and SQLite state verified, excluded authentication files were absent,
+and the exact S3 object-version manifest was retained off-host. The
+separate disposable S3 qualification reconstructed an entire repository
+after pack, index and snapshot shadowing and verified the recorded
+snapshot with `restic check --read-data`.
+
+After a fresh ChatGPT sign-in, the isolated recovery test rebuilt the
+Codex index and explicitly selected the read-only macOS recovery profile.
+The same session resumed and read the expected file from the recovered
+worktree in 9.29 seconds. The rehearsal took 31 minutes 12 seconds from
+starting the off-host restore through the completed session turn,
+including the sign-in wait and path troubleshooting.
+
+The installed timer fired at 22:00 CET on 10 December 2026. A second
+start request joined the running systemd job. The incremental backup
+completed, including cleanup, in 8.36 seconds and suspended engineering
+for 2.79 seconds. It used 5.45 CPU seconds and had a 214 MiB service
+memory peak. The encrypted cache used 3.95 MiB and Restic reported
+1.23 MiB of new packed data. The capture was 60 minutes and 24 seconds
+after the previous successful point. The marker was fresh and the
+engineering slice resumed. The scheduled run added 1.32 MiB to retained
+S3 versions. A separate bounded manual increment through the same unit
+measured 3.16 GiB minimum available RAM, 136 MiB peak staging, 2.29 MiB
+sent and 84 KiB received. S3 held 50.1 MiB across current and historical
+versions after both tests. The monthly estimate uses 25–50 GiB of retained
+storage.
+
+The hourly RPO is a target in normal operation. The independent recovery
+identity passed `restic check --read-data` and restored the scheduled
+snapshot in 6.94 seconds, including the disposable incremental file.
+The off-host manifest records 17 exact object versions. A version-specific
+S3 read matched the snapshot hash, and the previous checkpoint's versions
+were still present. Compromise recovery uses the latest independently
+verified version manifest. The cost allocation tag is active. The €5
+monthly notification requires a privately configured recipient.
+
+The final pre-reboot backup attempt exposed an idle-slice race. Systemd
+stopped the unused engineering slice before the runner could freeze it.
+The backup failed before capture and left the previous success marker
+intact. The installed cleanup cleared the recovery record and staging
+with a temporary dependency on the slice. The reviewed dependency was
+then deployed. An actual coverage failure with an empty engineering
+slice thawed and cleared staging while preserving the previous marker.
+The next idle backup activated and froze an empty cgroup while the backup
+ran in the system slice. It completed in 8.08 seconds, with a 2.73-second
+freeze-to-thaw interval, 5.10 CPU seconds and a 217 MiB service memory
+peak. The slice returned to inactive after cleanup. The independent
+recovery identity checked and restored the final pre-reboot snapshot
+in 7.06 seconds and verified its 24-version recovery manifest.
+
+The controlled reboot on 11 December 2026 changed the boot identity and
+restored pinned administrative SSH. With the timer disabled and the
+Volume locked, both forms of engineering SSH were rejected. A manual
+backup attempt failed at storage preflight before the service loaded
+credentials. The OS mountpoint stayed empty and the off-host S3 object
+version mapping was unchanged.
+
+The operator logged in through the independent Hetzner Console and
+entered the passphrase at the manual unlock prompt. The original LUKS2
+device, ext4 mount, encrypted credential directories and pre-reboot
+success marker verified. Both forms of engineering SSH worked again.
+The same Codex session resumed in a fresh tmux pane and completed an
+ordinary command under the managed profile in 11.50 seconds. All 51
+focused offline tests passed in 3.67 seconds with one worker. The Git
+history, refs, stash, linked worktree, staged and unstaged changes, and
+untracked files matched the pre-reboot record.
+
+The manual post-reboot backup took 12.33 seconds, with a 6.94-second
+freeze-to-thaw interval and 5.60 CPU seconds. Its independent restore
+took 7.03 seconds. When the original hourly timer was enabled again,
+its persistent catch-up run started at 08:12 CET and finished in
+7.81 seconds, with a 2.56-second freeze-to-thaw interval and 5.03 CPU
+seconds. The success marker advanced, cleanup completed and the
+next regular run was set for 09:00 CET. The catch-up run added
+1.25 MiB to retained S3 versions, bringing the measured total to
+53.9 MiB. The timer observer missed the catch-up run's memory, network
+and staging peaks. The bounded manual measurements above cover
+those resources for a separate incremental run.
+
+The independent recovery identity passed `restic check --read-data`
+and restored the catch-up snapshot in 7.07 seconds. The off-host
+manifest records 31 exact object versions and the version-specific
+snapshot read matched its hash. The preceding verified checkpoints
+remained available. This completes the controlled reboot qualification.
+The off-host rehearsal verified recovery on macOS, and the reboot
+verified recovery on the existing Linux server. Complete Linux
+reprovisioning has not been rehearsed.

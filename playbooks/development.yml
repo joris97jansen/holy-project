@@ -91,7 +91,7 @@
       ansible.builtin.command: getent passwd holy-engineer
       register: holy_dev_account
       changed_when: false
-      failed_when: holy_dev_account.rc != 0 or not holy_dev_account.stdout.endswith(':' ~ holy_engineer_home ~ ':/bin/bash')
+      failed_when: holy_dev_account.rc != 0 or not holy_dev_account.stdout.endswith(':' ~ holy_engineer_home ~ ':/usr/local/bin/holy-engineering-shell')
 
     - name: Require logind to preserve processes after SSH logout
       ansible.builtin.command:

@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+verify_volume() {
+    local disk mounted mapper
+    # The backup service can bind the verified mount over the same target.
+    disk=$(readlink -e {{ holy_volume_device }}) &&
+        [[ $(lsblk -dnro TYPE,FSTYPE,UUID -- "$disk") == 'disk crypto_LUKS {{ holy_luks_uuid }}' ]] &&
+        mounted=$(findmnt --uniq -rn -o MAJ:MIN,FSROOT,TARGET --target {{ holy_mountpoint }}) &&
+        mapper=$(lsblk -dnro TYPE,FSTYPE,UUID,MAJ:MIN {{ holy_mapper }}) &&
+        [[ "$mapper" == "crypt ext4 {{ holy_filesystem_uuid }} ${mounted%% *}" ]] &&
+        [[ -e "/sys/dev/block/${mounted%% *}/slaves/${disk##*/}" ]] &&
+        [[ "$mounted" == "${mounted%% *} / {{ holy_mountpoint }}" ]] &&
+        [[ -d {{ holy_engineer_home }} && ! -L {{ holy_engineer_home }} ]] &&
+        [[ $(findmnt --uniq -rn -o TARGET --target {{ holy_engineer_home }}) == {{ holy_mountpoint }} ]]
+}
+
+if ! verify_volume 2>/dev/null; then
+    printf '%s\n' 'The verified engineering Volume must be unlocked and mounted.' >&2
+    exit 1
+fi
+
+if [[ "${1:-}" == --check ]]; then
+    exit 0
+fi
+
+if ! working_directory=$(pwd -P) ||
+   [[ "$working_directory" != {{ holy_engineer_home }} && "$working_directory" != {{ holy_engineer_home }}/* ]] ||
+   [[ $(findmnt --uniq -rn -o TARGET --target "$working_directory" 2>/dev/null) != {{ holy_mountpoint }} ]]; then
+    cd {{ holy_engineer_home }}
+fi
+exec /bin/bash --login "$@"

@@ -1,0 +1,37 @@
+{% set engineering_slice = 'user-' ~ holy_backup_engineer.stdout.split(':')[2] ~ '.slice' %}
+[Unit]
+Description=Encrypted engineering backup
+Wants=network-online.target
+Requires=holy-backup-storage.service {{ engineering_slice }}
+After=network-online.target holy-backup-storage.service {{ engineering_slice }}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/holy-engineering-backup
+ExecStopPost=/usr/local/sbin/holy-engineering-backup --cleanup
+TimeoutStartSec=45min
+TimeoutStopSec=30s
+RuntimeDirectory=holy-backup
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+LoadCredential=restic-password:{{ holy_mountpoint }}/.holy-backup-credentials/restic-password
+LoadCredential=aws-access-key-id:{{ holy_mountpoint }}/.holy-backup-credentials/aws-access-key-id
+LoadCredential=aws-secret-access-key:{{ holy_mountpoint }}/.holy-backup-credentials/aws-secret-access-key
+Environment=RESTIC_REPOSITORY={{ holy_backup_repository }}
+Environment=RESTIC_CACHE_DIR={{ holy_mountpoint }}/.holy-backup/cache
+Environment=HOME={{ holy_mountpoint }}/.holy-backup
+Environment=TMPDIR={{ holy_mountpoint }}/.holy-backup/tmp
+Environment=GOMAXPROCS=1
+UnsetEnvironment=RESTIC_PASSWORD RESTIC_PASSWORD_COMMAND AWS_SESSION_TOKEN AWS_SECURITY_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+UMask=0077
+Nice=10
+CPUAccounting=yes
+CPUQuota=75%
+MemoryHigh=512M
+MemoryMax=768M
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+BindPaths={{ holy_mountpoint }}
+ReadWritePaths=-{{ holy_mountpoint }}/.holy-backup

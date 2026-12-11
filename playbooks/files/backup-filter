@@ -1,0 +1,77 @@
+# HS3 credential stores and common private-key files, at any depth.
+- .ssh/
+- .aws/
+- .hcloud/
+- .gnupg/
+- .netrc
+- .env
+- .env.*
+- .envrc
+- .git-credentials
+- auth.json
+- .credentials.json
+- credentials.json
+- credentials.toml
+- secrets/
+- id_ed25519*
+- id_rsa*
+- id_ecdsa*
+- id_dsa*
+
+# Reviewed public TLS test fixtures in the Borrowser checkout and its worktrees.
++ **/crates/net/testdata/localhost-cert.pem
++ **/crates/net/testdata/localhost-key.pem
++ **/crates/net/testdata/test-root-ca.pem
+- *.pem
+- *.key
+- *.p12
+- *.pfx
+- /.config/gh/
+- /.config/git/credentials
+- /.config/hetzner/
+- /.config/hcloud/
+- /.local/share/keyrings/
+- /.bash_history
+- /.zsh_history
+
+# Downloadable tools, generated artifacts and scratch.
+- /.cache/
+- /.rustup/
+- /.local/opt/
+- /.local/share/rust-proxies/
+- /.cargo/registry/
+- /.cargo/git/
+- /.cargo/bin/
+- __pycache__/
+
+# Allowlist the persistent state used with the commissioned Codex release.
+# Copy WALs and rollback journals with their databases on the frozen slice.
+# SQLite regenerates SHM and the runner checkpoints the staged files.
++ /.codex/
++ /.codex/config.toml
++ /.codex/AGENTS.md
++ /.codex/AGENTS.override.md
++ /.codex/rules/***
++ /.codex/skills/***
++ /.codex/sessions/***
++ /.codex/archived_sessions/***
++ /.codex/session_index.jsonl
++ /.codex/state_5.sqlite
++ /.codex/state_5.sqlite-wal
++ /.codex/state_5.sqlite-journal
++ /.codex/goals_1.sqlite
++ /.codex/goals_1.sqlite-wal
++ /.codex/goals_1.sqlite-journal
++ /.codex/memories_1.sqlite
++ /.codex/memories_1.sqlite-wal
++ /.codex/memories_1.sqlite-journal
++ /.codex/memories_v2_1.sqlite
++ /.codex/memories_v2_1.sqlite-wal
++ /.codex/memories_v2_1.sqlite-journal
++ /.codex/queue_1.sqlite
++ /.codex/queue_1.sqlite-wal
++ /.codex/queue_1.sqlite-journal
++ /.codex/thread_history_1.sqlite
++ /.codex/thread_history_1.sqlite-wal
++ /.codex/thread_history_1.sqlite-journal
+- /.codex/***

@@ -120,7 +120,9 @@ def run_probes(codex, config):
         subprocess.run(["git", "init", "-q"], cwd=workspace, env=env, check=True)
         tmux = ["tmux", "-L", home.name, "-f", "/dev/null"]
         tmux_socket = Path(os.environ["TMUX_TMPDIR"]) / f"tmux-{os.getuid()}" / home.name
-        subprocess.run([*tmux, "new-session", "-d", "/bin/cat"], env=env, check=True)
+        # The synthetic HOME is intentionally outside the login shell's contract.
+        tmux_env = env | {"SHELL": "/bin/bash"}
+        subprocess.run([*tmux, "new-session", "-d", "/bin/cat"], env=tmux_env, check=True)
         try:
             if not tmux_socket.is_socket():
                 sys.exit("Disposable tmux socket was not created")
@@ -135,7 +137,7 @@ def run_probes(codex, config):
                 if result.returncode:
                     sys.exit(f"Codex sandbox probes failed with status {result.returncode}")
         finally:
-            subprocess.run([*tmux, "kill-server"], env=env, check=True)
+            subprocess.run([*tmux, "kill-server"], env=tmux_env, check=True)
 
 
 if __name__ == "__main__":
