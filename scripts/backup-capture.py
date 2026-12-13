@@ -86,8 +86,27 @@ def verify_worktrees(home, staging, engineer):
                 raise ValueError(f"Git path excluded from capture: {(worktree / relative).relative_to(home)!s}")
 
 
+def capture_hs5(source, destination, device, owner=0):
+    """Copy only authoritative HS5 data while its systemd slice is frozen."""
+    if not os.path.lexists(source):
+        return
+    for path in (source, *source.rglob("*")):
+        info = path.lstat()
+        if (info.st_uid != owner or info.st_dev != device or info.st_mode & 0o077
+                or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+            raise ValueError("Invalid protected HS5 capture path")
+    if not source.is_dir():
+        raise ValueError("Invalid protected HS5 capture directory")
+    subprocess.run(
+        ["rsync", "-aHAXx", "--no-devices", "--no-specials", "--exclude=/lock",
+         "--exclude=/execution-lock", "--exclude=.*", f"{source}/", f"{destination}/"],
+        check=True,
+    )
+
+
 def main():
-    home_arg, stage_arg, filter_path, engineer = sys.argv[1:]
+    home_arg, stage_arg, filter_path, engineer, *hs5 = sys.argv[1:]
     home = Path(home_arg).resolve(strict=True)
     stage = Path(stage_arg)
     try:
@@ -97,6 +116,9 @@ def main():
             check=True,
         )
         verify_worktrees(home, stage, engineer)
+        if hs5:
+            source, destination = map(Path, hs5)
+            capture_hs5(source, destination, home.stat().st_dev)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"Capture check failed: {error}")
 

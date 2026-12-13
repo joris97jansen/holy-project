@@ -106,7 +106,8 @@ check_frozen() {
 check_frozen
 captured=$(date -u +%s)
 timeout -k 2s 90s /usr/local/sbin/holy-backup-capture \
-    {{ holy_engineer_home }} "$capture/engineering" /etc/holy-backup/filter holy-engineer >> "$diagnostics" 2>&1 ||
+    {{ holy_engineer_home }} "$capture/engineering" /etc/holy-backup/filter holy-engineer \
+    {{ holy_mountpoint }}/.holy-hs5 "$capture/operations/hs5" >> "$diagnostics" 2>&1 ||
     fail 'Capture or Git coverage check failed or exceeded its time limit. See the private capture log.'
 check_frozen
 thaw_engineering || fail 'Could not thaw the engineering user slice.'

@@ -1,16 +1,31 @@
 default_permissions = "holy-development"
-allowed_permission_profiles = { holy-development = true }
+allowed_permission_profiles = { holy-development = true{% if holy_hs5_policy | default(false) %}, holy-qualification = true{% endif %} }
 allowed_approval_policies = ["on-request"]
 allowed_approvals_reviewers = ["user"]
 allowed_login_methods = ["chatgpt"]
 cli_auth_credentials_store = "file"
 allow_login_shell = false
 
-[permissions.holy-development.network]
+{% for profile in ['holy-development'] + (['holy-qualification'] if holy_hs5_policy | default(false) else []) %}
+[permissions.{{ profile }}.network]
 enabled = false
 
-[permissions.holy-development.filesystem]
+[permissions.{{ profile }}.filesystem]
 ":minimal" = "read"
+{% if holy_hs5_policy | default(false) %}
+"/usr/local/lib/holy-hs5/codex" = "read"
+{% endif %}
+{% if profile == 'holy-qualification' %}
+"{{ holy_engineer_home }}" = "deny"
+"/usr/local/lib/holy-hs5/rust-1.92.0" = "read"
+"{{ holy_mountpoint }}/.holy-hs5-qualification/vendor" = "read"
+"{{ holy_mountpoint }}/.holy-hs5-qualification/output" = "write"
+"/tmp/tmux-{{ holy_dev_home.stat.uid }}" = "deny"
+{% else %}
+{% if holy_hs5_policy | default(false) %}
+"~/hs5-source" = "read"
+"{{ holy_mountpoint }}/.holy-hs5-qualification" = "deny"
+{% endif %}
 "~/borrowser" = "read"
 "~/.agents/skills" = "read"
 "{{ holy_engineer_home }}/.local/bin" = "read"
@@ -29,10 +44,12 @@ enabled = false
 "~/.git-credentials" = "deny"
 "~/.config/git/credentials" = "deny"
 "~/.ssh" = "deny"
+{% endif %}
 
-[permissions.holy-development.filesystem.":workspace_roots"]
-"." = "write"
+[permissions.{{ profile }}.filesystem.":workspace_roots"]
+"." = "{{ 'write' if profile == 'holy-development' else 'read' }}"
 ".git" = "read"
 ".agents" = "read"
 ".codex" = "read"
 ".aws" = "read"
+{% endfor %}

@@ -1,7 +1,7 @@
-.PHONY: check lint deps provision configure storage development backup cuc-diff
+.PHONY: check lint deps provision configure storage development backup hs5 cuc-diff
 
 ANSIBLE_PLAYBOOK ?= ansible-playbook
-HOST_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/storage.yml playbooks/development.yml playbooks/backup.yml
+HOST_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/storage.yml playbooks/development.yml playbooks/backup.yml playbooks/hs5.yml
 
 check:
 	git diff HEAD --check
@@ -21,7 +21,7 @@ deps:
 
 # These targets connect to real infrastructure. Supply an external inventory explicitly.
 export INVENTORY
-provision configure storage development backup:
+provision configure storage development backup hs5:
 	@test -n "$$INVENTORY" && test -f "$$INVENTORY" || { echo 'Set INVENTORY to your private inventory file.' >&2; exit 64; }
 	$(ANSIBLE_PLAYBOOK) -i "$$INVENTORY" playbooks/$@.yml $(ARGS)
 
