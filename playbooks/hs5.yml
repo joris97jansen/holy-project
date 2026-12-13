@@ -1,0 +1,241 @@
+---
+- name: Stage the continuous Borrowser dispatcher without starting it
+  hosts: holy_server
+  remote_user: holy-admin
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    holy_mountpoint: /srv/engineering
+    holy_engineer_home: /srv/engineering/holy-engineer
+    holy_engineer_env:
+      RUSTUP_HOME: "{{ holy_engineer_home }}/.rustup"
+    holy_rust_proxies: "{{ holy_engineer_home }}/.local/share/rust-proxies"
+    holy_hs5_release: /usr/local/lib/holy-hs5/codex
+    holy_hs5_archive: /var/cache/holy-hs5-codex-0.175.0.tar.gz
+  tasks:
+    - name: Require the commissioned host and operator instructions
+      ansible.builtin.assert:
+        that:
+          - groups['holy_server'] == ['holy-server']
+          - ansible_user == 'holy-admin'
+          - holy_hs5_instructions_file | default('') is match('^/')
+          - holy_hs5_implementation_seconds | default(5400) | int > 0
+          - holy_hs5_qualification_seconds | default(1800) | int > 0
+          - holy_hs5_poll_seconds | default(300) | int >= 60
+          - holy_hs5_retries | default(1) | int in [0, 1]
+          - holy_hs5_free_gib | default(20) | int > 0
+          - holy_hs5_available_mib | default(3072) | int > 0
+          - holy_hs5_backlog | default(2) | int > 0
+          - holy_hs5_cpu | default('150%') is match('^[1-9][0-9]{0,2}%$')
+          - holy_hs5_memory_high | default('2304M') is match('^[1-9][0-9]{0,4}M$')
+          - holy_hs5_memory_max | default('2816M') is match('^[1-9][0-9]{0,4}M$')
+          - holy_hs5_memory_high | default('2304M') | regex_replace('M$', '') | int
+            <= holy_hs5_memory_max | default('2816M') | regex_replace('M$', '') | int
+
+    - name: Verify the IPv4 SSH connection
+      ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Read platform facts on the intended host
+      ansible.builtin.setup:
+        gather_subset: ['!all', min]
+
+    - name: Require native Ubuntu Noble AMD64
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.architecture == 'x86_64'
+
+    - name: Verify the mounted engineering Volume
+      ansible.builtin.command: /usr/local/bin/holy-engineering-shell --check
+      changed_when: false
+
+    - name: Read the guarded engineering account
+      ansible.builtin.stat:
+        path: "{{ holy_engineer_home }}"
+        follow: false
+      register: holy_dev_home
+
+    - name: Confirm the installed engineering home
+      ansible.builtin.assert:
+        that:
+          - holy_dev_home.stat.isdir | default(false)
+          - holy_dev_home.stat.pw_name == 'holy-engineer'
+          - holy_dev_home.stat.mode == '0700'
+
+    - name: Read current service state
+      ansible.builtin.command:
+        argv: [/usr/bin/systemctl, show, holy-hs5.service, --property=ActiveState, --value]
+      register: holy_hs5_service_state
+      changed_when: false
+      check_mode: false
+
+    - name: Require HS5 to be stopped before changing its launchers
+      ansible.builtin.assert:
+        that:
+          - holy_hs5_service_state.stdout in ['inactive', 'failed']
+
+    - name: Create protected state and installation directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+        follow: false
+      loop:
+        - {path: /etc/holy-hs5, mode: '0755'}
+        - {path: /usr/local/lib/holy-hs5, mode: '0755'}
+        - {path: "{{ holy_hs5_release }}", mode: '0755'}
+        - {path: /var/lib/holy-hs5, mode: '0700'}
+        - {path: "{{ holy_mountpoint }}/.holy-hs5", mode: '0700'}
+        - {path: "{{ holy_mountpoint }}/.holy-hs5-qualification", mode: '0755'}
+
+    - name: Create the worktree parent in the existing capture scope
+      ansible.builtin.file:
+        path: "{{ holy_engineer_home }}/hs5-worktrees"
+        owner: holy-engineer
+        group: holy-engineer
+        mode: '0700'
+        state: directory
+        follow: false
+
+    - name: Initialize a credential-free Git source repository as the engineer
+      become: true
+      become_user: holy-engineer
+      ansible.builtin.command:
+        argv: [/usr/bin/git, init, --object-format=sha1, --template=, "{{ holy_engineer_home }}/hs5-source"]
+        creates: "{{ holy_engineer_home }}/hs5-source/.git/config"
+      environment:
+        GIT_CONFIG_GLOBAL: /dev/null
+        GIT_CONFIG_NOSYSTEM: '1'
+
+    - name: Verify that the installed HS4 capture includes the small HS5 state extension
+      ansible.builtin.command:
+        argv: [/usr/bin/grep, -qF, .holy-hs5, /usr/local/sbin/holy-engineering-backup]
+      changed_when: false
+
+    - name: Download the same checksum-pinned Codex package as HS3
+      ansible.builtin.get_url:
+        url: https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-x86_64-unknown-linux-musl.tar.gz
+        dest: "{{ holy_hs5_archive }}"
+        checksum: sha256:b9ee41b79c26c8317001828fc6dd4ea30b38c8b191ec53ae8d56bf3148672281
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Install trusted launchers from the verified release archive
+      ansible.builtin.unarchive:
+        src: "{{ holy_hs5_archive }}"
+        dest: "{{ holy_hs5_release }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Read launcher digests from the verified release
+      ansible.builtin.command:
+        argv: [/usr/bin/sha256sum, codex, codex-exec-server, codex-code-mode-host]
+        chdir: "{{ holy_hs5_release }}/bin"
+      register: holy_hs5_launchers
+      changed_when: false
+
+    - name: Install protected launcher digests
+      ansible.builtin.copy:
+        content: "{{ holy_hs5_launchers.stdout }}
+"
+        dest: "{{ holy_hs5_release }}/bin/sha256sums"
+        owner: root
+        group: root
+        mode: '0600'
+
+    - name: Verify that the current root-managed policy matches the HS3 baseline or reviewed extension
+      ansible.builtin.slurp:
+        src: /etc/codex/requirements.toml
+      register: holy_hs5_existing_policy
+
+    - name: Require an exact known policy before adding the read-only qualification profile
+      ansible.builtin.assert:
+        that:
+          - >-
+            (holy_hs5_existing_policy.content | b64decode | trim) in
+            [lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2') | trim,
+            lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2',
+            template_vars={'holy_hs5_policy': true}) | trim]
+
+    - name: Install the pinned development policy and additive qualification profile
+      ansible.builtin.template:
+        src: codex-requirements.toml.j2
+        dest: /etc/codex/requirements.toml
+        owner: root
+        group: root
+        mode: '0644'
+      vars:
+        holy_hs5_policy: true
+
+    - name: Install approved Borrowser engineering instructions privately
+      ansible.builtin.copy:
+        src: "{{ holy_hs5_instructions_file }}"
+        dest: /etc/holy-hs5/engineering-instructions.txt
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+
+    - name: Checksum the installed managed policy
+      ansible.builtin.stat:
+        path: /etc/codex/requirements.toml
+        checksum_algorithm: sha256
+      register: holy_hs5_policy_stat
+
+    - name: Install protected dispatcher settings
+      ansible.builtin.copy:
+        content: "{{ holy_hs5_settings | to_nice_json }}
+"
+        dest: /etc/holy-hs5/settings.json
+        owner: root
+        group: root
+        mode: '0600'
+      vars:
+        holy_hs5_settings:
+          implementation_seconds: "{{ holy_hs5_implementation_seconds | default(5400) | int }}"
+          qualification_seconds: "{{ holy_hs5_qualification_seconds | default(1800) | int }}"
+          poll_seconds: "{{ holy_hs5_poll_seconds | default(300) | int }}"
+          retries: "{{ holy_hs5_retries | default(1) | int }}"
+          free_gib: "{{ holy_hs5_free_gib | default(20) | int }}"
+          available_mib: "{{ holy_hs5_available_mib | default(3072) | int }}"
+          backlog: "{{ holy_hs5_backlog | default(2) | int }}"
+          policy_digest: "{{ holy_hs5_policy_stat.stat.checksum }}"
+
+    - name: Install protected Codex automation configuration
+      ansible.builtin.template:
+        src: hs5-codex.toml.j2
+        dest: /etc/holy-hs5/codex.toml
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Install root-managed programs without running them
+      ansible.builtin.copy:
+        src: "../scripts/{{ item }}"
+        dest: "/usr/local/lib/holy-hs5/{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: [holy-hs5.py, hs5_runtime.py]
+
+    - name: Install the HS5 systemd service
+      ansible.builtin.template:
+        src: holy-hs5.service.j2
+        dest: /etc/systemd/system/holy-hs5.service
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Load the unit definition and leave automation disabled
+      ansible.builtin.systemd_service:
+        name: holy-hs5.service
+        daemon_reload: true
+        enabled: false
+        state: stopped

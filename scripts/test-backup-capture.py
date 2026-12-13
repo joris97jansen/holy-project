@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production capture and an isolated Restic restore."""
 
+import importlib.util
 import os
 from pathlib import Path
 import pwd
@@ -12,6 +13,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CAPTURE_SPEC = importlib.util.spec_from_file_location("capture", ROOT / "scripts/backup-capture.py")
+CAPTURE = importlib.util.module_from_spec(CAPTURE_SPEC)
+CAPTURE_SPEC.loader.exec_module(CAPTURE)
 CERT = Path("crates/net/testdata/localhost-cert.pem")
 KEY = CERT.with_name("localhost-key.pem")
 CA = CERT.with_name("test-root-ca.pem")
@@ -74,10 +78,39 @@ class BackupCapture(unittest.TestCase):
         )
 
     def test_exact_restore(self):
+        self.write(self.home, ".codex/sessions/unused", "synthetic durable session")
+        input_name = "reproduction.pem"
+        input_data = b"\x00\xffapproved reproduction fixture\n"
+        (self.worktree / input_name).write_bytes(input_data)
+        self.write(self.primary, ".git/info/exclude", input_name + "\n")
+        exported = subprocess.run(
+            ["git", "-C", self.worktree, "diff", "--no-index", "--binary", "--", "/dev/null", input_name],
+            env=self.env, capture_output=True, check=False,
+        )
+        self.assertEqual(exported.returncode, 1, exported.stderr)
         expected_diffs = [self.git(self.worktree, "diff", "--binary", "--full-index", *args) for args in (("--cached",), ())]
         expected_files = {path: (self.worktree / path).read_bytes() for path in (CERT, KEY, CA, SOURCE)}
         result = self.capture()
         self.assertEqual(result.returncode, 0, result.stderr)
+        hs5 = self.root / ".holy-hs5"
+        hs5.mkdir(mode=0o700)
+        attempt = hs5 / "attempt-8-1-fixture"
+        attempt.mkdir(mode=0o700)
+        hs5_files = {
+            hs5 / "ledger.json": (
+                '{"generation":"fixture","attempts":{"8":[{"status":"superseded",'
+                '"source":{"source_tree":"original"},"review_disposition":{"reason":"Reviewed correction",'
+                '"superseding":{"pr":21,"head_tree":"corrected"}}}]}}'
+            ),
+            attempt / "review.json": '{"gate":"Independent review pending"}',
+            attempt / "candidate.patch": exported.stdout.decode(),
+        }
+        for path, data in hs5_files.items():
+            path.write_text(data)
+            path.chmod(0o600)
+        operations = self.stage.parent / "operations"
+        operations.mkdir()
+        CAPTURE.capture_hs5(hs5, operations / "hs5", self.home.stat().st_dev, owner=os.getuid())
         restic = os.environ.get("RESTIC_BIN", "restic")
         self.env.update(RESTIC_REPOSITORY=str(self.root / "repository"), RESTIC_PASSWORD="test-fixture",
                         RESTIC_CACHE_DIR=str(self.root / "cache"))
@@ -86,7 +119,7 @@ class BackupCapture(unittest.TestCase):
             subprocess.run([restic, *args], cwd=self.stage.parent, env=self.env, check=True, capture_output=True)
 
         restic_run("init")
-        restic_run("backup", "engineering")
+        restic_run("backup", "engineering", "operations")
         self.home.rename(self.root / "original-unavailable")
         restore = self.root / "restore"
         restic_run("check", "--read-data")
@@ -103,8 +136,24 @@ class BackupCapture(unittest.TestCase):
             expected_diffs,
         )
         for path in (".ssh", ".config/gh", ".codex/auth.json", ".holy-backup-credentials",
-                     "issue[7]/.aws", "issue[7]/target"):
+                     "issue[7]/.aws", "issue[7]/target", f"issue[7]/{input_name}"):
             self.assertFalse((engineering / path).exists(), path)
+        for path, expected in hs5_files.items():
+            self.assertEqual((restore / "operations/hs5" / path.relative_to(hs5)).read_text(), expected)
+        self.assertEqual((engineering / ".codex/sessions/unused").read_text(), "synthetic durable session")
+        replay = self.root / "replay"
+        replay.mkdir()
+        self.git(replay, "apply", "--binary", str(restore / "operations/hs5" /
+                                                 attempt.name / "candidate.patch"))
+        self.assertEqual((replay / input_name).read_bytes(), input_data)
+
+    def test_hs5_capture_rejects_symlink(self):
+        source = self.root / ".holy-hs5"
+        source.mkdir(mode=0o700)
+        (source / "ledger.json").symlink_to(self.root / ".holy-backup-credentials/restic-password")
+        with self.assertRaisesRegex(ValueError, "Invalid protected HS5"):
+            CAPTURE.capture_hs5(source, self.root / "staged-hs5", source.stat().st_dev,
+                                owner=os.getuid())
 
     def test_exclusion_collisions_reject_capture(self):
         for tracked in (False, True):

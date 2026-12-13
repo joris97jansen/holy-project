@@ -1,0 +1,40 @@
+[Unit]
+Description=Holy-server approved Borrowser issue execution
+After=network-online.target srv-engineering.mount
+Wants=network-online.target
+ConditionPathIsMountPoint=/srv/engineering
+
+[Service]
+Type=exec
+Slice=user-{{ holy_dev_home.stat.uid }}.slice
+# The system manager defaults to root. Explicit User=root strips CAP_SETUID
+# with ProtectKernelTunables and NoNewPrivileges on Ubuntu 24.04.
+Group=root
+ExecStartPre=/usr/local/bin/holy-engineering-shell --check
+ExecStart=/usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py run
+Restart=no
+KillMode=mixed
+TimeoutStopSec=30s
+SendSIGKILL=yes
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+BindPaths={{ holy_mountpoint }}
+ReadWritePaths={{ holy_mountpoint }} /var/lib/holy-hs5
+BindReadOnlyPaths=/etc/holy-hs5/codex.toml:{{ holy_engineer_home }}/.codex/config.toml
+InaccessiblePaths=-{{ holy_engineer_home }}/.config/gh -{{ holy_engineer_home }}/.ssh -{{ holy_engineer_home }}/.codex/rules -{{ holy_mountpoint }}/.holy-backup-credentials
+CPUAccounting=yes
+MemoryAccounting=yes
+CPUQuota={{ holy_hs5_cpu | default('150%') }}
+MemoryHigh={{ holy_hs5_memory_high | default('2304M') }}
+MemoryMax={{ holy_hs5_memory_max | default('2816M') }}
+MemorySwapMax=0
+OOMPolicy=stop
+
+[Install]
+WantedBy=multi-user.target

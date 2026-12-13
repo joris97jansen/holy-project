@@ -17,6 +17,7 @@
     holy_rustup_sha256: dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
     holy_codex_release: "{{ holy_engineer_home }}/.local/opt/codex-{{ holy_codex_version }}"
     holy_rust_proxies: "{{ holy_engineer_home }}/.local/share/rust-proxies"
+    holy_hs5_policy: "{{ holy_hs5_state.stat.exists | default(false) }}"
     holy_engineer_env:
       CODEX_HOME: "{{ holy_engineer_home }}/.codex"
       CODEX_SQLITE_HOME: "{{ holy_engineer_home }}/.codex"
@@ -153,6 +154,12 @@
         owner: root
         group: root
         mode: '0755'
+
+    - name: Detect the installed HS5 qualification profile
+      ansible.builtin.stat:
+        path: /etc/holy-hs5/settings.json
+        follow: false
+      register: holy_hs5_state
 
     - name: Seed the managed engineering policy
       ansible.builtin.template:

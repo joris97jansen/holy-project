@@ -1155,3 +1155,293 @@ remained available. This completes the controlled reboot qualification.
 The off-host rehearsal verified recovery on macOS, and the reboot
 verified recovery on the existing Linux server. Complete Linux
 reprovisioning has not been rehearsed.
+
+## Continuous Borrowser issue execution
+
+HS5 prepares one candidate at a time for independent review. The proposed
+service is disabled on installation. Installation and live commissioning
+require separate authorization after independent implementation review.
+
+### Authorization and qualification
+
+The operator selects Borrowser issues and applies `holy-server-ready`.
+The label makes an issue discoverable. Each issue also needs a protected
+approval recording the exact title and body digest, prerequisites, local
+qualification argv and remaining gates. Withdraw the label or the approval to
+invalidate admission. A requirements edit requires a fresh approval. During an
+attempt the service checks operator controls once a second and GitHub at the
+poll interval. It rechecks authorization before qualification and review
+readiness.
+
+The dispatcher uses unauthenticated, paginated reads against the fixed public
+Borrowser repository. It checks quota headers after each response and reserves
+capacity before spending an execution attempt. A quota hold records the reset
+time and leaves the attempt and candidate intact. The existing
+engineering token stays in its current store. Native GitHub dependencies and
+written prerequisites both need an issue-to-PR entry. The prerequisite issue
+must be closed as completed, linked to the merged PR, and its merge commit
+must be an ancestor of the selected master. The dispatcher checks the
+existing engineer checkout for branch conflicts and leaves it available for
+operator work. The separate `~/hs5-source` Git repository fetches into
+`refs/holy-hs5/master`. Each attempt uses a linked worktree under
+`~/hs5-worktrees` and an issue branch such as `feat/123-approved-slug`.
+
+The public limit is 60 requests per hour per originating IP. With five-minute
+polls and one-page responses, an idle queue with no outstanding approvals
+uses zero requests. Outstanding approvals without a labeled match use about
+12 per hour. A first independent attempt uses 16 fixed requests plus one per
+active poll. Two sequential 30-minute attempts use about 45 before any
+additional idle polls. Each prerequisite adds nine requests across selection,
+prelaunch, and readiness checks. A full two-candidate backlog of open issues uses 24 per
+hour and skips discovery and master fetches. A closed candidate incurs a
+baseline fetch and demand-driven PR evidence lookups. Each extra page costs an
+additional request. Public reads cover the initial bounded issues on an
+otherwise quiet IP. Quota contention and extra pages can defer admission or
+interrupt qualification before it can become review-ready.
+
+If native measurements show routine contention on the host's public IP,
+review a separate credentialed admission change. The smallest fallback is
+the existing repository-read token supplied to the root coordinator through
+a protected systemd credential. The current workflow requires no token.
+
+Use the existing pinned connection and an administrator shell. In the
+examples, `123` and the qualification commands are placeholders.
+
+```sh
+ssh -F ~/.config/holy-server/ssh_config holy-admin
+
+hs5() { sudo /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "$@"; }
+hs5write() {
+    sudo systemd-run --pipe --wait --collect --quiet \
+        --slice="user-$(id -u holy-engineer).slice" \
+        /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "$@"
+}
+hs5 revision 123
+hs5write approve < /path/to/owner-reviewed-123.json
+hs5 status
+```
+
+An example of the operator-owned JSON follows. The revision is copied from
+`hs5 revision` after reviewing the printed requirements. An empty
+`prerequisites` object records that the operator verified independence.
+
+```json
+{
+  "issue": 123,
+  "slug": "approved-slug",
+  "revision": "64-lowercase-hex-digits-from-hs5-revision",
+  "prerequisites": {"100": 321},
+  "commands": [["cargo", "fmt", "--all", "--", "--check"], ["make", "conformance-addressing"]],
+  "remaining": ["Independent architecture review", "GitHub Actions qualification on the reviewed PR"],
+  "ignored_inputs": []
+}
+```
+
+Pick required commands from the actual issue and approved Borrowser
+qualification plan. Command names are limited to `cargo`, `make`, `python3`,
+`bash` and `git` and passed as explicit argv. Qualification uses the managed
+`holy-qualification` profile. The dispatcher reconstructs the captured Git
+tree without filters or Git metadata and verifies its bytes, file modes and
+symlinks. Qualification sees read-only reconstructed source, a fresh encrypted
+output directory, and the protected Rust toolchain and vendor store. Command
+networking and access to the engineering home are denied. Implementation
+Cargo configuration, wrappers, registry sources and build products stay outside
+the qualification environment. Unapproved source or ancestor Cargo configuration
+blocks the lane. Git-history checks and work that changes the toolchain or
+requires source writes or credentials need separate qualification.
+
+Declare ignored reproduction files in `ignored_inputs`. Only the files captured
+in the Git tree participate in qualification. Approved ignored inputs travel
+as bytes in the protected, HS4-captured candidate patch even if the original
+working file was filtered from capture. Symlinks may resolve only to captured
+files. Discarded build output can be regenerated. Local results still depend
+on the reviewed commands and candidate-controlled tests and carry each
+recorded hosted or operator gate.
+
+### Controls and evidence
+
+```sh
+hs5 status
+sudo journalctl -u holy-hs5.service -n 50
+hs5write pause
+hs5write resume
+hs5write cancel 123
+hs5write withdraw 123
+hs5write retry 123
+hs5 evidence 123 1 qualification-1.log
+hs5 packet 123 1 review.json
+```
+
+Pause stops admission and lets the active turn finish. Cancel terminates the
+attempt and keeps its workspace and Codex session. Retry requires an exact
+saved thread and the same approved requirements, base and qualification plan.
+One retry may use the remaining time from the original budget. Inspect an
+interrupted creation without a saved thread manually. The service records
+failed and interrupted attempts and leaves their worktrees in place.
+
+For a human approval request, stop `holy-hs5.service` and run
+`hs5write manual-begin 123`. The durable reservation blocks admission.
+From the pinned engineering login, open tmux, enter the printed workspace
+and run `codex --no-daemon resume THREAD-ID`. Inspect pending commands and
+apply the usual approval policy. Finish the turn and leave Codex and any
+builds before running `hs5write manual-end` from the admin login. Use the same
+piece of work for independent review or authorize a bounded dispatcher retry
+as appropriate. Resume admissions only after the manual workload ends. Pause
+and stop HS5 before starting other manual Borrowser implementation work.
+The reservation is the interlock. Process-name scanning catches common
+visible Codex and Rust processes as a secondary check. It cannot identify
+arbitrarily named commands or enforce exclusive work for someone bypassing
+the reservation procedure. Use the stored method, turn and item identifiers
+to locate the operator request in the private session. The ledger excludes
+raw approval command arguments and free-form reasons.
+
+Packets are private. Copy the summary, requirements, candidate patch and
+relevant qualification logs over the pinned SSH connection. The same command
+can retrieve `staged.patch` and `unstaged.patch` for index reconstruction.
+
+```sh
+ssh -F ~/.config/holy-server/ssh_config holy-admin \
+  'sudo /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py packet 123 1 review.json' > review.json
+ssh -F ~/.config/holy-server/ssh_config holy-admin \
+  'sudo /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py packet 123 1 candidate.patch' > candidate.patch
+```
+
+Submit the selected packet files through the established independent review
+workflow. Publication, hosted qualification and merge still use their
+existing authorization gates. Review-ready work occupies backlog capacity
+until a linked PR with the tested source tree has been accepted into master
+or the operator records a disposition.
+
+```sh
+hs5write dispose 123 --reason "Independent review rejected the original candidate"
+hs5write dispose 124 --merged-pr 1512 --reason "Reviewed corrections were merged"
+```
+
+The first form records rejection. The second verifies that the issue was
+completed, the PR is linked and merged, and the integration commit is an
+ancestor of current Borrowser master. It records the superseding head and
+integration identities alongside the original qualified tree. The original
+workspace, session, and packet remain available. Neither disposition transfers
+qualification to the replacement or makes the original issue eligible for
+another automatic attempt. Both release a backlog slot without a service
+restart. If a restored snapshot predates a disposition, reconcile and record
+it again from the retained evidence before resuming.
+
+### Local authority, limits and recovery
+
+Systemd supervises the dispatcher and descendants in the engineering user
+slice. The root coordinator verifies the mounted machine, owns the ledger
+and sends process signals. It starts Git, Codex and qualification programs
+with the engineering UID and a clean environment. A root-owned verified copy
+of the pinned Codex package supplies the executable and its helpers. The
+coordinator uses `CAP_CHOWN` to hand the freshly created output, Cargo home,
+temporary and home directories to the engineering UID and GID after writing
+the protected Cargo configuration. The source remains coordinator-owned.
+Cleanup uses the existing DAC override without chmod on engineer-owned
+directories. The coordinator keeps the narrow bounding set, and child
+processes have no effective, permitted, or ambient capabilities. The
+private stdio connection starts one persistent thread per attempt. It records
+a human approval or unsupported request before interrupting the turn.
+Unknown or malformed protocol output, source drift and unsafe process
+cleanup block qualification.
+
+The defaults are one active issue, 90 minutes of implementation, 30 minutes
+of local qualification, one explicit retry, five-minute polling, 150% CPU,
+2.25 GiB memory pressure threshold, 2.75 GiB maximum and zero swap. Admission
+requires at least 3 GiB available host RAM, 20 GiB free encrypted storage and
+capacity for up to two review-ready candidates. The thresholds leave room
+for SSH and HS4 under the commissioned workloads. Inspect unit CPU and peak
+memory for each attempt and investigate OOMs or timeouts before changing
+limits in the private Ansible inventory. Use `holy_hs5_available_mib` to tune
+the 3 GiB admission threshold after native measurement. HS5 adds no provisioned compute
+or S3 resources. GitHub public quota and ChatGPT usage limits can delay
+work. The service records its hold or backoff in the ledger.
+
+HS4 captures engineering worktrees, Git metadata and Codex sessions under the
+engineering home. During the same freeze, the capture helper copies the
+root-protected `/srv/engineering/.holy-hs5` into `operations/hs5`. It validates
+ownership, type and device and excludes transient locks and replacement
+files. Operator ledger changes run in the same freezer slice. OS-disk
+`/var/lib/holy-hs5/generation` is a host-local checkpoint. An older restore or
+a crash between the checkpoint and ledger replacements requires explicit
+reconciliation. The service never infers completion from a stale lock, PID
+or restored issue state.
+
+Restore to an isolated path using the HS4 procedure. Check the ledger,
+packets, source digests, Git worktrees and Codex sessions against each other
+and the current GitHub issue and PR state. Inventory any newer work that
+could be missing from the snapshot before authorizing more work. For a live
+restore, stop the dispatcher and follow the HS4 maintenance procedure.
+Restore the protected `operations/hs5` files to `/srv/engineering/.holy-hs5`
+with their recorded ownership and permissions. Run `hs5write reconcile`.
+This retains attempt history, pauses processing and clears old approvals.
+Reapprove current requirements only after the audit, then resume explicitly.
+An hourly snapshot can omit later admissions, changes or completed
+candidates. Treat any missing history as an operator decision. Keep the
+manual LUKS2 unlock after reboot.
+
+### Native commissioning after authorization
+
+Prepare the offline Rust inputs before the first genuine issue. As an
+unprivileged operator, use a clean staging directory, the official verified
+Rust 1.92.0 AMD64 toolchain, and the approved clean Borrowser baseline. Install
+its Rustfmt and Clippy components. Run `cargo vendor --locked --versioned-dirs
+--manifest-path "$approved_checkout/Cargo.toml" "$staging/vendor"` with a
+fresh Cargo home and a fixed toolchain. Verify the approved lockfile SHA-256
+and vendor provenance. With HS5 stopped, install the toolchain under
+`/usr/local/lib/holy-hs5/rust-1.92.0` and the vendor tree under
+`/srv/engineering/.holy-hs5-qualification/vendor`. Keep both root-owned,
+readable by the engineering account and unwritable by it. Store the single
+approved lockfile digest in root-only
+`/srv/engineering/.holy-hs5-qualification/vendor-lock.sha256`. The scratch
+and dependency files outside HS4 are rebuildable. A new lockfile requires
+review and a separately prepared vendor seed. One seed serves all candidates
+using that lockfile.
+
+1. Preserve the existing HS4 schedule setting in the private inventory.
+   Apply the reviewed HS4 capture extension with `make backup` and verify a
+   fresh backup. Supply `holy_hs5_instructions_file` as a private local path
+   to the approved engineering instructions and run `make hs5`. Keep the unit
+   disabled. Provision the approved Borrowser skills privately through the
+   HS3 workflow. Confirm the installed checksums and effective policy with
+   `systemd-analyze verify /etc/systemd/system/holy-hs5.service`. From the
+   admin shell run `hs5write initialize` to create the paused ledger.
+2. On native Ubuntu with disposable source and synthetic credentials, run
+   the HS3 sandbox checks and confirm the protected toolchain version and
+   an offline build with the chosen vendor seed. Check workspace write for
+   implementation, source write denial for qualification, Git link and
+   common-directory writes, credential reads, tmux access and blocked egress.
+   From a sandbox command probe the dispatcher and app-server PID visibility,
+   signals, tracing, stdio descriptors and cgroup controls. Confirm the
+   dispatcher and children participate in the HS4 slice. Repeat with the
+   actual installed pinned binary and genuine ChatGPT sign-in using an
+   explicitly authorized disposable turn.
+   In disposable native AMD64 Linux with a `holy-engineer` test account, run
+   the fixture with the rendered unit's capability mask. It checks output
+   handoff, zero child capabilities, source write denial, and cleanup after
+   both exit outcomes.
+
+   ```sh
+   unit=/path/to/rendered/holy-hs5.service
+   caps=$(sed -n 's/^CapabilityBoundingSet=//p' "$unit" |
+     awk '{for (i=1;i<=NF;i++) {sub(/^CAP_/,"",$i); printf ",+%s",tolower($i)}}')
+   sudo setpriv --no-new-privs --bounding-set="-all$caps" \
+     /usr/bin/python3 scripts/test-hs5.py capability-boundary "$unit"
+   ```
+3. Exercise timeout, cancellation of detached descendants, held ledger lock,
+   stalled approval input, quota backpressure, pause, manual
+   reservation, exact-thread retry, and systemd stop and restart. Test mount
+   rejection, stale backup, CPU and memory accounting, freeze and thaw during
+   active work, and restoration of a disposable ledger, worktree and packet.
+   Fill the backlog with disposable candidates, verify that different merged
+   trees stay review-ready, then record a disposition and confirm automatic
+   admission resumes.
+   Verify missed-snapshot admission pauses and confirm the remaining
+   headroom with the backup service active.
+4. Obtain approval for two independently closeable Borrowser issues with
+   bounded local qualification. Approve both revisions and label the issues
+   only after authorization. Start the service and resume processing using
+   pinned SSH, then disconnect the Mac. Reconnect after both candidates have
+   completed. Verify the second began automatically, work never overlapped,
+   and each has a different branch, worktree, session and source-bound packet.
+   Restart and confirm that the service does not repeat either issue.
