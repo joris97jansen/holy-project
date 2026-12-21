@@ -1,11 +1,12 @@
 ---
-- name: Stage the continuous Borrowser dispatcher without starting it
+- name: Stage the continuous engineering dispatcher without starting it
   hosts: holy_server
   remote_user: holy-admin
   become: true
   gather_facts: false
   any_errors_fatal: true
   vars:
+    holy_target: "{{ lookup('ansible.builtin.file', inventory_dir ~ '/target.json') | from_json }}"
     holy_mountpoint: /srv/engineering
     holy_engineer_home: /srv/engineering/holy-engineer
     holy_engineer_env:
@@ -14,19 +15,35 @@
     holy_hs5_release: /usr/local/lib/holy-hs5/codex
     holy_hs5_archive: /var/cache/holy-hs5-codex-0.175.0.tar.gz
   tasks:
-    - name: Require the commissioned host and operator instructions
+    - name: Validate the private target and engineering definitions before installation
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", -B, "{{ playbook_dir }}/../holy", config, validate]
+      environment:
+        INVENTORY: "{{ inventory_file }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+      no_log: true
+
+    - name: Require the commissioned host and execution limits
       ansible.builtin.assert:
         that:
           - groups['holy_server'] == ['holy-server']
           - ansible_user == 'holy-admin'
-          - holy_hs5_instructions_file | default('') is match('^/')
-          - holy_hs5_implementation_seconds | default(5400) | int > 0
-          - holy_hs5_qualification_seconds | default(1800) | int > 0
+          - holy_hs5_retain_policy is not defined or (holy_hs5_question is defined and holy_hs5_retain_policy is match('^[a-f0-9]{64}$'))
+          - >-
+            holy_hs5_migration is not defined or
+            (holy_hs5_question is defined and holy_hs5_retain_policy is not defined and
+            holy_hs5_migration == (holy_hs5_implementation_seconds | default(36000) | int) ~ ':' ~
+            (holy_hs5_qualification_seconds | default(21600) | int))
+          - holy_hs5_implementation_seconds | default(36000) | int > 0
+          - holy_hs5_qualification_seconds | default(21600) | int > 0
           - holy_hs5_poll_seconds | default(300) | int >= 60
           - holy_hs5_retries | default(1) | int in [0, 1]
           - holy_hs5_free_gib | default(20) | int > 0
           - holy_hs5_available_mib | default(3072) | int > 0
-          - holy_hs5_backlog | default(2) | int > 0
+          - holy_hs5_backlog | default(2) | int in [1, 2]
           - holy_hs5_cpu | default('150%') is match('^[1-9][0-9]{0,2}%$')
           - holy_hs5_memory_high | default('2304M') is match('^[1-9][0-9]{0,4}M$')
           - holy_hs5_memory_max | default('2816M') is match('^[1-9][0-9]{0,4}M$')
@@ -66,7 +83,7 @@
 
     - name: Read current service state
       ansible.builtin.command:
-        argv: [/usr/bin/systemctl, show, holy-hs5.service, --property=ActiveState, --value]
+        argv: [/usr/bin/systemctl, show, holy-hs5.service, holy-hs5-peer.service, --property=ActiveState, --value]
       register: holy_hs5_service_state
       changed_when: false
       check_mode: false
@@ -74,7 +91,245 @@
     - name: Require HS5 to be stopped before changing its launchers
       ansible.builtin.assert:
         that:
-          - holy_hs5_service_state.stdout in ['inactive', 'failed']
+          - holy_hs5_service_state.stdout_lines | difference(['inactive', 'failed', '']) | length == 0
+
+    - name: Check for an existing HS5 ledger
+      ansible.builtin.stat:
+        path: "{{ holy_mountpoint }}/.holy-hs5/ledger.json"
+      register: holy_existing_ledger
+
+    - name: Protect unfinished workflows before replacing dispatcher programs
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -I
+          - -c
+          - |
+            import hashlib, json, subprocess, sys, runpy
+            from pathlib import Path
+            proposed = json.load(sys.stdin)
+            installed = json.loads(Path('/etc/holy-hs5/settings.json').read_bytes()).get('target')
+            if installed is None:
+                # The original single-project installation held these in the program.
+                prior = runpy.run_path('/usr/local/lib/holy-hs5/holy-hs5.py')
+                installed = dict(repository=prior['REPO'], repository_id=prior['REPO_ID'],
+                                 base_branch='master', qualification='borrowser')
+            for key in ('repository', 'repository_id', 'base_branch', 'qualification'):
+                if proposed[key] != installed[key]:
+                    raise SystemExit('Cannot repurpose an existing engineering ledger')
+            premerge = set(sys.argv[1].split(',')) if sys.argv[1:] and sys.argv[1] else set()
+            replace = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+            supplement = sys.argv[3] if len(sys.argv) > 3 else ''
+            question = sys.argv[4] if len(sys.argv) > 4 else ''
+            migrating = bool(sys.argv[5]) if len(sys.argv) > 5 else False
+            pending = [entry.split(':') for entry in sys.argv[6].split('+') if entry]
+            baselines = [entry.split(':') for entry in sys.argv[7].split('+') if entry]
+            checkpoints = {entry[0]: entry for entry in pending + baselines}
+            retaining_denial = bool(question and checkpoints)
+            if checkpoints and (premerge or replace or supplement or migrating
+                                or (question and (baselines or question.partition(':')[0] in checkpoints))
+                                or len(checkpoints) != len(pending) + len(baselines)):
+                raise SystemExit('Specify distinct pending native turns or blocked baseline reviews only')
+            if question and (premerge or replace or supplement):
+                raise SystemExit('Owner decision recovery must name one attempt only')
+            if supplement and (replace or len(premerge) != 1):
+                raise SystemExit('Evidence supplement requires one pending attempt without a replacement')
+            if replace and (replace < 0 or len(premerge) != 1):
+                raise SystemExit('Replacement requires one blocked attempt and a positive run ID')
+            state = json.loads(subprocess.check_output(
+                ['/usr/bin/python3', '-I', '/usr/local/lib/holy-hs5/holy-hs5.py', 'status']))
+            if not state['paused'] or state['manual']:
+                raise SystemExit('Pause HS5 before deployment')
+            for key, grant in state['approvals'].items():
+                history = state['attempts'].get(key)
+                if grant.get('workflow') and (not history or grant.get('fresh_after') == history[-1]['id']):
+                    raise SystemExit('Resolve queued workflow #' + key + ' before changing runtime')
+            for key, history in state['attempts'].items():
+                record = history[-1]
+                if record['status'] in ('accepted', 'rejected', 'superseded', 'review-ready'):
+                    continue
+                p = record.get('progress', {})
+                verdict = p['turns'][-1].get('verdict') if p.get('turns') else None
+                if record['id'] in checkpoints:
+                    entry = checkpoints.pop(record['id'])
+                    native = (record.get('inference') or [{}])[-1]
+                    writer = entry in pending and p['role'] == 'implementation'
+                    if retaining_denial and (writer or native.get('classification') != 'policy'):
+                        raise SystemExit('Only a retained policy denial can accompany a question')
+                    if writer and p['stage'] == 'architecture':
+                        if (record['status'] != 'blocked' or record.get('cancel') or record.get('retry_requested')
+                                or record.get('draft_pending') or record['approved'] != state['approvals'].get(key)
+                                or record['approved'].get('workflow') != 'autonomous' or verdict != 'APPROVE'
+                                or not p['pending'] or p['finished'] or p['candidate']['source_tree'] != entry[2]
+                                or native['turn'] != entry[1] or native['thread'] != record['thread']
+                                or native['writable'] or native['outcome'] != 'completed' or native.get('error')
+                                or native['classification'] != 'invalid-response' or native.get('resolved')):
+                            raise SystemExit('Read-only architecture checkpoint does not match')
+                        raw = subprocess.check_output(['/usr/bin/python3', '-I', '/usr/local/lib/holy-hs5/holy-hs5.py',
+                                                       'evidence', key, str(record['number']),
+                                                       'workflow-' + str(len(p['turns'])+1) + '.json'])
+                        answer = json.loads(raw)
+                        if (hashlib.sha256(raw).hexdigest() != native['response'] or answer['reviewed_tree'] != entry[2]
+                                or answer['verdict'] != 'READY FOR EXTERNAL REVIEW' or answer['A'] or not answer['B']
+                                or answer['owner_action'] or answer.get('amend_plan')):
+                            raise SystemExit('Expected a conflicting architecture packet')
+                        continue
+                    plan_baseline = entry in baselines and p['role'] == 'implementation' and verdict == 'APPROVE'
+                    if (record.get('cancel') or record.get('retry_requested')
+                            or record['approved'] != state['approvals'].get(key) or 'publication' in record
+                            or record['approved'].get('workflow') != 'autonomous'
+                            or p['stage'] != 'implementation' or not record.get('reviewer_thread')
+                            or (not writer and not plan_baseline and (record['status'] != 'blocked' or p['role'] != 'reviewer'
+                                                or p['candidate']['source_tree'] != entry[2]))):
+                        raise SystemExit('Implementation checkpoint does not match')
+                    if entry in pending:
+                        if not p['pending'] or p['finished']:
+                            raise SystemExit('Expected a pending native turn')
+                        if 'inference' in record:
+                            if (native.get('turn') != entry[1] or native['writable'] != writer or native.get('resolved')
+                                    or native['thread'] != record['thread' if writer else 'reviewer_thread']):
+                                raise SystemExit('Native turn identity changed')
+                            if writer:
+                                if (record['status'] != 'interrupted' or native['outcome'] != 'completed'
+                                        or record['reason'] != 'Command left engineering processes running'
+                                        or native['classification'] != 'unconfirmed' or native.get('error')
+                                        or 'source_after' in native or not native.get('response')):
+                                    raise SystemExit('Expected completed writer awaiting a source snapshot')
+                            elif native['outcome'] != 'failed' or native['classification'] != 'policy':
+                                raise SystemExit('Expected a blocked policy denial')
+                        elif writer or record['reason'] != 'Codex returned a failed turn or protocol response':
+                            raise SystemExit('Pending native review does not match')
+                    else:
+                        turn = p['turns'][-1]
+                        raw = subprocess.check_output(['/usr/bin/python3', '-I', '/usr/local/lib/holy-hs5/holy-hs5.py',
+                                                       'evidence', key, str(record['number']), turn['file']])
+                        answer = json.loads(raw)
+                        indices = [int(x.split('=')[0]) for x in entry[3].split(',')]
+                        if (record['status'] != 'blocked' or p['pending'] or not record['approved'].get('scope_from_plan')
+                                or turn['thread'] != record['reviewer_thread'] or turn['role'] != 'reviewer'
+                                or entry[1] != turn['sha256'] or entry[1] != hashlib.sha256(raw).hexdigest()
+                                or any(p['scope']['commands'][i][:2] != ['cargo', 'test'] for i in indices)):
+                            raise SystemExit('Baseline review identity changed')
+                        if plan_baseline:
+                            log = f"baseline-{len(p['turns'])}-{indices[0]+1}.log"
+                            if (p['finished'] or turn['stage'] != 'plan' or answer['verdict'] != 'APPROVE'
+                                    or p['approved_plan'] != len(p['turns'])-2 or entry[2] != record['base_tree']
+                                    or {'candidate', 'baseline', 'amendment'} & p.keys()
+                                    or len(indices) != 1 or indices[0] not in p['scope']['baseline']
+                                    or record['reason'] != 'Incomplete or contradictory test inventory in ' + log):
+                                raise SystemExit('Approved-plan baseline does not match')
+                            continue
+                        if (not p['finished'] or not p['candidate']['passed']
+                                or answer['reviewed_tree'] != entry[2] or verdict != 'BLOCKED' or answer['verdict'] != verdict
+                                or answer['A'] or not answer['B'] or answer['owner_action'] or answer.get('amend_plan')
+                                or any(r['tree'] == entry[2] for r in p.get('baseline_requests', []))):
+                            raise SystemExit('Blocked baseline review does not match')
+                    continue
+                if question and record['id'] == question.partition(':')[0]:
+                    turn = p['turns'][-1]
+                    raw = subprocess.check_output(['/usr/bin/python3', '-I', '/usr/local/lib/holy-hs5/holy-hs5.py',
+                                                   'evidence', key, str(record['number']), turn['file']])
+                    answer = json.loads(raw)
+                    waiting = not migrating and record['status'] == 'awaiting' and answer['owner_action'].strip()
+                    reviewer = p['role'] == 'reviewer'
+                    planning = (p['stage'] in ('intake', 'plan') and not migrating and reviewer and verdict == 'REVISE'
+                                and 'candidate' not in p and 'amendment' not in p and 'approved_plan' not in p
+                                and p['stage'] + '_extension' not in p)
+                    implementation = (p['stage'] == 'implementation' and reviewer and verdict == 'REVISE'
+                                      and (record['approved'].get('scope_from_plan') if migrating else 'budget_extension' not in p))
+                    extension = p.get('architecture_extension')
+                    architecture = (p['stage'] == 'architecture' and not migrating
+                                    and (not extension or ('publication' in record and reviewer
+                                         and not p.get('architecture_extension_history') and extension['question'] != turn['sha256']
+                                         and extension['allocation']['corrections']['new_limit'] == p['corrections']['architecture']))
+                                    and p['candidate']['passed'] and 'approved_implementation' in p
+                                    and not answer.get('amend_plan') and (p['role'], verdict) in
+                                    (('implementation', 'NEEDS FIXES'), ('reviewer', 'REVISE')))
+                    exhausted = (record['status'] == 'blocked' and (planning or implementation or architecture)
+                                 and record.get('reason') == p['stage'] + ' correction budget exhausted. Inspect the last review.'
+                                 and p['role'] == turn['role'] and turn['stage'] == p['stage']
+                                 and turn['thread'] == record['reviewer_thread' if reviewer else 'thread']
+                                 and verdict == answer.get('verdict') and not answer['owner_action'].strip()
+                                 and (answer['A'] or answer['B']) and answer['next_prompt' if reviewer else 'artifact'].strip()
+                                 and (planning or answer['reviewed_tree'] == turn['source_tree'] == p['candidate']['source_tree']))
+                    hosted = ('publication' in record and not migrating and not record.get('draft_pending')
+                              and record['status'] == 'blocked' and p['stage'] == p['role'] == 'implementation'
+                              and record.get('reason') == 'plan correction budget exhausted. Inspect the last review.'
+                              and turn['stage'] == 'premerge' and turn['role'] == 'reviewer'
+                              and turn['thread'] == record['reviewer_thread'] and answer.get('amend_plan')
+                              and answer['verdict'] == verdict == 'NOT READY' and answer['A']
+                              and answer['hosted_sha256'] == turn['hosted_sha256'] == p['hosted_sha256']
+                              and answer['reviewed_tree'] == turn['source_tree'] == p['candidate']['source_tree']
+                              == record['publication']['tree'])
+                    pub = record.get('publication', {})
+                    draft = (exhausted and architecture and reviewer and not record.get('draft_pending')
+                             and not record.get('resume_status') and not p.get('hosted_passed') and p.get('hosted_sha256')
+                             and pub.get('pr') and pub.get('head') and pub['tree'] != turn['source_tree']
+                             and not {'target', 'ready_sha256', 'refresh'}.intersection(pub))
+                    if (not (hosted or draft or ((waiting or exhausted) and 'publication' not in record)) or record.get('cancel')
+                            or record.get('retry_requested')
+                            or record['approved'] != state['approvals'].get(key)
+                            or record['approved'].get('workflow') != 'autonomous'
+                            or not p.get('finished') or p['pending'] or turn['attempt'] != record['id']
+                            or question != record['id'] + ':' + turn['sha256']
+                            or hashlib.sha256(raw).hexdigest() != turn['sha256']):
+                        raise SystemExit('Owner question evidence changed')
+                    question = ''
+                    continue
+                blocked = (record['status'] == 'blocked' and not record.get('resume_status')
+                           and verdict in ('BLOCKED', 'PENDING'))
+                refreshing = (record.get('publication', {}).get('refresh') == 'draft'
+                              and record['approved'].get('reopen_for_ci') is True and verdict == 'MERGE-READY'
+                              and ((record['status'] == 'hosted-ci' and not record.get('resume_status'))
+                                   or (record['status'] == 'blocked' and record.get('resume_status') == 'hosted-ci'
+                                       and record.get('reason') == 'PR base did not converge with master')))
+                pub = record.get('publication', {})
+                first_ci = (replace and p.get('stage') == 'architecture' and verdict == 'APPROVE FOR DRAFT PUBLICATION'
+                            and pub.get('refresh_for') == [pub.get('head'), pub.get('ci_base')]
+                            and pub.get('tree') == p.get('candidate', {}).get('source_tree')
+                            and 'hosted_sha256' not in p and 'stale_runs' in pub
+                            and not {'qualified_base', 'integration', 'ci_run', 'ready_sha256', 'target'}.intersection(pub))
+                stopped_ci = (record['status'] == 'blocked'
+                              and record.get('resume_status') == 'hosted-ci' and (verdict == 'MERGE-READY' or first_ci)
+                              and record['approved'].get('reopen_for_ci') is True
+                              and (pub.get('refresh_for') == [pub['head'], pub['ci_base']]
+                                   or ('refresh_for' not in pub and record.get('publication_retries') == 1))
+                              and pub.get('qualified_base') != pub.get('ci_base') and 'refresh' not in pub
+                              and (first_ci or pub.get('ci_run') in pub.get('stale_runs', [])))
+                replacing = (stopped_ci and 'replacement' not in pub and replace not in pub['stale_runs']
+                             and record.get('reason') in ('Required check belongs to a different Actions suite, job or attempt',
+                                                          'Actions tested the previous integration',
+                                                          'GitHub commit, parents or tree differ from the approved source'))
+                evidence = (stopped_ci and pub.get('replacement') in pub['stale_runs']
+                            and record.get('reason') == 'Missing integration evidence for this Actions run and attempt')
+                eligible = replacing if replace else (blocked and 'premerge_configuration' not in record) or refreshing or evidence
+                if supplement:
+                    eligible = (blocked and verdict == 'PENDING' and p.get('hosted_passed')
+                                and supplement == p.get('hosted_sha256') and 'supplement' not in pub
+                                and 'refresh' not in pub and 'ready_sha256' not in pub)
+                if (record['id'] in premerge and eligible
+                        and record['approved'] == state['approvals'].get(key)
+                        and record['approved'].get('workflow') == 'autonomous'
+                        and (p.get('stage') == 'premerge' or first_ci) and p.get('finished') and not p['pending']
+                        and not record.get('draft_pending') and not record.get('cancel')):
+                    premerge.remove(record['id'])
+                    continue
+                if (key in state['approvals'] or record.get('draft_pending') or
+                        record['status'] in ('creating', 'running', 'qualifying', 'stopping',
+                                             'premerge-approved', 'merge-ready')):
+                    raise SystemExit('Finish or explicitly withdraw the bound issue #' + key)
+            if premerge or question or checkpoints:
+                raise SystemExit('Recovery does not match the retained attempts')
+          - "{{ holy_hs5_premerge | default('') }}"
+          - "{{ holy_hs5_stale_run | default(0) | string }}"
+          - "{{ holy_hs5_supplement | default('') }}"
+          - "{{ holy_hs5_question | default('') }}"
+          - "{{ holy_hs5_migration | default('') }}"
+          - "{{ holy_hs5_turn | default('') }}"
+          - "{{ holy_hs5_baseline | default('') }}"
+        stdin: "{{ holy_target | to_json }}"
+      when: holy_existing_ledger.stat.exists
+      changed_when: false
 
     - name: Create protected state and installation directories
       ansible.builtin.file:
@@ -86,11 +341,16 @@
         follow: false
       loop:
         - {path: /etc/holy-hs5, mode: '0755'}
+        - {path: /etc/holy-hs5/revisions, mode: '0700'}
+        - {path: /etc/codex/skills, mode: '0755'}
         - {path: /usr/local/lib/holy-hs5, mode: '0755'}
         - {path: "{{ holy_hs5_release }}", mode: '0755'}
         - {path: /var/lib/holy-hs5, mode: '0700'}
         - {path: "{{ holy_mountpoint }}/.holy-hs5", mode: '0700'}
         - {path: "{{ holy_mountpoint }}/.holy-hs5-qualification", mode: '0755'}
+        - {path: "{{ holy_mountpoint }}/.holy-hs5-qualification/holy-hs5", mode: '0755'}
+        - {path: "{{ holy_mountpoint }}/.holy-hs5-qualification/holy-hs5-peer", mode: '0755'}
+        - {path: "{{ holy_mountpoint }}/.holy-hs5-qualification/work", mode: '0755'}
 
     - name: Create the worktree parent in the existing capture scope
       ansible.builtin.file:
@@ -162,6 +422,8 @@
             (holy_hs5_existing_policy.content | b64decode | trim) in
             [lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2') | trim,
             lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2',
+            template_vars={'holy_hs5_policy': true, 'holy_hs5_legacy': true}) | trim,
+            lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2',
             template_vars={'holy_hs5_policy': true}) | trim]
 
     - name: Install the pinned development policy and additive qualification profile
@@ -174,15 +436,6 @@
       vars:
         holy_hs5_policy: true
 
-    - name: Install approved Borrowser engineering instructions privately
-      ansible.builtin.copy:
-        src: "{{ holy_hs5_instructions_file }}"
-        dest: /etc/holy-hs5/engineering-instructions.txt
-        owner: root
-        group: root
-        mode: '0600'
-      no_log: true
-
     - name: Checksum the installed managed policy
       ansible.builtin.stat:
         path: /etc/codex/requirements.toml
@@ -190,6 +443,8 @@
       register: holy_hs5_policy_stat
 
     - name: Install protected dispatcher settings
+      when: holy_hs5_retain_policy is not defined
+      no_log: true
       ansible.builtin.copy:
         content: "{{ holy_hs5_settings | to_nice_json }}
 "
@@ -199,8 +454,9 @@
         mode: '0600'
       vars:
         holy_hs5_settings:
-          implementation_seconds: "{{ holy_hs5_implementation_seconds | default(5400) | int }}"
-          qualification_seconds: "{{ holy_hs5_qualification_seconds | default(1800) | int }}"
+          target: "{{ holy_target }}"
+          implementation_seconds: "{{ holy_hs5_implementation_seconds | default(36000) | int }}"
+          qualification_seconds: "{{ holy_hs5_qualification_seconds | default(21600) | int }}"
           poll_seconds: "{{ holy_hs5_poll_seconds | default(300) | int }}"
           retries: "{{ holy_hs5_retries | default(1) | int }}"
           free_gib: "{{ holy_hs5_free_gib | default(20) | int }}"
@@ -223,15 +479,24 @@
         owner: root
         group: root
         mode: '0644'
-      loop: [holy-hs5.py, hs5_runtime.py]
+      loop: [holy-hs5.py, hs5_runtime.py, workflow_v2.py, hs5_publication.py]
 
-    - name: Install the HS5 systemd service
+    - name: Install the shared engineering limits inside the HS4 user slice
       ansible.builtin.template:
-        src: holy-hs5.service.j2
-        dest: /etc/systemd/system/holy-hs5.service
+        src: holy-hs5.slice.j2
+        dest: "/etc/systemd/system/user-{{ holy_dev_home.stat.uid }}-hs5.slice"
         owner: root
         group: root
         mode: '0644'
+
+    - name: Install the two HS5 units from the same dispatcher template
+      ansible.builtin.template:
+        src: holy-hs5.service.j2
+        dest: "/etc/systemd/system/{{ item }}.service"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: [holy-hs5, holy-hs5-peer]
 
     - name: Load the unit definition and leave automation disabled
       ansible.builtin.systemd_service:
@@ -239,3 +504,27 @@
         daemon_reload: true
         enabled: false
         state: stopped
+
+    - name: Stage an explicitly reviewed workflow for holy config apply
+      tags: [never, workflow]
+      block:
+        - name: Verify the same pinned SSH source before configuration transfer
+          ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+        - name: Check destination and revision
+          ansible.builtin.assert:
+            that:
+              - groups['holy_server'] == ['holy-server']
+              - ansible_user == 'holy-admin'
+              - holy_hs5_source is match('^[a-f0-9]{64}$')
+              - holy_hs5_retain_policy is not defined or holy_hs5_retain_policy is match('^[a-f0-9]{64}$')
+        - name: Copy definitions without changing the active revision
+          ansible.builtin.copy:
+            src: "{{ '/etc/holy-hs5/revisions/' + holy_hs5_retain_policy + '/' if holy_hs5_retain_policy is defined else '../workflow/' }}"
+            remote_src: "{{ holy_hs5_retain_policy is defined }}"
+            dest: "/etc/holy-hs5/revisions/{{ holy_hs5_source }}/"
+            owner: root
+            group: root
+            directory_mode: '0755'
+            mode: "{{ 'preserve' if holy_hs5_retain_policy is defined else '0644' }}"
+            force: false
+          no_log: true

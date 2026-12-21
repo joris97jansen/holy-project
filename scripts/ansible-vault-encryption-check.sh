@@ -1,17 +1,10 @@
 #!/usr/bin/env bash
+# Encrypted deployment files also belong outside the public checkout.
 set -euo pipefail
 
-fail=0
-for f in "$@"; do
-  [[ -e "$f" ]] || continue
-
-  if head -n1 "$f" | grep -q '^\$ANSIBLE_VAULT'; then
-    echo "✅  $f ... success (ansible-vault encrypted)"
-  else
-    echo "❌  $f ... failed (missing \$ANSIBLE_VAULT header)"
-    echo "    Encrypt with: ansible-vault encrypt $f"
-    fail=1
+for path in "$@"; do
+  if [[ -e "$path" || -L "$path" ]]; then
+    echo 'Keep private deployment material outside Git.' >&2
+    exit 1
   fi
 done
-
-exit "$fail"

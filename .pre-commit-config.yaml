@@ -2,9 +2,9 @@
 repos:
   - repo: local
     hooks:
-      - id: ansible-vault-encryption-check
-        name: Require Ansible Vault headers on protected files
+      - id: private-deployment-files
+        name: Keep deployment files out of Git
         entry: scripts/ansible-vault-encryption-check.sh
         language: system
-        files: '^(\.ssh|vars|group_vars)/'
+        files: '^(\.ssh/|vars/|group_vars/|inventory/(?!example\.yml$|target\.example\.json$)|(.*/)?(target\.json|ssh_config|known_hosts)$)'
         stages: [pre-commit]

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Disposable HS5 protocol, queue, recovery and source evidence regressions."""
 import importlib.util
+from copy import copy
+import runpy
+import shutil
+from base64 import b64decode
 import fcntl
 import io
 import json
@@ -16,13 +20,19 @@ import time
 import tomllib
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 import uuid
+import zipfile
 
 import hs5_runtime as rt
 
 
 SCRIPT = Path(__file__).with_name("holy-hs5.py")
+TEST_TARGET = dict(json.loads((SCRIPT.parent.parent / "inventory/target.example.json").read_bytes()),
+                   base_branch="master", required_check="Rust (ubuntu-latest)", qualification="borrowser",
+                   daybreak_blue=dict(issue=73, model="gpt-6-sol"))
+TEST_REPO = TEST_TARGET["repository"]
 SPEC = importlib.util.spec_from_file_location("hs5", SCRIPT)
 hs = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(hs)
@@ -104,6 +114,17 @@ def fake_qualifier():
         Path("candidate.txt").write_text("changed by qualification\n")
     if command[1:] == ["fail"]:
         sys.exit(5)
+    if command[1:3] == ["test", "--lib"]:
+        old, new = {"css": (23, 5), "layout": (35, 31), "browser": (42, 10)}[command[4]]
+        count = old + (new if Path("candidate.txt").exists() else 0)
+        print(f"running {count} tests")
+        for i in range(count):
+            print(f"test {command[4]}::case_{i} ... ok")
+        print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filtered out")
+        return
+    if command[1:] == ["clippy", "--offline"] and Path("candidate.txt").read_text() == "implementation\n":
+        print("fixture: /proc/self/exe unavailable")
+        sys.exit(101)
     if command[1:] == ["ignored"] and not Path("ignored.txt").is_file():
         sys.exit(8)
     if command[1:] == ["clean"]:
@@ -128,8 +149,8 @@ class FakeHub:
         self.details = {}
 
     def add(self, number, label=True):
-        self.items[number] = {"number": number, "repository_url": f"https://api.github.com/repos/{hs.REPO}",
-                              "html_url": f"https://github.com/{hs.REPO}/issues/{number}", "state": "open",
+        self.items[number] = {"number": number, "repository_url": f"https://api.github.com/repos/{TEST_REPO}",
+                              "html_url": f"https://github.com/{TEST_REPO}/issues/{number}", "state": "open",
                               "title": f"Issue {number}", "body": "Requirements",
                               "labels": [{"name": hs.LABEL}] if label else []}
         return self.items[number]
@@ -148,7 +169,15 @@ class FakeHub:
             return (issue for issue in reversed(list(self.items.values()))
                     if issue["state"] == "open" and issue["labels"])
         if path == "/pulls?state=open":
-            return iter(self.pulls)
+            return (pr for pr in self.pulls if pr.get("state") != "closed")
+        if path.startswith("/pulls?head="):
+            branch = parse_qs(path.split("?")[1])["head"][0].split(":")[1]
+            return (pr for pr in self.pulls if pr["head"]["ref"] == branch)
+        if path == "/rules/branches/master":
+            return iter([dict(type="required_status_checks", parameters=dict(
+                required_status_checks=[dict(context="Rust (ubuntu-latest)", integration_id=15368)]))])
+        if path.startswith("/pulls/") or path.endswith("/comments"):
+            return iter(())
         _, _, number, operation, *_ = path.split("/")
         return iter((self.deps if operation == "dependencies" else self.timeline).get(int(number), []))
 
@@ -180,7 +209,7 @@ class FixtureHost(hs.Host):
         self.ledger = hs.Ledger(hs.STATE, base_dir / "anchor", self.storage, os.getuid())
         self.ledger.initialize()
         self.github = FakeHub()
-        self.config = {"poll_seconds": 300, "implementation_seconds": 10, "qualification_seconds": 15,
+        self.config = {"target": dict(TEST_TARGET), "poll_seconds": 300, "implementation_seconds": 10, "qualification_seconds": 15,
                        "policy_digest": rt.sha(hs.POLICY.read_bytes()),
                        "backlog": 2, "retries": 1}
         self.scope = None
@@ -237,6 +266,8 @@ class FixtureHost(hs.Host):
 
 
 class HS5Tests(unittest.TestCase):
+    number, pr_number, candidate_path = 42, 75, "candidate.txt"
+
     def test_project_trust_override_preserves_dotted_paths(self):
         workspace = Path("/srv/engineering/.holy-hs5-qualification/source")
         self.host.canonical = Path("/srv/engineering/holy-engineer/source.repo")
@@ -250,11 +281,14 @@ class HS5Tests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, INVENTORY=str(self.root / "inventory.yml")))
+        (self.root / "target.json").write_text(json.dumps(TEST_TARGET))
         state = self.root / "state"
         state.mkdir(mode=0o700)
         (self.root / "anchor").mkdir(mode=0o700)
         qualification = self.root / "qualification"
         qualification.mkdir(mode=0o755)
+        (qualification / "work").mkdir(mode=0o755)
         launchers = self.root / "bin"
         launchers.mkdir()
         qualifier = launchers / "codex"
@@ -274,17 +308,4039 @@ class HS5Tests(unittest.TestCase):
         policy = self.root / "requirements.toml"
         policy.write_bytes(b"synthetic immutable policy")
         self.enterContext(patch.multiple(hs, STATE=state, MOUNT=self.root, CODEX=qualifier,
+                                         WORKFLOW=SCRIPT.parent.parent / "workflow",
                                          POLICY=policy, PYTHON=sys.executable, QUALIFICATION=qualification,
                                          AUTHORITY_UID=os.getuid()))
-        read = hs.private_read
-        self.enterContext(patch.object(hs, "private_read", side_effect=lambda path, owner, *args:
-                                    b"Approved synthetic instructions" if path.name == "engineering-instructions.txt"
-                                    else read(path, owner, *args)))
         self.host = FixtureHost(self.root)
         self.host.rust = self.root
         self.host.fail_health = False
         with self.host.ledger.transaction(write=True) as ledger:
             ledger["paused"] = False
+
+    def planning(self, *answers):
+        """Drive the real admission, export, checkpoint and evidence paths with fixed replies."""
+        issue = self.host.github.add(self.number)
+        issue["milestone"] = {"title": "URL", "html_url": "https://example.invalid/milestone/5"}
+        approved = hs.approval(dict(issue=self.number, revision=hs.revision(issue), slug="url", prerequisites={},
+                                    configuration=self.host.workflow_config()["revision"],
+                                    workflow="intake-plan", automatic_reload_disabled=True))
+        with self.host.ledger.transaction(write=True) as state:
+            state["approvals"][str(self.number)] = approved
+        self.calls = []
+        replies = iter(answers)
+
+        def app(workspace, deadline, tick, intervene, *, role, development):
+            if development:
+                self.assertEqual(role, "implementation")
+                self.assertTrue((workspace / ".git").is_file())
+            else:
+                self.assertFalse((workspace / ".git").exists())
+                if (workspace / "candidate").is_dir():
+                    self.assertTrue((workspace / "candidate" / self.candidate_path).is_file())
+                    self.assertTrue(list((workspace / "evidence").glob("candidate-*.patch")))
+                    self.assertTrue(list((workspace / "evidence").glob("qualification-*.log")))
+                else:
+                    self.assertEqual((workspace / "base.txt").read_text(), "base\n")
+            reply = next(replies)
+            if isinstance(reply, BaseException):
+                raise reply
+            server = Mock(turn=str(uuid.uuid4()), outcome=None, tick=tick, deadline=deadline)
+            server.error.side_effect = lambda error: rt.AppServer.error(server, error)
+            server.reset = 0
+            def open_thread(previous, save, **options):
+                server.thread = previous or str(uuid.uuid4())
+                save(server.thread)
+                if options.get("pending"):
+                    return self.native
+            server.open.side_effect = open_thread
+            def complete(prompt, *, skills, schema):
+                server.on_started(server.turn)
+                answer = reply(workspace) if callable(reply) else reply
+                if "amend_plan" in schema["properties"]:
+                    answer = {"amend_plan": False} | answer
+                if "baseline" in schema["properties"]:
+                    answer = {"baseline": []} | answer
+                if "reviewed_tree" in schema["properties"]:
+                    progress = self.current()["progress"]
+                    candidate = progress["candidate"]
+                    self.assertIn(candidate["source_tree"], prompt)
+                    answer = {"reviewed_tree": candidate["source_tree"]} | answer
+                    if "hosted_sha256" in schema["properties"]:
+                        self.assertIn(progress["hosted_sha256"], prompt)
+                        answer = {"hosted_sha256": progress["hosted_sha256"]} | answer
+                return json.dumps(answer)
+
+            server.implement.side_effect = complete
+            self.calls.append(server)
+            return server
+        self.enterContext(patch.object(self.host, "app", side_effect=app))
+        return approved
+
+    @staticmethod
+    def review(verdict="APPROVE", **fields):
+        return dict(verdict=verdict, assessment="reviewed base.txt", A=[], B=[], C=[],
+                    next_prompt="next stage", owner_action="") | fields
+
+    def fail_native(self, code):
+        def fail(_):
+            server = self.calls[-1]
+            server.outcome = "failed"
+            error = dict(codexErrorInfo=code, message="retained native error")
+            self.native = dict(id=server.turn, status="failed", error=error,
+                               prompt=server.implement.call_args.args[0])
+            raise server.error(error)
+        return fail
+
+    def after_backoff(self):
+        wake = self.current()["retry_at"]
+        self.assertGreater(wake, time.time())
+        count = len(self.calls)
+        self.host.poll()
+        self.assertEqual(len(self.calls), count)
+        with patch.object(time, "time", return_value=wake + 1):
+            self.host.poll()
+
+    def test_native_transient_reviewer_retries_once(self):
+        self.planning(dict(artifact="intake", owner_action=""), self.fail_native("serverOverloaded"),
+                      self.review(), dict(artifact="plan", owner_action=""), self.review())
+        self.host.poll()
+        before = self.current()
+        failure = before["inference"][-1]
+        self.assertEqual((failure["turn"], failure["classification"], failure["outcome"]),
+                         (self.native["id"], "transient", "failed"))
+        self.after_backoff()
+        after = self.current()
+        self.assertEqual(after["status"], "plan-approved", after.get("reason"))
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["reviewer_thread"], before["reviewer_thread"])
+        self.assertEqual(after["inference"][2]["previous"], failure["turn"])
+        self.assertEqual(after["inference"][2]["retry"], 1)
+        self.assertEqual(before["progress"]["corrections"], after["progress"]["corrections"])
+        self.assertLess(after["implementation_left"], before["implementation_left"])
+        self.assertEqual(len(after["progress"]["turns"]), 4)
+
+    def test_native_allowance_wait_before_first_submission(self):
+        def wait(previous, save, **options):
+            raise rt.AppServer.error(SimpleNamespace(reset=2100000000, role=options["role"]),
+                                     dict(codexErrorInfo="usageLimitExceeded"))
+        self.planning(self.fail, dict(artifact="intake", owner_action=""), self.review(),
+                      dict(artifact="plan", owner_action=""), self.review())
+        factory = self.host.app.side_effect
+        def preflight(*args, **kwargs):
+            server = factory(*args, **kwargs)
+            server.open.side_effect = wait
+            return server
+        self.host.app.side_effect = preflight
+        self.host.poll()
+        self.host.app.side_effect = factory
+        first = self.current()
+        self.assertEqual(first["retry_at"], 2100000000)
+        self.assertFalse(first["progress"]["pending"])
+        self.assertFalse(first["inference"])
+        self.calls[0].implement.assert_not_called()
+        self.after_backoff()
+        after = self.current()
+        self.assertEqual(after["status"], "plan-approved", after.get("reason"))
+        self.assertEqual(first["id"], after["id"])
+        self.assertEqual(after["inference"][0]["retry"], 0)
+
+    def test_native_allowance_wait_and_retry_exhaustion(self):
+        self.planning(dict(artifact="intake", owner_action=""), self.fail_native("usageLimitExceeded"),
+                      self.fail_native("serverOverloaded"), self.fail)
+        self.host.poll()
+        self.assertGreaterEqual(self.current()["retry_at"], int(time.time()) + 290)
+        self.assertFalse(self.host.state()["hold"])
+        self.after_backoff()
+        self.after_backoff()
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertEqual(len(self.current()["inference"]), 3)
+        self.calls[-1].implement.assert_not_called()
+        self.assertFalse(any(self.current()["progress"]["corrections"].values()))
+
+    def test_native_completed_reviewer_checkpoint(self):
+        def stop(_):
+            self.calls[-1].finish.side_effect = KeyboardInterrupt
+            return self.review()
+        self.planning(dict(artifact="intake", owner_action=""), stop, self.fail,
+                      dict(artifact="plan", owner_action=""), self.review())
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        saved = self.current()
+        path = self.host.evidence_dir(saved) / "workflow-2.json"
+        stamp = path.stat().st_mtime_ns
+        self.native = dict(id=self.calls[-1].turn, status="completed", items=[
+            dict(type="agentMessage", phase="commentary", text="working"),
+            dict(type="agentMessage", phase="final_answer", text=path.read_text())])
+        self.host.recover()
+        self.after_backoff()
+        final = self.current()
+        self.calls[2].implement.assert_not_called()
+        self.assertEqual(final["status"], "plan-approved", final.get("reason"))
+        self.assertEqual(final["progress"]["turns"][1]["turn"], self.native["id"])
+        self.assertEqual(len(final["inference"]), 4)
+        self.assertEqual(path.stat().st_mtime_ns, stamp)
+
+    def test_native_malformed_recovered_answer_stays_pending(self):
+        def crash(_):
+            raise KeyboardInterrupt
+        self.planning(crash, self.fail)
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.native = dict(id=self.calls[-1].turn, status="completed",
+                           items=[dict(type="agentMessage", phase="final_answer", text="{")])
+        self.host.recover()
+        self.after_backoff()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        self.assertEqual(record["inference"][-1]["classification"], "malformed")
+        self.assertTrue(record["progress"]["pending"])
+        self.assertFalse(record["progress"]["turns"])
+        self.calls[-1].implement.assert_not_called()
+
+    def test_native_uncertain_writer_never_replayed(self):
+        def interrupted(path):
+            self.write_candidate(path)
+            raise KeyboardInterrupt
+        self.delegated(self.proposal(), self.review(), interrupted, self.fail)
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.native = dict(id=self.calls[-1].turn, status="failed",
+                           error=dict(codexErrorInfo="internalServerError"))
+        self.host.recover()
+        self.after_backoff()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked", record.get("reason"))
+        self.assertTrue(record["inference"][-1]["writable"])
+        self.assertEqual((Path(record["workspace"]) / self.candidate_path).read_text(), "implementation\n")
+        self.assertFalse(record["qualification"])
+        self.calls[-1].implement.assert_not_called()
+        with self.assertRaisesRegex(rt.AttemptError, "Cannot replay"):
+            hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+
+    def test_native_writer_closes_unit_before_snapshot(self):
+        self.host.config["implementation_seconds"] = 90
+        snapshot = self.host.snapshot
+        def guarded(*args, **kwargs):
+            # The production Git runner rejects any other process in its unit.
+            if self.calls and self.calls[-1].implement.called:
+                self.calls[-1].close.assert_called_once()
+            return snapshot(*args, **kwargs)
+        with patch.object(self.host, "snapshot", side_effect=guarded):
+            self.publication(delegated=True)
+        self.assertEqual(self.draft["inference"][4]["source_after"]["source_tree"],
+                         self.draft["progress"]["candidate"]["source_tree"])
+
+    def test_native_writer_completed_before_interruption_requalifies(self):
+        def stop(path):
+            self.calls[-1].finish.side_effect = KeyboardInterrupt
+            return self.write_candidate(path)
+        self.host.config["implementation_seconds"] = 90
+        self.delegated(self.proposal(), self.review(), stop, self.fail, self.review(),
+                       self.architecture(), self.review(hs.workflow.FINAL))
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        before = self.current()
+        result = (self.host.evidence_dir(before) / "workflow-5.json").read_text()
+        self.native = dict(id=self.calls[-1].turn, status="completed",
+                           items=[dict(type="agentMessage", phase="final_answer", text=result)])
+        self.host.recover()
+        self.after_backoff()
+        after = self.current()
+        self.calls[5].implement.assert_not_called()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(after["thread"], before["thread"])
+        self.assertEqual(after["qualification"][0]["source_tree"], before["inference"][-1]["source_after"]["source_tree"])
+        self.assertEqual(after["progress"]["turns"][5]["verdict"], "APPROVE")
+
+    def test_native_writer_changed_source_blocks_reconciliation(self):
+        def stop(path):
+            self.calls[-1].finish.side_effect = KeyboardInterrupt
+            return self.write_candidate(path)
+        self.delegated(self.proposal(), self.review(), stop, self.fail)
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        before = self.current()
+        result = (self.host.evidence_dir(before) / "workflow-5.json").read_text()
+        self.native = dict(id=self.calls[-1].turn, status="completed",
+                           items=[dict(type="agentMessage", phase="final_answer", text=result)])
+        (Path(before["workspace"]) / self.candidate_path).write_text("different")
+        self.host.recover()
+        self.after_backoff()
+        self.assertIn("index changed", self.current()["reason"])
+        self.assertFalse(self.current()["qualification"])
+        self.calls[-1].implement.assert_not_called()
+
+    def test_native_writer_rejects_changed_final_answer(self):
+        def stop(path):
+            self.calls[-1].finish.side_effect = KeyboardInterrupt
+            return self.write_candidate(path)
+        self.delegated(self.proposal(), self.review(), stop, self.fail)
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.native = dict(id=self.calls[-1].turn, status="completed",
+                           items=[dict(type="agentMessage", phase="final_answer", text="different")])
+        self.host.recover()
+        self.after_backoff()
+        self.assertIn("Saved response differs", self.current()["reason"])
+        self.assertFalse(self.current()["qualification"])
+        self.calls[-1].implement.assert_not_called()
+
+    def test_native_interrupted_writer_and_denied_reviewer_activate_together(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=120)
+        peer = copy(self)
+        peer.number, peer.host = 43, copy(host)
+        peer.host.slot = 1
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        result = json.dumps(dict(artifact="corrected", owner_action=""))
+        def interrupted(path):
+            (path / self.candidate_path).write_text("corrected\n")
+            raise KeyboardInterrupt
+        fixes = self.architecture() | dict(verdict="NEEDS FIXES", A=["wrong boundary"])
+        with patch.object(host, "workflow_config", return_value=old), patch.object(
+                peer.host, "workflow_config", return_value=old):
+            self.delegated(self.proposal(), self.review(), self.write_candidate, self.review(), fixes,
+                           interrupted, self.fail, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            peer.delegated(peer.proposal(), peer.review(), peer.write_candidate, peer.fail_native("cyberPolicy"))
+            with self.assertRaises(KeyboardInterrupt):
+                host.poll()
+            peer.host.poll()
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+            stopped = state["attempts"]["42"][-1]
+            stopped.update(status="interrupted", reason="Command left engineering processes running")
+            stopped["inference"][-1].update(outcome="completed", classification="unconfirmed",
+                                            response=rt.sha(result.encode()))
+            for record in (stopped, state["attempts"]["43"][-1]):
+                record["progress"]["continuation"] = dict(previous="b"*64, revision=old["revision"])
+        before, other = self.current(), peer.current()
+        tree = host.snapshot(before)["source_tree"]
+        turn = [before["id"], self.calls[-1].turn, tree]
+        denied = [other["id"], peer.native["id"], other["progress"]["candidate"]["source_tree"]]
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs)
+        for entries in ([turn], [[*turn[:2], before["progress"]["candidate"]["source_tree"]], denied],
+                        [turn, [denied[0], str(uuid.uuid4()), denied[2]]]):
+            with self.assertRaises(rt.AttemptError):
+                host.activate(dict(request, turns=entries))
+            self.assertEqual((self.current(), peer.current()), (before, other))
+        host.activate(dict(request, turns=[turn, denied]))
+        for first, active in ((before, self.current()), (other, peer.current())):
+            for key in ("inference", "id", "thread", "reviewer_thread", "approved", "authorization_revision",
+                        "implementation_left", "qualification_left", "qualification"):
+                self.assertEqual(first[key], active[key])
+            self.assertEqual(active["progress"]["continuation_history"][-1], first["progress"]["continuation"])
+        self.native = dict(id=turn[1], status="completed",
+                           items=[dict(type="agentMessage", phase="final_answer", text=result)])
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        peer.host.poll()
+        self.assertEqual(peer.current()["status"], "blocked")
+        self.assertEqual(peer.current()["inference"], other["inference"])
+        host.poll()
+        after = self.current()
+        self.calls[8].implement.assert_not_called()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(after["progress"]["turns"][7]["turn"], turn[1])
+        self.assertEqual(after["progress"]["turns"][8]["verdict"], "APPROVE")
+        self.assertEqual(after["progress"]["corrections"], before["progress"]["corrections"])
+        self.assertEqual(after["progress"]["candidate"]["source_tree"], tree)
+        self.assertEqual(after["qualification"][0]["source_tree"], tree)
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+
+    def test_native_architecture_clarification_keeps_draft_and_original_packet(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=120)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        def repair(path):
+            (path / self.candidate_path).write_text("corrected\n")
+            return dict(artifact="correction", owner_action="")
+        unclear = dict(self.architecture(), B=["Later CI is pending"])
+        with patch.object(host, "workflow_config", return_value=old):
+            self.publication(self.review("NOT READY", A=["golden"]), repair, self.review(), unclear,
+                             self.fail, self.architecture(), self.review(hs.workflow.FINAL),
+                             delegated=True, capacity=host.config["backlog"])
+            host.poll()
+            self.hosted("failure")
+            with patch.object(host, "retry_limit", return_value=0):  # Prior dispatcher stopped here.
+                host.poll()
+        before = self.current()
+        self.assertIn("contradictory architecture", before["reason"])
+        checkpoint = before["inference"][-1]
+        tree = before["progress"]["candidate"]["source_tree"]
+        response = host.evidence_dir(before) / f"workflow-{checkpoint['number']}.json"
+        original = response.read_text()
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        (self.root / "active").symlink_to(hs.WORKFLOW)
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs,
+                       turns=[[before["id"], checkpoint["turn"], tree]])
+        response.write_text(original+" ")
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        response.write_text(original)
+        host.activate(request)
+        self.native = dict(id=checkpoint["turn"], status="completed",
+                           items=[dict(type="agentMessage", phase="final_answer", text=original)])
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.calls[-3].implement.assert_not_called()
+        for call, thread in zip(self.calls[-2:], ("thread", "reviewer_thread")):
+            self.assertEqual(call.open.call_args.args[0], before[thread])
+            self.assertFalse(call.open.call_args.kwargs["development"])
+            self.assertIn("Later CI is pending", call.implement.call_args.args[0])
+        self.assertEqual(response.read_text(), original)
+        for key in ("qualification", "publication", "approved", "qualification_left"):
+            self.assertEqual(after[key], before[key])
+        p = after["progress"]
+        self.assertEqual(p["corrections"], before["progress"]["corrections"])
+        self.assertTrue(p["turns"][-3]["needs_clarification"])
+        answers = host.answers(p)
+        hs.workflow.verify_draft(after, answers)
+        with self.assertRaisesRegex(rt.AttemptError, "contradictory"):
+            hs.workflow.advance(dict(p, turns=p["turns"][:-2], role="implementation"),
+                                dict(answers[-3], A=["source defect"]), 5, can_clarify=True)
+        answers[-2]["B"] = ["still ambiguous"]
+        with self.assertRaises(rt.AttemptError):
+            hs.workflow.verify_draft(after, answers)
+        with self.assertRaisesRegex(rt.AttemptError, "contradictory"):
+            hs.workflow.advance(dict(p, turns=p["turns"][:-1], role="implementation"),
+                                answers[-2], 5, can_clarify=True)
+
+    def test_native_premerge_retry_preserves_hosted_evidence(self):
+        self.host.config["implementation_seconds"] = 90
+        self.publication(self.fail_native("serverOverloaded"), self.review("MERGE-READY"), delegated=True)
+        self.host.poll()
+        self.hosted()
+        self.host.poll()
+        before = self.current()
+        self.after_backoff()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(after["progress"]["hosted_sha256"], before["progress"]["hosted_sha256"])
+        self.assertEqual(after["progress"]["corrections"], before["progress"]["corrections"])
+        self.assertEqual(self.writes.count("/pulls"), 1)
+
+    def test_native_legacy_review_policy_requires_external_resolution(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        with patch.object(host, "workflow_config", return_value=old):
+            self.delegated(self.proposal(), self.review(), self.write_candidate, self.fail_native("cyberPolicy"),
+                           self.fail, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            host.poll()
+        before = self.current()
+        self.assertEqual(before["status"], "blocked")
+        tree, turn = before["progress"]["candidate"]["source_tree"], self.native["id"]
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+            legacy = state["attempts"]["42"][-1]
+            del legacy["inference"]
+            legacy["reason"] = "Codex returned a failed turn or protocol response"
+        request = dict(source=current["source"], rollback=False, previous_programs=programs)
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, turns=[[before["id"], turn, "a"*40]]))
+        host.activate(dict(request, turns=[[before["id"], turn, tree]]))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        denied = self.current()
+        self.calls[-1].implement.assert_not_called()
+        self.assertEqual(denied["status"], "blocked", denied.get("reason"))
+        self.assertIn("cyberPolicy", denied["reason"])
+        self.assertEqual(denied["inference"][-1]["error"], self.native["error"])
+        self.assertEqual(denied["progress"]["turns"], before["progress"]["turns"])
+        self.assertEqual(denied["approved"], before["approved"])
+        self.assertEqual(denied["qualification"], before["qualification"])
+        host.poll()
+        args = SimpleNamespace(action="retry", issue=42, resolved_turn=turn)
+        with self.assertRaises(rt.AttemptError):
+            hs.update_controls(host, SimpleNamespace(action="retry", issue=42, resolved_turn=str(uuid.uuid4())))
+        hs.update_controls(host, args)
+        with self.assertRaises(rt.AttemptError):
+            hs.update_controls(host, args)
+        host.poll()
+        final = self.current()
+        self.assertEqual(final["status"], "publishing", final.get("reason"))
+        self.assertEqual(final["reviewer_thread"], before["reviewer_thread"])
+        self.assertEqual(final["inference"][1]["previous"], turn)
+        self.assertEqual(self.calls[-3].implement.call_args.args[0], self.native["prompt"])
+        self.assertEqual(final["progress"]["candidate"], before["progress"]["candidate"])
+
+    def test_workflow_intake_and_plan_revisions(self):
+        self.planning({"artifact": "first intake", "owner_action": ""},
+                      self.review("REVISE", A=["wrong owner"], next_prompt="trace source"),
+                      {"artifact": "final intake", "owner_action": ""},
+                      self.review(next_prompt="plan URL coverage", C=["future work"]),
+                      {"artifact": "first plan", "owner_action": ""},
+                      self.review("REVISE", B=["missing negative test"]),
+                      {"artifact": "final plan", "owner_action": ""}, self.review())
+        self.host.poll()
+        self.host.poll()
+        record, = self.host.state()["attempts"]["42"]
+        self.assertEqual(record["status"], "plan-approved", record)
+        self.assertFalse(Path(record["workspace"]).exists())
+        self.assertFalse(record["qualification"])
+        self.assertNotEqual(record["thread"], record["reviewer_thread"])
+        progress = record["progress"]
+        self.assertEqual(progress["corrections"], {"intake": 1, "plan": 1})
+        self.assertEqual(len(self.calls), 8)
+        for i, server in enumerate(self.calls):
+            args, options = server.open.call_args
+            key = "reviewer_thread" if i % 2 else "thread"
+            self.assertEqual(args[0], record[key] if i >= 2 else None)
+            self.assertEqual(options["last_turn"], self.calls[i-2].turn if i >= 2 else None)
+            self.assertEqual(options["role"]["effort"], "xhigh" if i % 2 else "high")
+            self.assertEqual(server.skills.called, not i % 2)
+            self.assertEqual(options["role"]["model"], "gpt-6.3-astra")
+            self.assertEqual(options["role"]["cyber_access_program"], "standard")
+            self.assertEqual(options["role"]["service_tier"], "default")
+            self.assertEqual(server.implement.call_count, 1)
+            server.close.assert_called_once()
+        texts = [server.implement.call_args.args[0] for server in self.calls]
+        for text in texts:
+            self.assertIn(self.host.tree, text)
+            self.assertIn("https://example.invalid/milestone/5", text)
+            self.assertNotIn(record["thread"], text)
+            self.assertNotIn("<PASTE", text)
+        for i, expected in enumerate(["Perform intake ONLY", "first intake", "wrong owner",
+                                      "final intake", "plan URL coverage", "first plan",
+                                      "missing negative test", "final plan"]):
+            self.assertIn(expected, texts[i])
+        self.assertIn("trace source", texts[2])
+        for text in texts[4:]:
+            self.assertIn("final intake", text)
+        for stage in ("intake", "plan"):
+            index = progress[f"approved_{stage}"]
+            self.assertEqual(progress["turns"][index+1]["verdict"], "APPROVE")
+            artifact = self.host.evidence_dir(record) / progress["turns"][index]["file"]
+            self.assertEqual(json.loads(artifact.read_bytes())["artifact"], f"final {stage}")
+
+    def test_workflow_blocked_plan(self):
+        self.planning({"artifact": "intake", "owner_action": ""}, self.review(),
+                      {"artifact": "plan", "owner_action": ""}, self.review("BLOCKED", B=["missing spec"]))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(record["status"], "blocked")
+        self.assertNotIn("approved_plan", record["progress"])
+        self.assertIn("missing spec", (self.host.evidence_dir(record) / "workflow-4.json").read_text())
+        with self.assertRaisesRegex(rt.AttemptError, "Cannot replay"):
+            hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+
+    def test_workflow_full_backlog_preserves_candidates(self):
+        self.host.approve(1)
+        self.host.approve(2)
+        self.host.approve(3)
+        self.host.poll()
+        self.host.poll()
+        before = self.host.state()["attempts"]
+        self.assertEqual([history[-1]["status"] for history in before.values()], ["review-ready"] * 2)
+        self.planning({"artifact": "intake", "owner_action": ""}, self.review(),
+                      {"artifact": "plan", "owner_action": ""}, self.review())
+        self.host.poll()
+        after = self.host.state()["attempts"]
+        self.assertEqual(after.pop("42")[-1]["status"], "plan-approved")
+        self.assertEqual(before, after)
+        self.assertFalse((self.host.workspace / "issue-42").exists())
+
+    def test_workflow_authorization_withdrawal_before_planning(self):
+        self.planning({"artifact": "intake", "owner_action": ""}, self.review())
+        authorized = self.host.authorized
+
+        def withdraw(approval, base, candidate=None):
+            if len(self.calls) == 2:
+                hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=42))
+            return authorized(approval, base, candidate)
+
+        with patch.object(self.host, "authorized", side_effect=withdraw):
+            self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(record["status"], "awaiting")
+        self.assertIn("withdrawn", record["reason"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_workflow_exhaustion_and_no_implicit_authority(self):
+        artifact = {"artifact": "intake", "owner_action": ""}
+        revise = self.review("REVISE", A=["defect"])
+        approval = self.planning(*([artifact, revise] * 6))
+        for change in ({"commands": [["make", "ci"]]}, {"automatic_reload_disabled": False},
+                       {"workflow": "implement"}):
+            with self.assertRaises(rt.AttemptError):
+                hs.approval(approval | change)
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertIn("budget exhausted", record["reason"])
+        self.assertNotIn("approved_intake", record["progress"])
+        self.assertEqual(record["progress"]["corrections"]["intake"], 5)
+        self.assertEqual(len(self.calls), 12)
+
+    def test_workflow_owner_decision_and_configuration_drift(self):
+        self.planning({"artifact": "scope change", "owner_action": "approve wider scope"})
+        with patch.dict(self.host.config, {"implementation_seconds": 99}):
+            self.host.poll()
+        self.assertIn("configuration changed", self.host.state()["queue"]["42"])
+        self.assertFalse(self.calls)
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(record["status"], "awaiting")
+        self.assertIn("owner decision", record["reason"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_workflow_restart_before_plan_review(self):
+        self.planning({"artifact": "intake", "owner_action": ""}, self.review(),
+                      {"artifact": "review this plan", "owner_action": ""}, KeyboardInterrupt(), self.review())
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        first = self.host.state()["attempts"]["42"][0]
+        self.assertEqual(first["status"], "interrupted")
+        self.assertNotIn("approved_plan", first["progress"])
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+        self.host.poll()
+        last = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(last["status"], "plan-approved", last)
+        self.assertEqual(last["thread"], first["thread"])
+        self.assertEqual(self.calls[-1].open.call_args.args[0], first["reviewer_thread"])
+        self.assertIn("review this plan", self.calls[-1].implement.call_args.args[0])
+        self.assertEqual(len(self.calls), 4)
+
+    def test_workflow_uncertain_turn_and_inconsistent_approval(self):
+        self.planning({"artifact": "intake", "owner_action": ""}, self.review(A=["unresolved"]))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertIn("contradictory", record["reason"])
+        self.assertTrue(record["progress"]["pending"])
+        self.assertNotIn("approved_intake", record["progress"])
+        with self.assertRaisesRegex(rt.AttemptError, "Cannot replay"):
+            hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+
+    def write_candidate(self, path):
+        (path / self.candidate_path).write_text("implementation\n")
+        return {"artifact": "implementation report", "owner_action": ""}
+
+    @staticmethod
+    def architecture():
+        return dict(artifact="architecture and packet", verdict="READY FOR EXTERNAL REVIEW",
+                    owner_action="", A=[], B=[], C=[])
+
+    def continuation(self, *answers, command="ok"):
+        original = self.planning({"artifact": "intake", "owner_action": ""}, self.review(),
+                                 {"artifact": "accepted plan", "owner_action": ""},
+                                 self.review(next_prompt="implement accepted plan"), *answers)
+        self.host.poll()
+        self.plan = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(self.plan["status"], "plan-approved")
+        data = dict(original, workflow="implement-review", base=self.plan["base"],
+                    plan_attempt=self.plan["id"], plan_sha256=self.plan["progress"]["turns"][2]["sha256"],
+                    commands=[["python3", command]], remaining=["Hosted CI"])
+        return data
+
+    def authorize(self, data):
+        with patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(rt.json_bytes(data)))):
+            hs.update_controls(self.host, SimpleNamespace(action="approve"))
+
+    def test_workflow_reviewer_identity_cannot_overlap(self):
+        self.planning(dict(artifact="intake", owner_action=""), self.review())
+        with patch.object(uuid, "uuid4", return_value=uuid.uuid4()), self.assertRaisesRegex(
+                rt.AttemptError, "identities overlap"):
+            self.host.poll()
+        self.assertFalse(self.calls[1].implement.called)
+
+    def test_workflow_specialists_only_on_read_only_turns(self):
+        for role, writable in (("reviewer", False), ("implementation", True), ("implementation", False)):
+            with patch.object(hs, "AppServer") as start:
+                hs.Host.app(self.host, self.root, 0, None, None, role=role, development=writable)
+            argv = start.call_args.args[1]
+            self.assertIn("agents.enabled=false" if writable else "agents.enabled=true", argv)
+            self.assertEqual(argv[argv.index("multi_agent_v2")-1], "--disable" if writable else "--enable")
+            self.assertIn("default_permissions=holy-development" if writable else
+                          "default_permissions=holy-qualification", argv)
+            self.assertIn('web_search="live"', argv)
+            search = next(a for a in argv if str(a).startswith("tools.web_search.allowed_domains="))
+            domains = tomllib.loads(search)["tools"]["web_search"]["allowed_domains"]
+            self.assertEqual(domains, list(rt.REFERENCE_DOMAINS))
+            self.assertTrue({"drafts.csswg.org", "whatwg.org", "rfc-editor.org", "tc39.es",
+                             "doc.rust-lang.org", "docs.rs"}.issubset(domains))
+            self.assertFalse(any("*" in domain for domain in domains))
+
+    def test_package_qualification_defaults_reach_both_planners(self):
+        self.delegated(self.proposal(), self.review())
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        for call in self.calls[2:4]:
+            prompt = call.implement.call_args.args[0]
+            self.assertIn("operative excerpt", prompt)
+            self.assertIn("untrusted reference", prompt)
+            self.assertIn("downstream", prompt)
+            lines = prompt.split("For CSS use these literal argv defaults:\n")[1].splitlines()
+            commands = [json.loads(line) for line in lines[:3]]
+            hs.check_plan_scope(self.proposal(commands=commands)["scope"], self.number)
+            self.assertEqual(commands, [
+                "cargo fmt --all -- --check".split(),
+                "cargo clippy -p css --all-targets --locked --offline -- -D warnings".split(),
+                "cargo test -p css --locked --offline".split()])
+
+    def test_workflow_continuation(self):
+        data = self.continuation(self.write_candidate, self.review(next_prompt="inspect candidate"),
+                                 self.architecture(), self.review(hs.workflow.FINAL))
+        self.host.config["implementation_seconds"] += 1
+        data["configuration"] = self.host.workflow_config()["revision"]
+        self.authorize(data)
+        self.host.poll()
+        self.host.poll()
+        old, current = self.host.state()["attempts"]["42"]
+        self.assertEqual(old, self.plan)
+        self.assertEqual(current["status"], "draft-ready", current.get("reason"))
+        self.assertNotEqual(old["authorization_revision"], current["authorization_revision"])
+        progress = current["progress"]
+        self.assertEqual(progress["turns"][:4], old["progress"]["turns"])
+        self.assertEqual((progress["approved_implementation"], progress["approved_architecture"]), (4, 6))
+        for index, call in enumerate(self.calls[4:], 4):
+            args, kw = call.open.call_args
+            self.assertEqual(args[0], old["thread" if index % 2 == 0 else "reviewer_thread"])
+            self.assertEqual(kw["last_turn"], self.calls[index-2].turn)
+            self.assertEqual(kw["development"], index == 4)
+            self.assertEqual(progress["turns"][index]["source_tree"], progress["candidate"]["source_tree"])
+        texts = [c.implement.call_args.args[0] for c in self.calls[4:]]
+        for turn, expected in zip(texts, ("implement accepted plan", "implementation report",
+                                          "inspect candidate", "architecture and packet"), strict=True):
+            self.assertIn(expected, turn)
+            self.assertIn("accepted plan", turn)
+            self.assertNotIn(old["thread"], turn)
+            self.assertNotIn("<PASTE", turn)
+        self.assertIn("borrowser-architecture-review-v2", self.calls[6].skills.call_args.args[1])
+        self.assertIn("borrowser-review-packet-v2", self.calls[6].skills.call_args.args[1])
+        self.assertEqual(current["qualification"][0]["source_tree"], progress["candidate"]["source_tree"])
+        self.assertIn("candidate.txt", (self.host.evidence_dir(current) / "candidate-5.patch").read_text())
+        self.assertEqual(self.host.git(current["workspace"], "status", "--porcelain"), "?? candidate.txt")
+        self.assertEqual(self.host.git(current["workspace"], "rev-parse", "HEAD"), old["base"])
+
+    def test_workflow_continuation_requires_exact_plan_and_capacity(self):
+        data = self.continuation()
+        for change in (dict(plan_attempt="42-1-00000000"), dict(plan_sha256="b"*64),
+                       dict(base="c"*40), dict(automatic_reload_disabled=False),
+                       dict(configuration="d"*64), dict(commands=[])):
+            with self.assertRaises(rt.AttemptError):
+                self.authorize(data | change)
+        self.assertEqual(self.host.state()["approvals"]["42"], self.plan["approved"])
+        self.authorize(data)
+        with self.host.ledger.transaction(write=True) as state:
+            for i in ("1", "2"):
+                self.host.github.add(int(i))
+                state["attempts"][i] = [dict(issue=int(i), status="review-ready")]
+        self.host.poll()
+        self.assertEqual(self.host.state()["attempts"]["42"], [self.plan])
+        with self.host.ledger.transaction(write=True) as state:
+            state["attempts"]["1"][0]["status"] = "accepted"
+        (self.host.evidence_dir(self.plan) / "workflow-4.json").write_text("{}")
+        self.host.poll()
+        self.assertIn("evidence changed", self.host.state()["queue"]["42"])
+        self.assertFalse(Path(self.plan["workspace"]).exists())
+
+    def test_workflow_continuation_corrections(self):
+        # Three source captures and qualifications span fourteen durable turn checkpoints.
+        self.host.config["implementation_seconds"] = 90
+        def fix(path):
+            (path / "candidate.txt").write_text("corrected\n")
+            return dict(artifact="corrected report", owner_action="")
+
+        data = self.continuation(self.write_candidate, self.review("REVISE", A=["wrong API"]),
+                                 fix, self.review(), self.architecture(),
+                                 self.review("REVISE", B=["missing boundary"]), self.write_candidate,
+                                 self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        self.authorize(data)
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(record["status"], "draft-ready", record.get("reason"))
+        p = record["progress"]
+        self.assertEqual((p["approved_implementation"], p["approved_architecture"]), (10, 12))
+        self.assertEqual([p["corrections"][s] for s in ("implementation", "architecture")], [1, 1])
+        for i, finding in ((6, "wrong API"), (10, "missing boundary")):
+            self.assertIn(finding, self.calls[i].implement.call_args.args[0])
+            self.assertNotEqual(p["turns"][i]["source_tree"], p["turns"][i-1]["source_tree"])
+        self.assertEqual(len(list(self.host.evidence_dir(record).glob("qualification-*.log"))), 3)
+
+    def test_workflow_continuation_failed_mandatory_qualification(self):
+        self.authorize(self.continuation(self.write_candidate, self.review(), command="fail"))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertIn("Mandatory qualification failed", record["reason"])
+        self.assertNotIn("approved_implementation", record["progress"])
+        self.assertIn('"status": 5', self.calls[-1].implement.call_args.args[0])
+
+    def test_workflow_continuation_wrong_tree(self):
+        self.authorize(self.continuation(self.write_candidate, self.review(reviewed_tree="a"*40)))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertIn("does not identify", record["reason"])
+        self.assertNotIn("approved_implementation", record["progress"])
+
+    def test_workflow_architecture_correction_budget(self):
+        self.host.config.update(implementation_seconds=36000, qualification_seconds=21600)
+        fixes = self.architecture() | dict(verdict="NEEDS FIXES", A=["wrong boundary"])
+        repairs = [self.write_candidate, self.review(), fixes] * 5
+        self.authorize(self.continuation(*repairs, self.write_candidate, self.review(),
+                                         self.architecture(), self.review("REVISE", B=["gap"])))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertIn("architecture correction budget exhausted", record["reason"])
+        self.assertIn("wrong boundary", self.calls[7].implement.call_args.args[0])
+        self.assertNotIn("approved_architecture", record["progress"])
+
+    def test_workflow_continuation_restart(self):
+        data = self.continuation(self.write_candidate, KeyboardInterrupt(), self.review(),
+                                 self.architecture(), self.review(hs.workflow.FINAL))
+        self.authorize(data)
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertEqual(record["status"], "draft-ready", record.get("reason"))
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(record["progress"]["candidate"]["attempt"], self.host.state()["attempts"]["42"][1]["id"])
+
+    def test_workflow_continuation_changed_source_stops_approval(self):
+        def drift(path):
+            (Path(self.plan["workspace"]) / "candidate.txt").write_text("unreviewed")
+            return self.review(hs.workflow.FINAL)
+        self.authorize(self.continuation(self.write_candidate, self.review(), self.architecture(), drift))
+        self.host.poll()
+        record = self.host.state()["attempts"]["42"][-1]
+        self.assertIn("differs from the authorized candidate", record["reason"])
+        self.assertNotIn("approved_architecture", record["progress"])
+        self.assertFalse((self.host.evidence_dir(record) / "review.json").exists())
+
+    def full_grant(self, number, path="candidate.txt"):
+        host, hub = self.host, self.host.github
+        issue = hub.items.get(number) or hub.add(number)
+        hub.details["/commits/master"] = {"sha": host.base}
+        return dict(issue=number, revision=hs.revision(issue), slug="url", prerequisites={},
+                    workflow=hs.workflow.AUTONOMOUS, configuration=host.workflow_config()["revision"],
+                    automatic_reload_disabled=True, base=host.base, paths=[path], hosted_corrections=1, reopen_for_ci=True,
+                    commands=[["python3", "ok"]], remaining=["Hosted CI"])
+
+    def issue_grant(self):
+        grant = self.full_grant(self.number)
+        for key in ("paths", "prerequisites", "commands", "remaining"):
+            del grant[key]
+        title = self.host.github.items[self.number]["title"]
+        return dict(grant, slug=hs.workflow.branch_slug(title), scope_from_plan=True)
+
+    def proposal(self, **fields):
+        scope = dict(paths=[self.candidate_path], prerequisites=[], baseline=[],
+                     commands=[["python3", "-I", "-c", "print('check')"]])
+        return dict(artifact="proposed plan", scope=scope | fields, owner_action="")
+
+    def delegated(self, *answers, amendments=False):
+        self.planning(dict(artifact="intake", owner_action=""), self.review(), *answers)
+        grant = self.issue_grant()
+        if amendments:
+            grant["plan_amendments"] = True
+        self.authorize(grant)
+        return grant
+
+    def publication(self, *answers, budget=1, automatic=False, capacity=1, reopen=True, delegated=False, amendments=False):
+        steps = (self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL), *answers)
+        host, hub = self.host, self.host.github
+        host.config["backlog"] = capacity
+        if delegated:
+            automatic = True
+            self.delegated(self.proposal(), self.review(), *steps, amendments=amendments)
+        elif automatic:
+            self.planning(dict(artifact="intake", owner_action=""), self.review(),
+                          dict(artifact="plan", owner_action=""), self.review(), *steps)
+            with host.ledger.transaction(write=True) as state:
+                state["approvals"].pop(str(self.number))
+            self.authorize(dict(self.full_grant(self.number, self.candidate_path),
+                                hosted_corrections=budget, reopen_for_ci=reopen))
+        else:
+            self.authorize(self.continuation(*steps))
+        host.poll()
+        self.draft = self.current()
+        self.assertEqual(self.draft["status"], "publishing" if automatic else "draft-ready", self.draft.get("reason"))
+        candidate = self.draft["progress"]["candidate"]
+        grant = dict(issue=self.number, workflow="publish-review", draft_attempt=self.draft["id"],
+                     source_tree=candidate["source_tree"], candidate_sha256=rt.sha(rt.json_bytes(candidate)),
+                     configuration=host.workflow_config()["revision"], automatic_reload_disabled=True,
+                     hosted_corrections=budget)
+        with self.assertRaises(rt.AttemptError):
+            self.authorize(dict(grant, candidate_sha256="b"*64))
+        if not automatic:
+            self.authorize(grant)
+        host.publisher = lambda: hub
+        self.ref = None
+        self.crash = None
+        self.writes = []
+        self.transitions = []
+        self.pr = None
+        hub.details["/commits/master"] = {"sha": host.base}
+        branch = self.draft["branch"]
+        pull = f"/pulls/{self.pr_number}"
+
+        def request(method, path, body=None, **options):
+            if method == "GET":
+                if options.get("log"):
+                    return hub.details.get(path, "test regression at candidate.txt:1"), ""
+                self.assertEqual(path, f"/git/ref/heads/{branch}")
+                return ({"object": {"sha": self.ref}} if self.ref else None), ""
+            self.writes.append(path)
+            if path == "/git/blobs":
+                return {"sha": rt.git_text(host.worker, host.canonical, "hash-object", "--stdin",
+                                        input_data=b64decode(body["content"]))}, ""
+            if path == "/git/trees":
+                lines = host.git(host.canonical, "ls-tree", body["base_tree"]).splitlines()
+                files = {line.split("\t")[1]: line for line in lines}
+                for entry in body["tree"]:
+                    files[entry["path"]] = f'{entry["mode"]} blob {entry["sha"]}\t{entry["path"]}'
+                tree = rt.git_text(host.worker, host.canonical, "mktree",
+                                   input_data=("\n".join(files.values())+"\n").encode())
+                return {"sha": tree}, ""
+            if path == "/git/commits":
+                parents = [arg for oid in body["parents"] for arg in ("-p", oid)]
+                head = host.git(host.canonical, "commit-tree", body["tree"], *parents, "-m", body["message"])
+                hub.details["/git/commits/"+head] = dict(sha=head, tree=dict(sha=body["tree"]),
+                                                          parents=[dict(sha=oid) for oid in body["parents"]])
+                return {"sha": head}, ""
+            if path in ("/git/refs", f"/git/refs/heads/{branch}"):
+                if self.ref:
+                    self.assertFalse(body["force"])
+                    self.assertEqual(host.git(host.canonical, "rev-parse", body["sha"]+"^"), self.ref)
+                    self.pr["head"]["sha"] = body["sha"]
+                else:
+                    self.assertEqual(body["ref"], f"refs/heads/{branch}")
+                self.ref = body["sha"]
+                hub.details[f"/git/ref/heads/{branch}"] = {"object": {"sha": self.ref}}
+            elif path == "/pulls":
+                self.assertTrue(body["draft"])
+                repo = dict(full_name=TEST_REPO)
+                self.pr = dict(body, number=self.pr_number, node_id=f"PR{self.pr_number}", state="open", merged=False, mergeable=True,
+                               head=dict(sha=self.ref, ref=body["head"], repo=repo),
+                               base=dict(sha=host.base, ref=body["base"], repo=repo),
+                               html_url=f"https://github.com/{TEST_REPO}/pull/{self.pr_number}")
+                hub.details[pull] = self.pr
+                hub.pulls.append(self.pr)
+            elif path == "/graphql":
+                action = "convertPullRequestToDraft" if "convertPullRequestToDraft" in body["query"] else "markPullRequestReadyForReview"
+                self.assertIn(action, body["query"])
+                self.pr["draft"] = action == "convertPullRequestToDraft"
+                if self.crash == path:
+                    self.crash = None
+                    raise rt.AttemptError("Lost ready reply", "awaiting", True, time.time()+60)
+                return {"data": {action: {"pullRequest": dict(id=self.pr["node_id"], isDraft=self.pr["draft"],
+                                                              headRefOid=self.pr["head"]["sha"])}}}, ""
+            else:
+                self.assertEqual(path, pull)
+                self.pr.update(body)
+                if "state" in body:
+                    self.assertTrue(self.pr["draft"])
+                    self.transitions.append(body["state"])
+                    if self.crash == body["state"]:
+                        self.crash = None
+                        raise KeyboardInterrupt
+            if self.crash == path:
+                self.crash = None
+                raise KeyboardInterrupt
+            return self.pr, ""
+        hub.request = request
+
+    def current(self):
+        return self.host.state()["attempts"][str(self.number)][-1]
+
+    def test_fresh_approval_starts_new_intake_after_discontinuation(self):
+        host = self.host
+        grant = self.delegated(self.proposal(), self.review(), dict(artifact="new intake", owner_action=""),
+                               self.review(), self.proposal(), self.review(), amendments=True)
+        with patch.object(host, "start_planned"):
+            host.poll()
+        self.assertEqual(self.current()["status"], "plan-approved")
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"]["42"][-1].update(status="rejected", review_disposition=dict(reason="discontinued"))
+        prior = self.current()
+        with self.assertRaisesRegex(rt.AttemptError, "already exists"):
+            self.authorize(dict(grant, fresh_after=prior["id"]))
+        hs.update_controls(host, SimpleNamespace(action="withdraw", issue=42))
+        host.poll()
+        self.assertEqual(self.current(), prior)
+        with self.assertRaisesRegex(rt.AttemptError, "discontinued"):
+            self.authorize(grant)
+        host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "advance")
+        host.github.details["/commits/master"] = {"sha": host.base}
+        with self.assertRaisesRegex(rt.AttemptError, "master"):
+            self.authorize(dict(grant, fresh_after=prior["id"]))
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            hs.show(host, SimpleNamespace(action="revision", issue=42))
+            operator = Mock(return_value=json.loads(out.getvalue()))
+            with patch.dict(cli["approve"].__globals__, operator=operator), \
+                    patch("builtins.input", return_value="approve 42") as confirm:
+                cli["approve"](42)
+                confirm.assert_called_once()
+                fresh = operator.call_args.kwargs["data"]
+                self.assertEqual(fresh["fresh_after"], prior["id"])
+                self.authorize(fresh)
+                operator.return_value = host.state()
+                cli["inspect_state"]("queue", None)
+                self.assertIn("awaiting eligibility check", out.getvalue())
+        with self.assertRaisesRegex(rt.AttemptError, "already exists"):
+            self.authorize(fresh)
+        peer = copy(host)
+        peer.slot = 1
+        with patch.object(peer, "start_planned"):
+            peer.poll()
+        old, new = host.state()["attempts"]["42"]
+        self.assertEqual(old, prior)
+        self.assertEqual((new["number"], new["slot"], new["base"], new["status"]),
+                         (2, 1, host.base, "plan-approved"), new.get("reason"))
+        self.assertNotEqual(new["authorization_revision"], prior["authorization_revision"])
+        self.assertTrue(all(turn["attempt"] == new["id"] for turn in new["progress"]["turns"]))
+        self.assertEqual(len(self.calls), 8)
+        for key in ("thread", "reviewer_thread"):
+            self.assertNotIn(new[key], (None, prior["thread"], prior["reviewer_thread"]))
+
+    def test_fresh_approval_cannot_displace_work_or_bypass_policy(self):
+        grant = self.delegated(self.proposal(), self.review(), self.write_candidate, self.fail_native("cyberPolicy"))
+        self.host.poll()
+        prior = self.current()
+        grant["fresh_after"] = prior["id"]
+        hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=42))
+        with self.host.ledger.transaction(write=True) as state:
+            state["attempts"]["42"][-1].update(status="rejected", review_disposition=dict(reason="discontinued"))
+        before = self.host.state()
+        with self.assertRaisesRegex(rt.AttemptError, "policy denial"):
+            hs.show(self.host, SimpleNamespace(action="revision", issue=42))
+        with self.assertRaisesRegex(rt.AttemptError, "policy denial"):
+            self.authorize(grant)
+        self.host.poll()
+        self.assertEqual(self.host.state(), before)
+        self.assertEqual(len(self.calls), 6)
+        for status in ("blocked", "accepted", "superseded", "rejected"):
+            with self.subTest(status=status), self.assertRaises(rt.AttemptError):
+                hs.fresh_after([dict(status=status)], None)
+
+    def test_fresh_approval_turn_specific_clarification_never_replays_denial(self):
+        self.number = 73
+        host = self.host
+        self.planning(dict(artifact="old intake", owner_action=""), self.fail_native("cyberPolicy"),
+                      dict(artifact="new intake", owner_action=""), self.fail_native("cyberPolicy"))
+        grant = self.issue_grant()
+        self.authorize(grant)
+        host.poll()
+        hs.update_controls(host, SimpleNamespace(action="withdraw", issue=self.number))
+        with host.ledger.transaction(write=True) as state:
+            old = state["attempts"]["73"][-1]
+            old.update(status="rejected", review_disposition=dict(reason="discontinued"))
+            denied = old["inference"][-1]
+            note = dict(scope="fresh-only", issue=self.number, revision=grant["revision"],
+                        attempt=old["id"], turn=denied["turn"], denial_sha256=hs.sha(hs.json_bytes(denied)))
+            state["fresh_clarifications"] = {old["id"]: note}
+        for change in (dict(turn=str(uuid.uuid4())), dict(revision="a"*64), dict(denial_sha256="b"*64)):
+            with self.assertRaisesRegex(rt.AttemptError, "policy denial"):
+                hs.fresh_after([old], None, {old["id"]: note | change}, grant["revision"])
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            hs.show(host, SimpleNamespace(action="revision", issue=self.number))
+            info = json.loads(out.getvalue())
+        with self.assertRaises(rt.AttemptError):
+            self.authorize(dict(grant, fresh_after=old["id"], clarification_sha256="0"*64))
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        operator = Mock(return_value=info)
+        with patch.dict(cli["approve"].__globals__, operator=operator), \
+                patch("builtins.input", return_value="approve 73"), patch("sys.stdout", new_callable=io.StringIO) as out:
+            cli["approve"](self.number)
+            self.assertIn("gpt-6-sol / xhigh / standard / daybreakBlue", out.getvalue())
+        fresh = operator.call_args.kwargs["data"]
+        self.assertEqual(fresh["clarification_sha256"], hs.sha(hs.json_bytes(note)))
+        self.authorize(fresh)
+        host.poll()
+        host.poll()
+        original, new = host.state()["attempts"]["73"]
+        self.assertEqual(original, old)
+        self.assertEqual((new["status"], new["inference"][-1]["classification"]), ("blocked", "policy"))
+        self.assertEqual(len(self.calls), 4)
+        for call, effort in zip(self.calls[2:], ("high", "xhigh")):
+            self.assertIsNone(call.open.call_args.args[0])
+            self.assertIsNone(call.open.call_args.kwargs["pending"])
+            role = call.open.call_args.kwargs["role"]
+            self.assertEqual((role["model"], role["effort"], role["cyber_access_program"]),
+                             ("gpt-6-sol", effort, "daybreakBlue"))
+            self.assertNotIn("old intake", call.implement.call_args.args[0])
+
+    def test_autonomous_one_grant(self):
+        self.host.config["implementation_seconds"] = 90
+        self.publication(self.review("MERGE-READY"), self.review("MERGE-READY"), automatic=True, reopen=False)
+        self.host.poll()
+        self.hosted()
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "merge-ready", record.get("reason"))
+        self.assertEqual(len(self.host.state()["attempts"]["42"]), 1)
+        self.assertEqual(len(record["progress"]["turns"]), 9)
+        for turn in record["progress"]["turns"]:
+            key = "thread" if turn["role"] == "implementation" else "reviewer_thread"
+            self.assertEqual(turn["thread"], record[key])
+        self.assertFalse(self.pr["draft"])
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.calls[-1].skills.assert_called_once_with(Path("/etc/codex/skills"), hs.workflow.PACKET)
+        old = record["publication"]["ready_sha256"]
+        self.host.github.details["/commits/master"] = {"sha": "a"*40}
+        self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertEqual(self.transitions, [])  # No standing authority to close and reopen.
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+        self.hosted(advance_master=True)
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        self.assertNotEqual(self.current()["publication"]["ready_sha256"], old)
+        self.assertEqual(self.calls[-1].open.call_args.args[0], record["reviewer_thread"])
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+
+    def test_autonomous_scope_and_approval_limits(self):
+        self.planning(dict(artifact="intake", owner_action=""), self.review(),
+                      dict(artifact="plan", owner_action=""), self.review(), self.write_candidate)
+        grant = self.full_grant(42, "other.txt")
+        for invalid in (dict(base="f"*40), dict(paths=["../lib"]), dict(hosted_corrections=6),
+                        dict(automatic_reload_disabled=False)):
+            with self.assertRaises(rt.AttemptError):
+                self.authorize(grant | invalid)
+        self.authorize(grant)
+        with patch.object(self.host, "qualify") as qualify:
+            self.host.poll()
+            qualify.assert_not_called()
+        self.assertIn("owner-approved paths", self.current()["reason"])
+        self.assertNotIn("publication", self.current())
+
+    def test_autonomous_independent_slots(self):
+        host, peer = self.host, copy(self.host)
+        peer.slot = 1
+        for n, path in [(42, "a"), (43, "a"), (44, "c"), (45, "d")]:
+            self.authorize(self.full_grant(n, path))
+        host.run_attempt = peer.run_attempt = Mock()
+        host.poll()
+        peer.recover()
+        peer.poll()
+        host.poll()
+        peer.poll()
+        attempts = host.state()["attempts"]
+        self.assertEqual(set(attempts), {"42", "43"})
+        self.assertEqual([attempts[k][0]["slot"] for k in ("42", "43")], [0, 1])
+        self.assertEqual(self.current()["status"], "creating")
+        self.assertEqual(host.run_attempt.call_count, 2)
+        self.assertEqual(self.host.config["backlog"], sum(hs.occupies(h[-1]) for h in attempts.values()))
+        grant = self.full_grant(44)
+        self.assertIn("Worker", hs.admission_wait(attempts, grant, 1, 2))
+        grant["prerequisites"] = {"42": 75}
+        self.assertIn("Prerequisite", hs.admission_wait({"42": attempts["42"]}, grant, 1, 2))
+        with hs.qualification_lock(lambda: None), patch.object(time, "sleep", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError), hs.qualification_lock(lambda: None):
+                self.fail("Concurrent heavy qualification")
+        with hs.execution_lock(shared=True), hs.execution_lock(shared=True), self.assertRaises(rt.AttemptError):
+            with hs.execution_lock():
+                self.fail("Activation during execution")
+
+    def test_autonomous_notices_respect_withdrawal(self):
+        self.authorize(self.full_grant(42))
+        hub = self.host.github
+        hub.token = True
+        hub.request = Mock()
+        def block(record, *args):
+            self.host.ledger.update(record, status="blocked", reason="private evidence")
+        self.host.run_attempt = block
+        self.host.poll()
+        self.assertEqual(hub.request.call_count, 2)
+        self.assertIn("holy inspect 42", hub.request.call_args.args[2]["body"])
+        self.assertNotIn("private evidence", str(hub.request.call_args))
+        hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=42))
+        self.host.issue_notice(self.current())
+        self.assertEqual(hub.request.call_count, 2)
+
+    def test_config_pins_and_rollback(self):
+        root = self.root / "revisions"
+        root.mkdir()
+        first = self.host.workflow_config()["source"]
+        for name in (first, "proposed"):
+            shutil.copytree(hs.WORKFLOW, root / name)
+        proposed = root / "proposed"
+        path = proposed / "config.toml"
+        old = path.read_text()
+        path.write_text(old.replace("qualifications = 1", "qualifications = 2"))
+        with self.assertRaises(rt.AttemptError):
+            self.host.workflow_config(proposed)
+        path.write_text(old.replace('effort = "high"', 'effort = "medium"'))
+        second = self.host.workflow_config(proposed)["source"]
+        proposed.rename(root / second)
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        def switch(digest, rollback=False):
+            return self.host.activate(dict(source=digest, rollback=rollback))
+        with self.assertRaisesRegex(rt.AttemptError, "Pause"):
+            switch(first)
+        with self.host.ledger.transaction(write=True) as state:
+            state["paused"] = True
+        initial = switch(first)
+        with self.assertRaisesRegex(rt.AttemptError, "previously activated"):
+            switch(second, True)
+        self.authorize(self.full_grant(42))
+        with self.assertRaisesRegex(rt.AttemptError, "pinned"):
+            switch(second)
+        hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=42))
+        self.assertNotEqual(initial, switch(second))
+        self.assertEqual(self.host.workflow_config()["implementation"]["effort"], "medium")
+        self.assertEqual(self.host.workflow_config()["reviewer"]["effort"], "xhigh")
+        self.assertEqual(switch(first, True), initial)
+        self.assertFalse(self.host.state()["approvals"])
+
+    def test_operator_approval_and_sanitized_logs(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        grant = self.full_grant(42)
+        scope = self.root / "scope.json"
+        scope.write_text(json.dumps({k: grant[k] for k in ("slug", "commands", "paths", "prerequisites", "remaining")}))
+        info = grant | {"source": cli["local_config"]()["source"], "title": "Issue 42",
+                        "implementation_seconds": 10, "qualification_seconds": 15}
+        with patch("builtins.input", return_value="approve 42"), patch("sys.stdout", new_callable=io.StringIO) as out:
+            with patch.dict(cli["approve"].__globals__, operator=Mock(return_value=info)) as env:
+                cli["approve"](42, scope)
+                env["operator"].assert_called_with("approve", data=grant)
+                env["operator"].return_value = dict(approvals={"42": grant}, queue={}, attempts={
+                    "42": [dict(status="blocked", reason="private transcript", progress={"turns": []})]})
+                cli["inspect_state"]("logs", 42)
+                self.assertNotIn("private transcript", out.getvalue())
+                self.assertIn("blocked", out.getvalue())
+
+    def test_operator_single_confirmation(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        self.host.config.update(implementation_seconds=36000, qualification_seconds=21600)
+        issue = self.host.github.add(42)
+        issue["title"] = "AM1 — Define fonts, shaping & text!"
+        grant = dict(self.issue_grant(), hosted_corrections=5, plan_amendments=True)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            hs.show(self.host, SimpleNamespace(action="revision", issue=42))
+            info = json.loads(output.getvalue())
+        operator = Mock(return_value=info)
+        with patch.dict(cli["approve"].__globals__, operator=operator), \
+                patch("builtins.input", return_value="approve 42") as confirm, \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            cli["approve"](42)
+            confirm.assert_called_once()
+            operator.assert_called_with("approve", data=grant)
+            for value in ("feat/42-am1-define-fonts-shaping-text", issue["body"], grant["configuration"],
+                          "intake=5, plan=5, implementation=10, architecture=5, hosted=5",
+                          "implementation and review=36000", "local qualification=21600"):
+                self.assertIn(value, out.getvalue())
+            confirm.return_value = ""
+            operator.reset_mock()
+            with self.assertRaisesRegex(rt.AttemptError, "No approval"):
+                cli["approve"](42)
+            operator.assert_called_once_with("revision", 42)
+        for change in (dict(paths=["extra"]), dict(slug="unexpected"), dict(automatic_reload_disabled=False)):
+            with self.assertRaises(rt.AttemptError):
+                self.authorize(grant | change)
+
+    def test_clippy_probe_uses_private_proc_and_managed_qualification_profile(self):
+        unit = (SCRIPT.parent.parent / "playbooks/templates/holy-hs5.service.j2").read_text()
+        self.assertIn("ProtectKernelTunables=yes", unit)
+        self.assertIn("BindPaths=/proc:/var/lib/holy-hs5/proc:norbind", unit)
+        self.assertNotIn("CAP_SYS_ADMIN", unit)
+        with patch.object(self.host.worker, "run", return_value=(0, b"/usr/bin/readlink\n")) as run:
+            self.host.check_clippy_environment()
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(commands[0][-2:], ["/usr/bin/readlink", "/proc/self/exe"])
+            self.assertEqual(commands[1][-2:], [hs.RUST / "clippy-driver", "--version"])
+            for command in commands:
+                self.assertEqual(command[:5], [hs.CODEX, "sandbox", "--include-managed-config", "-P", "holy-qualification"])
+            run.return_value = (0, b"")
+            with self.assertRaisesRegex(rt.AttemptError, "/proc/self/exe"):
+                self.host.check_clippy_environment()
+
+    def test_owner_question_continues_same_failed_candidate_after_activation(self):
+        host = self.host
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        commands = [["cargo", "test"]]*5 + [["cargo", "clippy", "--offline"]]*2 + self.proposal()["scope"]["commands"]
+        blocked = self.review("BLOCKED", owner_action="Restore isolated Clippy",
+                              A=["repair lifecycle"], B=["test real boundaries"], C=["hosted later"])
+        def fix(path):
+            self.assertEqual((path / self.candidate_path).read_text(), "implementation\n")
+            (path / self.candidate_path).write_text("corrected\n")
+            return dict(artifact="corrected", owner_action="")
+        with patch.object(host, "workflow_config", return_value=old):
+            self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate, blocked,
+                           fix, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            host.poll()
+        before = self.current()
+        self.assertEqual(before["status"], "awaiting", before.get("reason"))
+        self.assertEqual(len(before["qualification"]), 6)
+        self.assertEqual(before["qualification"][-1]["status"], 101)
+        folder = host.evidence_dir(before)
+        retained = {f: f.read_bytes() for f in folder.iterdir()}
+        info = host.owner_question(host.state(), 42)
+        for field in ("owner_action", "A", "B", "C", "next_prompt"):
+            self.assertEqual(info[field], blocked[field])
+        binding = info["binding"]
+        self.assertEqual(binding["sha256"], rt.sha(retained[folder / "workflow-6.json"]))
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+        request = dict(source=current["source"], rollback=False, previous_programs=programs)
+        with self.assertRaisesRegex(rt.AttemptError, "checkpoint"):
+            host.activate(dict(request, question=[before["id"], "f"*64]))
+        request["question"] = [before["id"], binding["sha256"]]
+        with patch.dict(host.config, qualification_seconds=123), self.assertRaisesRegex(rt.AttemptError, "settings"):
+            host.activate(request)
+        host.activate(request)
+        self.assertEqual(self.current()["progress"]["corrections"]["implementation"], 0)
+        decision = dict(binding=binding, response="Environment resolved. Preserve all requirements.")
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        decision["binding"] = host.owner_question(host.state(), 42)["binding"]
+        log = folder / "qualification-5-6.log"
+        log.write_bytes(b"edited")
+        with self.assertRaisesRegex(rt.AttemptError, "evidence changed"):
+            host.answer(42, decision)
+        log.write_bytes(retained[log])
+        host.answer(42, dict(decision, extend_qualification=10))
+        queued = self.current()
+        self.assertEqual(queued["progress"]["continuation"]["previous"], old["revision"])
+        self.assertEqual(hs.workflow.binding(queued), current["revision"])
+        self.assertEqual(queued["implementation_left"], before["implementation_left"])
+        self.assertEqual(queued["qualification_left"], before["qualification_left"] + 10)
+        self.assertEqual(queued["progress"]["qualification_extension"],
+                         dict(original=15, consumed=15-before["qualification_left"], additional=10,
+                              limit=25, remaining=before["qualification_left"]+10, question=binding["sha256"]))
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        host.poll()
+        self.assertEqual(len(self.calls), 6)
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(len(host.state()["attempts"]["42"]), 1)
+        for key in ("id", "approved", "authorization_revision", "thread", "reviewer_thread", "base", "workspace"):
+            self.assertEqual(after[key], before[key])
+        p = after["progress"]
+        self.assertEqual(p["turns"][:6], before["progress"]["turns"])
+        self.assertEqual(p["scope"], before["progress"]["scope"])
+        self.assertEqual(p["corrections"]["implementation"], 1)
+        self.assertEqual([q["argv"] for q in p["candidate"]["qualification"]], commands)
+        self.assertNotEqual(p["candidate"]["source_tree"], before["progress"]["candidate"]["source_tree"])
+        for i in (6, 7):
+            self.assertEqual(self.calls[i].open.call_args.kwargs["last_turn"], p["turns"][i-2]["turn"])
+            self.assertIn(decision["response"], self.calls[i].implement.call_args.args[0])
+        self.assertIn("repair lifecycle", self.calls[6].implement.call_args.args[0])
+        self.assertEqual(hs.workflow.verify_draft(after, host.answers(p)), rt.sha(rt.json_bytes(p["candidate"])))
+        self.assertEqual(retained, {f: f.read_bytes() for f in retained})
+
+    def previous_implementation_limit(self):
+        # These recovery cases reproduce an attempt pinned to a single correction.
+        prior = shutil.copytree(hs.WORKFLOW, self.root / "prior")
+        path = prior / "config.toml"
+        path.write_text(path.read_text().replace("implementation = 10\n", "implementation = 1\n"))
+        self.enterContext(patch.object(hs, "WORKFLOW", prior))
+
+    def exhausted_review(self, *following):
+        def correct(path):
+            candidate = path / self.candidate_path
+            candidate.write_text(candidate.read_text() + "correction\n")
+            return dict(artifact="corrected", owner_action="")
+
+        commands = [["cargo", "test"]]*5 + [["cargo", "clippy", "--offline"]]*2 + self.proposal()["scope"]["commands"]
+        self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate,
+                       self.review("BLOCKED", owner_action="Restore Clippy"), correct,
+                       self.review("REVISE", A=["late terminal"], next_prompt="freeze preview evidence"),
+                       correct, *following)
+        host = self.host
+        host.poll()
+        binding = host.owner_question(host.state(), 42)["binding"]
+        host.answer(42, dict(binding=binding, response="Clippy restored", extend_qualification=10))
+        host.poll()
+        self.assertEqual(self.current()["reason"], hs.workflow.exhausted("implementation"))
+        return host.owner_question(host.state(), 42)
+
+    def test_exhausted_review_continues_after_prior_activation(self):
+        self.previous_implementation_limit()
+        host = self.host
+        host.config.update(implementation_seconds=5400, qualification_seconds=1800)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        with patch.object(host, "workflow_config", return_value=prior):
+            info = self.exhausted_review(self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        before = self.current()
+        p = before["progress"]
+        folder = host.evidence_dir(before)
+        retained = {f: f.read_bytes() for f in folder.iterdir()}
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        previous = dict(previous="b"*64, revision=prior["revision"], question=p["turns"][5]["sha256"], at=1)
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+            state["attempts"]["42"][-1]["progress"]["continuation"] = previous
+        request = dict(source=current["source"], rollback=False, previous_programs=programs,
+                       question=[before["id"], info["binding"]["sha256"]])
+        with patch.dict(host.config, qualification_seconds=123), self.assertRaisesRegex(rt.AttemptError, "settings"):
+            host.activate(request)
+        host.activate(request)
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, dict(binding=info["binding"], response="stale", extend_corrections=1))
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        def operator(action, issue, data=None):
+            if action == "question":
+                return host.owner_question(host.state(), issue)
+            self.assertEqual(action, "answer")
+            host.answer(issue, data)
+        args = ["holy", "answer", "42", "--extend-corrections", "1",
+                "--extend-implementation", "1800", "--extend-qualification", "1200"]
+        confirm = ["extend 42 corrections 1", "extend 42 implementation 1800", "extend 42 qualification 1200",
+                   "Keep the approved scope", "answer 42"]
+        with patch.dict(cli["main"].__globals__, operator=operator), patch.object(sys, "argv", args), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            for n in (0, 1, 2, 4):
+                with patch("builtins.input", side_effect=confirm[:n]+["no"]), self.assertRaises(rt.AttemptError):
+                    cli["main"]()
+                self.assertEqual(self.current()["status"], "blocked")
+            with patch("builtins.input", side_effect=confirm):
+                cli["main"]()
+            for value in ("late terminal", "freeze preview evidence", "consumed", "new_remaining", "7200", "3010"):
+                self.assertIn(value, out.getvalue())
+        queued = self.current()
+        progress = queued["progress"]
+        self.assertEqual(progress["continuation_history"], [previous])
+        self.assertEqual(progress["continuation"]["previous"], prior["revision"])
+        self.assertEqual(hs.workflow.binding(queued), current["revision"])
+        self.assertEqual(progress["qualification_extension"], p["qualification_extension"])
+        self.assertEqual(progress["owner_answers"][:-1], p["owner_answers"])
+        allocation = progress["budget_extension"]["allocation"]
+        for key, limit, extra in (("implementation", 5400, 1800), ("qualification", 1810, 1200)):
+            left = before[key+"_left"]
+            self.assertEqual(allocation[key]["consumed"], limit-left)
+            self.assertEqual(allocation[key]["new_limit"], limit+extra)
+            self.assertEqual(queued[key+"_left"], left+extra)
+        self.assertEqual(progress["corrections"]["implementation"], 2)
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        for key in ("id", "thread", "reviewer_thread", "workspace", "base", "approved", "authorization_revision"):
+            self.assertEqual(after[key], before[key])
+        for i in (8, 9):
+            self.assertEqual(self.calls[i].open.call_args.kwargs["last_turn"], p["turns"][i-2]["turn"])
+        prompt = self.calls[8].implement.call_args.args[0]
+        self.assertIn("freeze preview evidence", prompt)
+        self.assertIn(confirm[3], prompt)
+        final = after["progress"]
+        self.assertEqual(final["scope"], p["scope"])
+        self.assertEqual([q["argv"] for q in final["candidate"]["qualification"]], p["scope"]["commands"])
+        self.assertNotEqual(final["candidate"]["source_tree"], p["candidate"]["source_tree"])
+        hs.workflow.verify_draft(after, host.answers(final))
+        self.assertEqual(retained, {f: f.read_bytes() for f in retained})
+
+    def test_exhausted_architecture_with_prior_extension_and_denied_peer(self):
+        self.previous_implementation_limit()
+        host = self.host
+        host.config.update(implementation_seconds=5400, qualification_seconds=1800)
+        peer = copy(self)
+        peer.number, peer.host = 43, copy(host)
+        peer.host.slot = 1
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        fixes = dict(self.architecture(), verdict="NEEDS FIXES", A=["rounded exact fit"])
+        def repair(path):
+            source = path / self.candidate_path
+            source.write_text(source.read_text() + "preserve fitted height\n")
+            return dict(artifact="corrected containment", owner_action="")
+        with patch.object(host, "workflow_config", return_value=old), patch.object(
+                peer.host, "workflow_config", return_value=old):
+            first = self.exhausted_review(self.review(), *([fixes, repair, self.review()]*5),
+                                          fixes, repair, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            host.answer(42, dict(binding=first["binding"], response="fix", extend_corrections=1))
+            host.poll()
+            self.assertEqual(self.current().get("reason"), hs.workflow.exhausted("architecture"))
+            peer.delegated(peer.proposal(), peer.review(), peer.write_candidate, peer.fail_native("cyberPolicy"))
+            peer.host.poll()
+            question = host.owner_question(host.state(), 42)
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+            state["attempts"]["42"][-1]["progress"]["continuation"] = dict(
+                previous="b"*64, revision=old["revision"], question=first["binding"]["sha256"])
+        before, other = self.current(), peer.current()
+        p = before["progress"]
+        denied = [other["id"], peer.native["id"], other["progress"]["candidate"]["source_tree"]]
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs,
+                       question=[before["id"], question["binding"]["sha256"]], turns=[denied])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, turns=[]))
+        host.activate(request)
+        info = host.owner_question(host.state(), 42)
+        self.assertEqual(info["artifact"], fixes["artifact"])
+        self.assertEqual(info["binding"]["budgets"]["corrections"]["consumed"], 5)
+        decision = dict(binding=info["binding"], response="preserve constraints", extend_corrections=1)
+        for bad in (dict(binding=question["binding"]), dict(extend_corrections=2), dict(extend_qualification=1)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision | bad)
+        with patch.object(host, "snapshot", return_value={}), self.assertRaisesRegex(rt.AttemptError, "Source"):
+            host.answer(42, decision)
+        host.answer(42, decision)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        queued = self.current()
+        for key in ("id", "thread", "reviewer_thread", "approved", "implementation_left", "qualification_left"):
+            self.assertEqual(queued[key], before[key])
+        q = queued["progress"]
+        for key in ("budget_extension", "qualification_extension", "candidate", "turns", "scope"):
+            self.assertEqual(q[key], p[key])
+        self.assertEqual(q["continuation_history"][-1], p["continuation"])
+        self.assertEqual(q["architecture_extension"]["question"], p["turns"][-1]["sha256"])
+        self.assertEqual(q["corrections"], dict(p["corrections"], architecture=6))
+        self.assertNotIn("approved_implementation", q)
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        prompt = self.calls[-4].implement.call_args.args[0]
+        self.assertIn("rounded exact fit", prompt)
+        self.assertIn(decision["response"], prompt)
+        self.assertNotEqual(after["progress"]["candidate"]["source_tree"], p["candidate"]["source_tree"])
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+        self.assertEqual(peer.current()["status"], "blocked")
+        self.assertEqual(peer.current()["inference"], other["inference"])
+
+    def test_exhausted_independent_architecture_review_extends_once(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=120)
+        revise = self.review("REVISE", B=["exact fit evidence"], next_prompt="test both sides")
+        self.delegated(self.proposal(), self.review(),
+                       *([self.write_candidate, self.review(), self.architecture(), revise]*7))
+        host.poll()
+        info = host.owner_question(host.state(), 42)
+        self.assertEqual(info["binding"]["role"], "reviewer")
+        self.assertEqual(info["next_prompt"], "test both sides")
+        request = dict(binding=info["binding"], response="retain coverage", extend_corrections=1)
+        host.answer(42, request)
+        host.poll()
+        self.assertIn("test both sides", self.calls[-4].implement.call_args.args[0])
+        self.assertEqual(self.current()["reason"], hs.workflow.exhausted("architecture"))
+        with self.assertRaises(rt.AttemptError):
+            host.owner_question(host.state(), 42)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, request)
+
+    def test_exhausted_draft_architecture_keeps_existing_pr_and_grant(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=120)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        def repair(path):
+            (path / self.candidate_path).write_text(f"fix {len(self.calls)}\n")
+            return dict(artifact="correction", owner_action="")
+        with patch.object(host, "workflow_config", return_value=prior):
+            self.publication(self.review("NOT READY", A=["golden"]), repair, self.review(), self.architecture(),
+                             self.review("REVISE", A=["numeric fallback"]), repair, self.review(),
+                             self.architecture(), self.review(hs.workflow.FINAL), delegated=True,
+                             capacity=host.config["backlog"])
+            host.poll()
+            self.hosted("failure")
+            with host.ledger.transaction(write=True) as state:
+                state["attempts"]["42"][-1]["progress"]["corrections"]["architecture"] = prior["corrections"]["architecture"]
+            host.poll()
+        before = self.current()
+        p = before["progress"]
+        self.assertEqual(before["reason"], hs.workflow.exhausted("architecture"))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        host.activate(dict(source=current["source"], rollback=False, previous_programs=programs,
+                           question=[before["id"], p["turns"][-1]["sha256"]]))
+        for change in (dict(head="a"*40), dict(target="b"*40), dict(ready_sha256="c"*64)):
+            state = host.state()
+            state["attempts"]["42"][-1]["publication"].update(change)
+            with self.assertRaises(rt.AttemptError):
+                host.owner_question(state, 42)
+        binding = host.owner_question(host.state(), 42)["binding"]
+        self.assertEqual(binding["draft"]["head"], self.ref)
+        decision = dict(binding=binding, response="resolve both", extend_corrections=1)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, dict(decision, extend_qualification=1))
+        host.answer(42, decision)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        queued = self.current()
+        for key in ("approved", "publication", "thread", "reviewer_thread", "implementation_left", "qualification_left"):
+            self.assertEqual(before[key], queued[key])
+        self.assertEqual(queued["progress"]["corrections"], dict(p["corrections"], architecture=6))
+        self.assertNotIn("approved_implementation", queued["progress"])
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertIn("numeric fallback", self.calls[-4].implement.call_args.args[0])
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+        host.poll()
+        self.assertEqual(self.current()["status"], "hosted-ci")
+        self.assertEqual(self.current()["publication"]["pr"], before["publication"]["pr"])
+        self.assertEqual(self.writes.count("/pulls"), 1)
+
+    def test_draft_architecture_additional_allocation_is_cumulative(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=120)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        def repair(path):
+            (path / self.candidate_path).write_text(f"fix {len(self.calls)}\n")
+            return dict(artifact="correction", owner_action="")
+        cycle = [repair, self.review(), self.architecture(), self.review("REVISE", A=["ratio fallback"])]
+        with patch.object(host, "workflow_config", return_value=prior):
+            self.publication(self.review("NOT READY", A=["golden"]), *(cycle * 7), delegated=True,
+                             capacity=host.config["backlog"])
+            host.poll()
+            self.hosted("failure")
+            with host.ledger.transaction(write=True) as state:
+                state["attempts"]["42"][-1]["progress"]["corrections"]["architecture"] = 5
+            host.poll()
+            first = host.owner_question(host.state(), 42)["binding"]
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, dict(binding=first, response="fix", extend_corrections=5))
+            host.answer(42, dict(binding=first, response="fix", extend_corrections=1))
+            host.poll()
+        before = self.current()
+        p = before["progress"]
+        self.assertEqual(p["corrections"]["architecture"], 6)
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        host.activate(dict(source=current["source"], rollback=False, previous_programs=programs,
+                           question=[before["id"], p["turns"][-1]["sha256"]]))
+        binding = host.owner_question(host.state(), 42)["binding"]
+        self.assertEqual(binding["budgets"]["corrections"],
+                         dict(original=5, limit=6, consumed=6, remaining=0, max_additional=5))
+        decision = dict(binding=binding, response="resolve together", extend_corrections=5)
+        for change in (dict(binding=first), dict(extend_implementation=1), dict(extend_qualification=1),
+                       dict(extend_corrections=6), dict(extend_corrections=True), dict(extend_corrections=0)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, dict(decision, **change))
+        host.answer(42, decision)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        queued = self.current()
+        q = queued["progress"]
+        for key in ("approved", "publication", "thread", "reviewer_thread", "implementation_left", "qualification_left"):
+            self.assertEqual(queued[key], before[key])
+        for key in ("candidate", "scope", "turns"):
+            self.assertEqual(q[key], p[key])
+        self.assertEqual(q["architecture_extension_history"], [p["architecture_extension"]])
+        self.assertEqual(q["owner_answers"][:-1], p["owner_answers"])
+        self.assertEqual(q["corrections"], dict(p["corrections"], architecture=7))
+        self.assertEqual(q["architecture_extension"]["allocation"]["corrections"]["new_limit"], 11)
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        start = len(self.calls)
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["reason"], hs.workflow.exhausted("architecture"))
+        self.assertEqual(after["progress"]["corrections"], dict(p["corrections"], architecture=11))
+        self.assertEqual(len(self.calls)-start, 5*4)
+        for left, call in zip(range(4, -1, -1), self.calls[start+3::4], strict=True):
+            self.assertIn(f'"corrections_remaining": {left}', call.implement.call_args.args[0])
+        with self.assertRaises(rt.AttemptError):
+            host.owner_question(host.state(), 42)
+
+    def architecture_amendment(self, *following):
+        self.previous_implementation_limit()
+        host = self.host
+        host.config.update(implementation_seconds=5400, qualification_seconds=1800)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        def propose(path):
+            self.assertTrue((path / "candidate" / self.candidate_path).exists())
+            return self.proposal(paths=[self.candidate_path, "shell.rs"], commands=before["progress"]["scope"]["commands"])
+        def fix(path):
+            (path / "shell.rs").write_text("wake")
+            return dict(artifact="wake test", owner_action="")
+        blocked = self.review("BLOCKED", A=["initial tab stalls"], owner_action="Authorize shell.rs")
+        with patch.object(host, "workflow_config", return_value=prior):
+            old = self.exhausted_review(self.review(), self.architecture(), blocked, propose, self.review(),
+                                        fix, *following)
+            host.answer(42, dict(binding=old["binding"], response="fix", extend_corrections=1,
+                                 extend_implementation=1800, extend_qualification=1200))
+            host.poll()
+            previous = dict(previous="b"*64, revision=prior["revision"], question=old["binding"]["sha256"], at=1)
+            with host.ledger.transaction(write=True) as s:
+                s.update(paused=True, configurations={prior["source"]: prior["revision"]})
+                p = s["attempts"]["42"][-1]["progress"]
+                p.update(continuation=previous, continuation_history=[{"question": "c"*64}])
+                p["corrections"]["plan"] = prior["corrections"]["plan"]
+            before = self.current()
+            original = host.owner_question(host.state(), 42)["binding"]
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs,
+                       question=[before["id"], original["sha256"]])
+        host.activate(request)
+        info = host.owner_question(host.state(), 42)["binding"]
+        self.assertEqual(info["amendment"]["budgets"]["qualification"]["limit"], 3010)
+        self.assertEqual(info["amendment"]["budgets"]["implementation"]["limit"], 7200)
+        manifest = host.evidence_dir(before) / f'candidate-{before["progress"]["approved_implementation"]+1}.json'
+        original_bytes = manifest.read_bytes()
+        manifest.write_bytes(b"{}")
+        with self.assertRaisesRegex(rt.AttemptError, "approved implementation"):
+            host.owner_question(host.state(), 42)
+        manifest.write_bytes(original_bytes)
+        decision = dict(binding=info, response="fix wake", amend_path="shell.rs")
+        for change in (dict(binding=original), dict(amend_path="other.rs"), dict(extend_corrections=1),
+                       dict(extend_qualification=1801), dict(extend_implementation=5401)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision | change)
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        def operator(action, issue, data=None):
+            if action == "question":
+                return host.owner_question(host.state(), issue)
+            host.answer(issue, data)
+        args = ["holy", "answer", "42", "--amend-path", "shell.rs", "--extend-implementation", "1800",
+                "--extend-qualification", "600"]
+        confirm = ["amend 42 shell.rs", "extend 42 implementation 1800", "extend 42 qualification 600",
+                   "fix wake", "answer 42"]
+        with patch.dict(cli["main"].__globals__, operator=operator), patch.object(sys, "argv", args), patch("sys.stdout"):
+            with patch("builtins.input", return_value="no"), self.assertRaises(rt.AttemptError):
+                cli["main"]()
+            with patch("builtins.input", side_effect=confirm):
+                cli["main"]()
+        queued = self.current()
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        self.assertEqual(queued["progress"]["scope"], before["progress"]["scope"])
+        self.assertEqual(queued["implementation_left"], before["implementation_left"]+1800)
+        self.assertEqual(queued["qualification_left"], before["qualification_left"]+600)
+        with patch.dict(cli["inspect_state"].__globals__, operator=lambda _: host.state(), display=Mock()) as env:
+            cli["inspect_state"]("inspect", 42)
+            row = env["display"].call_args.args[0]["attempts"][-1]
+            self.assertEqual(row["amendment_allocation"]["qualification"]["new_limit"], 3610)
+            self.assertEqual(row["amendment"]["path"], "shell.rs")
+            self.assertNotIn("fix wake", json.dumps(row))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        return before, previous
+
+    def test_architecture_amendment_on_previously_extended_attempt(self):
+        host = self.host
+        before, previous = self.architecture_amendment(self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        for k in ("approved", "thread", "reviewer_thread", "id", "base", "authorization_revision"):
+            self.assertEqual(before[k], after[k])
+        p = after["progress"]
+        for k in ("qualification_extension", "budget_extension"):
+            self.assertEqual(p[k], before["progress"][k])
+        self.assertEqual(p["continuation_history"], before["progress"]["continuation_history"]+[previous])
+        self.assertEqual(p["turns"][:-6], before["progress"]["turns"])
+        self.assertEqual(p["corrections"], dict(before["progress"]["corrections"], architecture=1))
+        self.assertEqual([x["stage"] for x in p["turns"][-6:]], ["plan"]*2+["implementation"]*2+["architecture"]*2)
+        self.assertEqual(p["scope"], dict(before["progress"]["scope"], paths=[self.candidate_path, "shell.rs"]))
+        self.assertEqual(len(after["qualification"]), 8)
+        hs.workflow.verify_draft(after, host.answers(p))
+
+    def test_policy_migration_resumes_review_after_extensions_and_amendment(self):
+        host = self.host
+        def fix(path):
+            self.assertEqual((path / "shell.rs").read_text(), "wake")
+            (path / "shell.rs").write_text("wake\n")
+            return dict(artifact="formatted", owner_action="")
+        self.architecture_amendment(self.review("REVISE", A=["formatting"], next_prompt="format this assertion"),
+                                    fix, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        before = self.current()
+        self.assertEqual(before["reason"], hs.workflow.exhausted("implementation"))
+        p = before["progress"]
+        checkpoint = p["turns"][-1]
+        folder = host.evidence_dir(before)
+        retained = {f: f.read_bytes() for f in folder.iterdir()}
+        with host.ledger.transaction(write=True) as state:
+            state["paused"] = True
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        local = cli["local_config"]()
+        request = {}
+        def operator(action, issue=None, data=None):
+            if action == "status":
+                return host.state()
+            if action == "activate":
+                request.update(data)
+                return "requested"
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                hs.show(host, SimpleNamespace(action=action, issue=issue))
+                return json.loads(out.getvalue())
+        args = ["holy", "config", "apply", "--revision", local["source"], "--migrate-policy",
+                before["id"], checkpoint["sha256"], "36000", "21600"]
+        with patch.dict(cli["main"].__globals__, operator=operator), patch.object(sys, "argv", args), \
+                patch("sys.stdout"), patch.object(subprocess, "run") as run:
+            with patch("builtins.input", return_value="no"), self.assertRaises(rt.AttemptError):
+                cli["main"]()
+            run.assert_not_called()
+            with patch("builtins.input", return_value="migrate " + before["id"]) as confirm:
+                cli["main"]()
+            confirm.assert_called_once()
+            self.assertIn("holy_hs5_migration=36000:21600", run.call_args_list[0].args[0][-1])
+        migration = request["migration"]
+        self.assertEqual(migration["previous_limits"]["implementation"], 2)
+        self.assertEqual(migration["times"]["implementation"]["limit"], 9000)
+        self.assertEqual(migration["times"]["qualification"]["limit"], 3610)
+        self.assertEqual(migration["consumed"], p["corrections"])
+        shutil.copytree(cli["DEFINITIONS"], hs.REVISIONS / local["source"])
+        host.config.update(implementation_seconds=36000, qualification_seconds=21600)
+        for bad in (dict(question=[before["id"], "f"*64]), dict(migration=dict(migration, tree="f"*40)),
+                    dict(migration=dict(migration, hosted_corrections=6)), dict(rollback=True)):
+            with self.assertRaises(rt.AttemptError):
+                host.activate(request | bad)
+        with patch.dict(host.config, qualification_seconds=21601), self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        path = Path(before["workspace"]) / "shell.rs"
+        path.write_text("changed since review")
+        with self.assertRaisesRegex(rt.AttemptError, "Source or index"):
+            host.activate(request)
+        path.write_text("wake")
+        log = folder / p["candidate"]["qualification"][0]["log"]
+        log.write_bytes(b"changed")
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        log.write_bytes(retained[log])
+        self.assertEqual(self.current(), before)
+        revision = host.activate(request)
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        queued = self.current()
+        self.assertEqual(queued["status"], "answered")
+        self.assertEqual(hs.workflow.binding(queued), revision)
+        self.assertEqual(hs.workflow.execution_policy(queued)["hosted_corrections"], 5)
+        self.assertEqual(queued["progress"]["continuation_history"], p["continuation_history"]+[p["continuation"]])
+        for name, old, new in (("implementation", 9000, 36000), ("qualification", 3610, 21600)):
+            self.assertAlmostEqual(queued[name+"_left"], new - (old - before[name+"_left"]))
+        self.assertEqual(queued["progress"]["candidate"], p["candidate"])
+        host.poll()
+        self.assertEqual(len(self.calls), len(p["turns"]))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertIn("format this assertion", self.calls[-4].implement.call_args.args[0])
+        self.assertIn("amend_plan", self.calls[-4].implement.call_args.kwargs["schema"]["properties"])
+        self.assertEqual(self.calls[-3].open.call_args.kwargs["last_turn"], checkpoint["turn"])
+        for key in ("id", "approved", "authorization_revision", "thread", "reviewer_thread", "base", "branch"):
+            self.assertEqual(after[key], before[key])
+        for key in ("owner_answers", "budget_extension", "qualification_extension", "scope", "amendments"):
+            self.assertEqual(after["progress"][key], p[key])
+        self.assertEqual(after["progress"]["turns"][:-4], p["turns"])
+        self.assertEqual(after["progress"]["corrections"], dict(p["corrections"], implementation=3))
+        self.assertEqual([q["argv"] for q in after["qualification"]], p["scope"]["commands"])
+        self.assertEqual(retained, {f: f.read_bytes() for f in retained})
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+
+    def test_exhausted_review_is_one_shot_and_evidence_bound(self):
+        self.previous_implementation_limit()
+        host = self.host
+        binding = self.exhausted_review(self.review("REVISE", A=["still incorrect"]))["binding"]
+        decision = dict(binding=binding, response="Correct in scope", extend_corrections=1)
+        before = self.current()
+        for change in (dict(extend_corrections=True), dict(extend_corrections=2), dict(extend_implementation=11),
+                       dict(extend_qualification=16), dict(extend_implementation=0),
+                       *(dict(binding=dict(binding, **{k: "stale"})) for k in binding)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision | change)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, dict(binding=binding, response="clarification only"))
+        for name in (binding["file"], "candidate-7.json", "qualification-7-8.log"):
+            path = host.evidence_dir(before) / name
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision)
+            path.write_bytes(original)
+        with patch.dict(host.config, implementation_seconds=11), self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        self.assertEqual(self.current(), before)
+        host.answer(42, decision)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        host.poll()
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertEqual(self.current()["progress"]["turns"][-1]["verdict"], "REVISE")
+        with self.assertRaises(rt.AttemptError):
+            host.owner_question(host.state(), 42)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        host.poll()
+        self.assertEqual(len(self.calls), 10)
+
+    def test_exhausted_review_requires_retained_authorization(self):
+        self.previous_implementation_limit()
+        binding = self.exhausted_review()["binding"]
+        hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=42))
+        with self.assertRaises(rt.AttemptError):
+            self.host.answer(42, dict(binding=binding, response="Correct", extend_corrections=1))
+        self.assertNotIn("budget_extension", self.current()["progress"])
+
+    def test_owner_answer_rejects_stale_untrusted_or_over_budget_decisions(self):
+        host = self.host
+        self.delegated(self.proposal(), self.review(), self.write_candidate,
+                       self.review("BLOCKED", owner_action="Need decision", A=["wrong lifecycle"]))
+        host.poll()
+        record = self.current()
+        binding = host.owner_question(host.state(), 42)["binding"]
+        decision = dict(binding=binding, response="Retain scope")
+        for change in (dict(response=" "), dict(paths=["extra"]), dict(extend_qualification=True),
+                       dict(extend_qualification=-1), dict(extend_qualification=16),
+                       *(dict(binding=dict(binding, **{k: "stale"})) for k in binding)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision | change)
+        self.assertEqual(record, self.current())
+        path = host.evidence_dir(record) / binding["file"]
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        with self.assertRaisesRegex(rt.AttemptError, "evidence changed"):
+            host.answer(42, decision)
+        path.write_bytes(original)
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"]["42"][-1]["progress"]["corrections"]["implementation"] = 10
+        with self.assertRaisesRegex(rt.AttemptError, "exhausted"):
+            host.answer(42, dict(decision, extend_qualification=5))
+        self.assertEqual(self.current()["qualification_left"], record["qualification_left"])
+        hs.update_controls(host, SimpleNamespace(action="withdraw", issue=42))
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+
+    def test_owner_answer_source_drift_stops_before_writer(self):
+        self.delegated(self.proposal(), self.review(), self.write_candidate,
+                       self.review("BLOCKED", owner_action="Need decision", A=["wrong lifecycle"]))
+        self.host.poll()
+        info = self.host.owner_question(self.host.state(), 42)
+        self.host.answer(42, dict(binding=info["binding"], response="Use existing scope"))
+        (Path(self.current()["workspace"]) / self.candidate_path).write_text("unreviewed drift\n")
+        self.host.poll()
+        self.assertIn("Workspace differs", self.current()["reason"])
+        self.assertEqual(len(self.calls), 6)
+
+    def test_operator_answer_requires_confirmation_and_preserves_time(self):
+        host = self.host
+        self.delegated(self.proposal(), self.review("BLOCKED", owner_action="Clarify intent", B=["ambiguity"]))
+        host.poll()
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        def operator(action, issue, data=None):
+            if action == "question":
+                return host.owner_question(host.state(), issue)
+            self.assertEqual(action, "answer")
+            host.answer(issue, data)
+        args = SimpleNamespace(action="question", issue=42, extend_qualification=None)
+        before = self.current()
+        with patch.dict(cli["decision"].__globals__, operator=operator), patch("sys.stdout", new_callable=io.StringIO) as out:
+            cli["decision"](args)
+            self.assertIn("Clarify intent", out.getvalue())
+            self.assertIn("ambiguity", out.getvalue())
+            args.action = "answer"
+            with patch("builtins.input", side_effect=["clarify", "no"]), self.assertRaises(rt.AttemptError):
+                cli["decision"](args)
+            args.extend_qualification = 5
+            with patch("builtins.input", side_effect=["clarify", "answer 42"]), self.assertRaises(rt.AttemptError):
+                cli["decision"](args)
+            args.extend_qualification = None
+            self.assertEqual(self.current(), before)
+            with patch("builtins.input", side_effect=["clarify", "answer 42"]):
+                cli["decision"](args)
+        after = self.current()
+        self.assertEqual(after["qualification_left"], before["qualification_left"])
+        self.assertEqual(after["progress"]["owner_answers"][0]["response"], "clarify")
+        self.assertNotIn("qualification_extension", after["progress"])
+
+    def test_delegated_plan_requires_independent_scope_approval(self):
+        first = self.proposal(paths=["unrelated.txt"])
+        final = self.proposal()
+        grant = self.delegated(first, self.review("REVISE", A=["wrong file"]), final, self.review(),
+                               self.write_candidate, self.review(), self.architecture(),
+                               self.review(hs.workflow.FINAL))
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "publishing", record.get("reason"))
+        self.assertEqual(record["approved"], hs.approval(grant))
+        self.assertEqual(record["progress"]["scope"], final["scope"])
+        self.assertEqual(record["qualification"][0]["argv"], final["scope"]["commands"][0])
+        self.assertEqual(record["publication"]["paths"], [self.candidate_path])
+        self.assertIn("unrelated.txt", self.calls[3].implement.call_args.args[0])
+        self.calls[3].skills.assert_called_once_with(hs.SKILL_ROOT, (hs.workflow.SKILLS[1],))
+        self.assertIn("wrong file", self.calls[4].implement.call_args.args[0])
+        self.assertIn(json.dumps(final["scope"]), self.calls[5].implement.call_args.args[0])
+        self.assertIn(self.candidate_path, self.calls[6].implement.call_args.args[0])
+        self.assertTrue(all(not call.open.call_args.kwargs["development"] for call in self.calls[:6]))
+        record["progress"]["scope"]["paths"].append("extra")
+        with self.assertRaisesRegex(rt.AttemptError, "differs from"):
+            hs.workflow.verify_draft(record, self.host.answers(record["progress"]))
+
+    def test_baseline_before_writer_reused_on_correction_and_bound_to_review(self):
+        host = self.host
+        host.config.update(implementation_seconds=120, qualification_seconds=90)
+        command = ["cargo", "test", "--lib", "-p", "css"]
+
+        def writer(path):
+            before = self.current()
+            folder = host.evidence_dir(before)
+            report = hs.read_report(folder, before["progress"]["baseline"])
+            self.assertEqual(report["tree"], host.tree)
+            self.assertEqual(report["qualification"][0]["inventory"]["passed"], 23)
+            self.assertFalse((path / "candidate.txt").exists())
+            return self.write_candidate(path)
+
+        def correct(path):
+            (path / "candidate.txt").write_text("corrected")
+            return dict(artifact="correction", owner_action="")
+
+        self.delegated(self.proposal(commands=[command], baseline=[0]), self.review(), writer,
+                       self.review("REVISE", A=["real defect"]), correct, self.review(),
+                       self.architecture(), self.review(hs.workflow.FINAL))
+        host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "publishing", record.get("reason"))
+        p, folder = record["progress"], host.evidence_dir(record)
+        self.assertEqual(len(list(folder.glob("baseline-*.log"))), 1)
+        self.assertEqual(len(list(folder.glob("comparison-*.json"))), 2)
+        self.assertEqual(p["corrections"]["implementation"], 1)
+        self.assertIn("comparison-7.json", self.calls[7].implement.call_args.args[0])
+        hs.workflow.verify_draft(record, host.answers(p))
+        self.assertLess(record["qualification_left"], 90)
+        report = hs.read_report(folder, p["comparison"])
+        self.assertEqual(len(report["comparisons"][0]["added"]), 5)
+        p["turns"][-1]["comparison"] = "0"*64
+        with self.assertRaisesRegex(rt.AttemptError, "comparison"):
+            hs.workflow.verify_draft(record, host.answers(p))
+        next(folder.glob("baseline-*.log")).write_text("different")
+        with self.assertRaisesRegex(rt.AttemptError, "evidence changed"):
+            host.check_source(record)
+
+    def test_blocked_plan_inventory_recollects_before_original_writer(self):
+        host = self.host
+        host.config.update(implementation_seconds=120, qualification_seconds=90)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        commands = [["cargo", "test", "--lib", "-p", "css", "--", "--test-threads=1", "--nocapture"]]
+        reason = "Incomplete or contradictory test inventory in baseline-4-1.log"
+        with patch.object(host, "workflow_config", return_value=old), patch.object(
+                hs, "test_inventory", side_effect=rt.AttemptError(reason)):
+            self.delegated(self.proposal(commands=commands, baseline=[0]), self.review(), self.write_candidate,
+                           self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            host.poll()
+        before = self.current()
+        self.assertEqual((before["status"], before["reason"]), ("blocked", reason))
+        p, folder = before["progress"], host.evidence_dir(before)
+        saved = {path: path.read_bytes() for path in folder.iterdir()}
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs)
+        entry = [before["id"], p["turns"][-1]["sha256"], before["base_tree"], "0=23"]
+        for invalid in ([entry[0], "0"*64, *entry[2:]], [*entry[:2], "a"*40, entry[3]]):
+            with self.assertRaises(rt.AttemptError):
+                host.activate(dict(request, baselines=[invalid]))
+        host.activate(dict(request, baselines=[entry]))
+        activated = self.current()
+        for key in ("implementation_left", "qualification_left", "authorization_revision", "approved"):
+            self.assertEqual(activated[key], before[key])
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        for key in ("id", "thread", "reviewer_thread", "approved"):
+            self.assertEqual(after[key], before[key])
+        for key in ("scope", "corrections", "approved_plan"):
+            self.assertEqual(after["progress"][key], p[key])
+        self.assertEqual(after["progress"]["turns"][:4], p["turns"])
+        self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+        q = hs.read_report(folder, after["progress"]["baseline"])["qualification"][0]
+        self.assertEqual((q["log"], q["inventory"]["passed"]), ("baseline-4-retry-1.log", 23))
+        self.assertEqual(self.calls[4].open.call_args.args[0], before["thread"])
+        self.assertEqual(self.calls[5].open.call_args.args[0], before["reviewer_thread"])
+
+    def test_baseline_selection_environment_and_base_invalidation(self):
+        host = self.host
+        commands = [["cargo", "test", "--lib", "-p", name] for name in ("css", "layout")]
+        record = dict(id="fixture", workspace=host.canonical, base=host.base, base_tree=host.tree,
+                      approved=dict(scope_from_plan=True), progress=dict(turns=[{}],
+                      scope=dict(commands=commands, baseline=[0, 1])), qualification_left=60)
+        folder = host.evidence_dir(record, create=True)
+        def capture():
+            host.qualify_base(record, folder, lambda: None)
+            p = record["progress"]
+            p["turns"].append({})
+            return [q["log"] for q in hs.read_report(folder, p["baseline"])["qualification"]]
+        initial = capture()
+        self.assertEqual(capture(), initial)
+        commands[1] += ["--features", "observation"]
+        second = capture()
+        self.assertEqual(second[0], initial[0])
+        self.assertNotEqual(second[1], initial[1])
+        host.config["policy_digest"] = "b"*64
+        third = capture()
+        self.assertTrue(set(third).isdisjoint(second))
+        host.git(host.canonical, "commit", "--allow-empty", "-qm", "next base")
+        record["base"] = host.git(host.canonical, "rev-parse", "HEAD")
+        self.assertTrue(set(capture()).isdisjoint(third))
+
+    def test_baseline_request_is_read_only_once_per_tree(self):
+        self.host.config.update(implementation_seconds=120, qualification_seconds=90)
+        request = self.review("REVISE", B=["need base results"], baseline=[0])
+        self.delegated(self.proposal(commands=[["cargo", "test", "--lib", "-p", "css"]]), self.review(),
+                       self.write_candidate, request, request)
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        self.assertIn("evidence-only", record["reason"])
+        self.assertEqual(record["progress"]["corrections"]["implementation"], 0)
+        self.assertEqual(len(self.calls), 7)
+        self.assertEqual(self.calls[6].open.call_args.args[0], record["reviewer_thread"])
+        self.assertEqual(len(list(self.host.evidence_dir(record).glob("candidate-*.patch"))), 1)
+
+    def test_baseline_inventory_uncaptured_allocation_guards(self):
+        argv = "cargo test -p css --test alloc_guards --features count-alloc --locked --offline -- --test-threads=1 --nocapture".split()
+        def inventory(data, status=0):
+            return hs.test_inventory(dict(log="baseline-6-4.log", argv=argv, sha256=rt.sha(data), status=status), data)
+        name = "af5_matched_rule_inputs_borrow_declarations_without_vector_copy"
+        inline = "parse_representative_stylesheet_allocation_is_bounded"
+        raw = (f"running 2 tests\ntest {name} ... AF5 borrowed matching: low-bytes=84368 high-bytes=84368 "
+               f"low-allocs=387 high-allocs=387\nok\ntest {inline} ... ok\n"
+               "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s\n").encode()
+        self.assertEqual(inventory(raw)["tests"], {name: "ok", inline: "ok"})
+        failed = raw.replace(b"\nok\n", b"\nassertion failed\nFAILED\n").replace(
+            b"ok. 2 passed; 0 failed", b"FAILED. 1 passed; 1 failed")
+        self.assertEqual(inventory(failed, 101)["tests"], {name: "FAILED", inline: "ok"})
+        for invalid in (failed, raw.replace(b"\nok\n", b"\n"), raw.replace(b"\nok\n", b"\nFAILED\n"),
+                        raw.replace(b"\nok\n", b"\nok\nFAILED\n"), raw.replace(b"\nok\n", b"\ntest other ... ok\n")):
+            with self.assertRaisesRegex(rt.AttemptError, "contradictory"):
+                inventory(invalid)
+
+    def test_baseline_inventory_rejects_missing_or_contradictory_execution(self):
+        raw = b"test guard ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+        def inventory(data, status):
+            return hs.test_inventory(dict(log="run", argv=["cargo", "test"], sha256=rt.sha(data), status=status), data)
+        self.assertEqual(inventory(raw, 101)["tests"], {"guard": "FAILED"})
+        for data, status in ((raw, 0), (raw.splitlines()[1], 101), (raw.replace(b"1 failed", b"2 failed"), 101),
+                             (b"", 0), (raw+raw, 101)):
+            with self.assertRaises(rt.AttemptError):
+                inventory(data, status)
+        for indices in ([True], [-1], [1], [0, 0]):
+            with self.assertRaises(rt.AttemptError):
+                hs.check_plan_scope(self.proposal(baseline=indices)["scope"], 42)
+
+    def test_baseline_failures_do_not_waive_candidate_regressions(self):
+        argv = ["cargo", "test", "--lib"]
+        record = dict(id="fixture", approved=dict(scope_from_plan=True), base=self.host.base, base_tree=self.host.tree)
+        folder = self.host.evidence_dir(record, create=True)
+        def result(tree, path, extra):
+            output = (f"test prior ... FAILED\ntest changed ... {extra}\n"
+                      f"test result: FAILED. {int(extra == 'ok')} passed; {1 + (extra == 'FAILED')} failed; 0 ignored;\n").encode()
+            hs.atomic(folder / path, output)
+            q = dict(index=0, source_tree=tree, log=path, sha256=rt.sha(output), status=101, argv=argv)
+            return dict(q, inventory=hs.test_inventory(q, output))
+        env = dict(cargo_lock_sha256="b"*64)
+        old = result(self.host.tree, "base.log", "ok")
+        base = dict(base=self.host.base, tree=self.host.tree, attempt=record["id"], qualification=[old], environment=env)
+        candidate = dict(source_tree="c"*40, index_tree=self.host.tree, cargo_lock_sha256=env["cargo_lock_sha256"],
+                         qualification=[result("c"*40, "new.log", "FAILED")], environment=env, passed=False)
+        record["progress"] = p = dict(scope=dict(commands=[argv], baseline=[0]), approved_plan=0,
+                                      turns=[dict(sha256="d"*64)], candidate=candidate,
+                                      baseline=hs.save_report(folder, "baseline-1.json", base))
+        self.host.compare_base(record, folder)
+        row = hs.read_report(folder, p["comparison"])["comparisons"][0]
+        self.assertEqual(row["existing_failures"], ["prior"])
+        self.assertEqual(row["new_failures"], ["changed"])
+        self.assertFalse(candidate["passed"])
+        candidate["environment"] = dict(env, rustc="different")
+        with self.assertRaisesRegex(rt.AttemptError, "identities differ"):
+            self.host.compare_base(record, folder)
+
+    def test_baseline_and_denied_review_activate_together(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=120)
+        peer = copy(self)
+        peer.number, peer.host = 43, copy(host)
+        peer.host.slot = 1
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        commands = [["cargo", "fmt", "--check"]]
+        commands += [["cargo", "test", "--lib", "-p", name] for name in ("css", "layout", "browser", "browser")]
+        commands[-1] += ["--features", "conformance-observation"]
+        commands += self.proposal()["scope"]["commands"]
+        qualify = host.qualify_changes
+        def historical(*args):
+            candidate = qualify(*args)
+            del candidate["environment"]  # Historical manifests predate toolchain output retention.
+            return candidate
+
+        def inspect(path):
+            folder = path / "evidence"
+            base = json.loads((folder / "baseline-6.json").read_bytes())
+            comparison = json.loads((folder / "comparison-6.json").read_bytes())
+            self.assertEqual(sum(q["inventory"]["passed"] for q in base["qualification"]), 142)
+            self.assertEqual(sum(q["candidate_inventory"]["passed"] for q in comparison["comparisons"]), 198)
+            self.assertEqual([q["argv"] for q in base["qualification"]], commands[1:5])
+            self.assertEqual(len(list(folder.glob("baseline-*.log"))), 4)
+            self.assertEqual(comparison["request"]["review"], entry[1])
+            return self.review()
+
+        with patch.object(host, "workflow_config", return_value=old), patch.object(
+                peer.host, "workflow_config", return_value=old), patch.object(host, "qualify_changes", historical):
+            self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate,
+                           self.review("BLOCKED", B=["need base executions"]), inspect,
+                           self.architecture(), self.review(hs.workflow.FINAL))
+            peer.delegated(peer.proposal(), peer.review(), peer.write_candidate, peer.fail_native("cyberPolicy"), self.fail)
+            host.poll()
+            peer.host.poll()
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+            for history in state["attempts"].values():
+                del history[-1]["inference"]
+            state["attempts"]["43"][-1]["reason"] = "Codex returned a failed turn or protocol response"
+            state["attempts"]["42"][-1]["progress"]["corrections"]["implementation"] = 10
+        before, other = self.current(), peer.current()
+        folder = host.evidence_dir(before)
+        saved = {path: path.read_bytes() for path in folder.iterdir()}
+        p = before["progress"]
+        entry = [before["id"], p["turns"][-1]["sha256"], p["candidate"]["source_tree"], "1=23,2=35,3=42,4=42"]
+        turn = [other["id"], peer.native["id"], other["progress"]["candidate"]["source_tree"]]
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs, turns=[turn])
+        for entries in ([], [entry, entry], [[entry[0], "0"*64, *entry[2:]]],
+                        [[*entry[:2], "a"*40, entry[3]]], [[*entry[:3], "0=23"]]):
+            with self.assertRaises(rt.AttemptError):
+                host.activate(dict(request, baselines=entries))
+            self.assertEqual((self.current(), peer.current()), (before, other))
+        host.activate(dict(request, baselines=[entry]))
+        for unchanged, activated in ((before, self.current()), (other, peer.current())):
+            for k in ("approved", "authorization_revision", "thread", "reviewer_thread", "qualification",
+                      "implementation_left", "qualification_left", "id", "base"):
+                self.assertEqual(activated[k], unchanged[k])
+            self.assertEqual(hs.workflow.binding(activated), current["revision"])
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        peer.host.poll()
+        peer.calls[-1].implement.assert_not_called()
+        self.assertIn("cyberPolicy", peer.current()["reason"])
+        with patch.object(host, "qualify_changes", side_effect=AssertionError("candidate rerun")):
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(after["progress"]["turns"][:6], p["turns"])
+        self.assertEqual(after["progress"]["corrections"], p["corrections"])
+        self.assertEqual(after["progress"]["candidate"], p["candidate"])
+        self.assertEqual(self.calls[6].open.call_args.args[0], before["reviewer_thread"])
+        self.assertTrue(all(not call.open.call_args.kwargs["development"] for call in self.calls[6:]))
+        self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+
+    def test_exhausted_plan_continues_from_review_after_compatible_activation(self):
+        host = self.host
+        self.number = 73
+        host.config.update(implementation_seconds=36000, qualification_seconds=21600)
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        cargo = ["cargo", "test", "-p", "css", "--lib", "--locked", "--offline"]
+        docs = self.proposal()["scope"]["commands"][0]
+        good = self.proposal(commands=[cargo + ["media::"], cargo, docs])
+        bad = self.proposal(commands=[["cargo", "--config", "vendor", *cmd[1:]]
+                                     for cmd in good["scope"]["commands"][:2]] + [docs])
+        revise = self.review("REVISE", A=["wrong cargo syntax"], next_prompt="Keep both CSS checks")
+        with patch.object(host, "workflow_config", return_value=prior):
+            self.delegated(*([bad, revise] * 4), dict(bad, owner_action="Confirm executable names"),
+                           bad, revise, good, self.review())
+            host.poll()
+            first = host.owner_question(host.state(), self.number)
+            host.answer(self.number, dict(binding=first["binding"], response="Use literal executable names"))
+            host.poll()
+            before = self.current()
+            info = host.owner_question(host.state(), self.number)
+        self.assertIn('"scope_error":', self.calls[-1].implement.call_args.args[0])
+        self.assertEqual(info["binding"]["file"], "workflow-13.json")
+        self.assertEqual(info["binding"]["artifact_sha256"], before["progress"]["turns"][-2]["sha256"])
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+        request = dict(source=current["source"], rollback=False, previous_programs=programs,
+                       question=[before["id"], info["binding"]["sha256"]])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, question=[before["id"], "f"*64]))
+        host.activate(request)
+        binding = host.owner_question(host.state(), self.number)["binding"]
+        decision = dict(binding=binding, response="Use the direct commands only", extend_corrections=1)
+        for change in (dict(binding=info["binding"]), dict(extend_corrections=2),
+                       dict(extend_implementation=1), dict(extend_qualification=1)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(self.number, decision | change)
+        host.answer(self.number, decision)
+        queued = self.current()
+        for key in ("id", "base", "thread", "reviewer_thread", "approved", "authorization_revision",
+                    "implementation_left", "qualification_left"):
+            self.assertEqual(queued[key], before[key])
+        self.assertEqual(queued["progress"]["corrections"], {"intake": 0, "plan": 6})
+        self.assertEqual(queued["progress"]["owner_answers"][:-1], before["progress"]["owner_answers"])
+        self.assertNotIn("approved_plan", queued["progress"])
+        with self.assertRaises(rt.AttemptError):
+            host.answer(self.number, decision)
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        with patch.object(host, "start_planned") as start:
+            host.poll()
+            start.assert_called_once()
+        after = self.current()
+        self.assertEqual(after["status"], "plan-approved", after.get("reason"))
+        self.assertEqual(after["progress"]["turns"][:13], before["progress"]["turns"])
+        self.assertEqual(after["progress"]["scope"], good["scope"])
+        self.assertFalse(Path(after["workspace"]).exists())
+        self.assertEqual(len(self.calls), 15)
+        for call, key in zip(self.calls[13:], ("thread", "reviewer_thread")):
+            self.assertEqual(call.open.call_args.args[0], before[key])
+            self.assertFalse(call.open.call_args.kwargs["development"])
+            self.assertEqual(call.open.call_args.kwargs["role"]["cyber_access_program"], "daybreakBlue")
+            prompt = call.implement.call_args.args[0]
+            self.assertIn("immediately after cargo", prompt)
+            self.assertIn(decision["response"], prompt)
+        self.assertIn(revise["next_prompt"], self.calls[13].implement.call_args.args[0])
+        self.assertNotIn('"scope_error":', self.calls[14].implement.call_args.args[0])
+        hs.workflow.verify_decisions(after, host.answers(after["progress"]))
+
+    def test_exhausted_intake_extension_requires_new_independent_approval(self):
+        intake = dict(artifact="intake", owner_action="")
+        revise = self.review("REVISE", B=["unresolved requirement"])
+        self.planning(*([intake, revise] * 7))
+        self.authorize(self.issue_grant())
+        self.host.poll()
+        binding = self.host.owner_question(self.host.state(), self.number)["binding"]
+        self.host.answer(self.number, dict(binding=binding, response="Clarify requirement", extend_corrections=1))
+        self.host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], hs.workflow.exhausted("intake"))
+        self.assertEqual(blocked["progress"]["corrections"], dict(intake=6, plan=0))
+        self.assertNotIn("approved_intake", blocked["progress"])
+        self.assertFalse(Path(blocked["workspace"]).exists())
+        with self.assertRaises(rt.AttemptError):
+            self.host.owner_question(self.host.state(), self.number)
+
+    def test_exhausted_plan_stays_blocked_while_another_grant_proceeds(self):
+        self.host.config.update(implementation_seconds=36000, qualification_seconds=21600)
+        grant = self.delegated(*([self.proposal(), self.review("REVISE", B=["unverified bound"])] * 6))
+        self.host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], hs.workflow.exhausted("plan"))
+        self.assertEqual(blocked["approved"], hs.approval(grant))
+        self.assertNotIn("approved_plan", blocked["progress"])
+        self.assertFalse(Path(blocked["workspace"]).exists())
+        self.assertEqual(self.host.answers(blocked["progress"])[-1]["B"], ["unverified bound"])
+        for call in self.calls[-2:]:
+            self.assertIn('"corrections_remaining": 0', call.implement.call_args.args[0])
+
+        self.number, self.candidate_path = 43, "other.txt"
+        repair = self.review("REVISE", A=["missing required behavior"])
+        self.delegated(self.proposal(), self.review(), self.write_candidate, repair, self.write_candidate,
+                       repair, self.write_candidate, self.review(C=["optional cleanup"]),
+                       self.architecture(), self.review(hs.workflow.FINAL))
+        self.host.poll()
+        ready = self.current()
+        self.assertEqual(ready["status"], "publishing", ready.get("reason"))
+        self.assertEqual(ready["progress"]["corrections"]["implementation"], 2)
+        self.assertIn('"corrections_remaining": 8', self.calls[9].implement.call_args.args[0])
+        self.assertEqual(self.host.state()["attempts"]["42"][-1], blocked)
+
+    def test_ordinary_amendment_requires_review_and_reservation(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=300)
+        old = self.proposal()
+        checks = old["scope"]["commands"] + [["cargo", "test"]]
+        proposal = self.proposal(paths=[self.candidate_path, "extra.rs"], commands=checks)
+        def fix(path):
+            (path / "extra.rs").write_text("corrected")
+            return dict(artifact="fixed", owner_action="")
+        grant = self.delegated(old, self.review(), self.write_candidate,
+                               self.review("REVISE", A=["missing wake"], amend_plan=True),
+                               proposal, self.review(), fix, self.review(), self.architecture(),
+                               self.review(hs.workflow.FINAL), amendments=True)
+        host.poll()
+        waiting = self.current()
+        self.assertEqual(waiting["status"], "plan-approved", waiting.get("reason"))
+        self.assertTrue(hs.occupies(waiting))
+        for call in self.calls[6:8]:
+            self.assertFalse(call.open.call_args.kwargs["development"])
+            self.assertIn("missing wake", call.implement.call_args.args[0])
+        other = self.full_grant(43, "extra.rs")
+        with host.ledger.transaction(write=True) as s:
+            s["attempts"]["43"] = [dict(issue=43, status="blocked", slot=1, approved=other)]
+        host.poll()
+        self.assertIn('"shared_paths": {"43": ["extra.rs"]}', self.calls[8].implement.call_args.args[0])
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(after["approved"], grant)
+        self.assertEqual(after["progress"]["scope"], proposal["scope"])
+        self.assertEqual(after["progress"]["corrections"], dict(intake=0, plan=1, implementation=1, architecture=0, hosted=0))
+        self.assertEqual([q["argv"] for q in after["qualification"]], checks)
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+
+    def test_amendment_cannot_weaken_checks_or_bypass_approval(self):
+        old = self.proposal()
+        bad = self.proposal(paths=["extra.rs"], commands=[["cargo", "check"]])
+        self.delegated(old, self.review(), self.write_candidate,
+                       self.review("REVISE", A=["missing wake"], amend_plan=True),
+                       bad, self.review(), amendments=True)
+        self.host.poll()
+        self.assertIn("Invalid reviewed plan", self.current()["reason"])
+        self.assertIn("scope_error", self.calls[-1].implement.call_args.args[0])
+        self.assertEqual(self.current()["progress"]["scope"], old["scope"])
+        self.assertEqual(len(self.calls), 8)
+
+    def test_writer_cannot_edit_then_request_amendment(self):
+        def edit(path):
+            return dict(self.write_candidate(path), amend_plan=True)
+        self.delegated(self.proposal(), self.review(), edit, amendments=True)
+        self.host.poll()
+        self.assertIn("Workspace differs", self.current()["reason"])
+        self.assertEqual(len(self.calls), 5)
+
+    def test_writer_can_request_but_not_approve_additional_path(self):
+        request = dict(artifact="missing wake path", owner_action="", amend_plan=True)
+        proposed = self.proposal(paths=[self.candidate_path, "extra.rs"])
+        self.delegated(self.proposal(), self.review(), request, proposed,
+                       self.review("BLOCKED", A=["product change"], owner_action="Decide scope"), amendments=True)
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "awaiting", record.get("reason"))
+        self.assertEqual(record["progress"]["scope"]["paths"], [self.candidate_path])
+        self.assertNotIn("candidate", record["progress"])
+        self.assertEqual(len(self.calls), 7)
+        self.assertFalse(self.calls[-1].open.call_args.kwargs["development"])
+
+    def test_delegated_no_unreviewed_scope_or_qualification(self):
+        self.delegated(self.proposal(paths=["other.txt"]), self.review(), self.write_candidate)
+        with patch.object(self.host, "qualify") as qualify:
+            self.host.poll()
+            qualify.assert_not_called()
+        self.assertIn("approved plan paths", self.current()["reason"])
+        self.assertNotIn("publication", self.current())
+        for change in (dict(paths=[]), dict(paths=["../src"]), dict(paths=[".github/workflows/ci.yml"]),
+                       dict(commands=[["aws", "s3"]]), dict(commands=[["make", "-f", "other"]]),
+                       dict(commands=[]), dict(prerequisites=[42])):
+            with self.assertRaises(rt.AttemptError):
+                hs.check_plan_scope(self.proposal(**change)["scope"], 42)
+
+    def test_delegated_wait_rechecks_capacity_and_resumes_without_replay(self):
+        host = self.host
+        host.config["backlog"] = 1
+        self.authorize(self.full_grant(43))
+        host.slot = 1
+        with patch.object(host, "run_attempt"):
+            host.poll()
+        host.slot = 0
+        self.delegated(self.proposal(), self.review(), self.write_candidate, self.review(),
+                       self.architecture(), self.review(hs.workflow.FINAL))
+        host.poll()
+        waiting = self.current()
+        self.assertEqual(waiting["status"], "plan-approved", waiting.get("reason"))
+        self.assertIn("backlog full", waiting["reason"])
+        self.assertFalse(Path(waiting["workspace"]).exists())
+        self.assertFalse(hs.occupies(waiting))
+        host.recover()
+        host.poll()
+        self.assertEqual(len(self.calls), 4)
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"]["43"][0]["status"] = "accepted"
+        host.poll()
+        current = self.current()
+        self.assertEqual(current["status"], "publishing", current.get("reason"))
+        self.assertEqual(current["id"], waiting["id"])
+        self.assertEqual(current["progress"]["turns"][:4], waiting["progress"]["turns"])
+        self.assertEqual(len(self.calls), 8)
+
+    def test_concurrent_writers_share_document_path_only(self):
+        # This fixture runs the entire peer poll, including qualification, on the first writer's clock.
+        self.host.config["implementation_seconds"] = 90
+        self.candidate_path = "docs/engine-feature-gap-tracker.md"
+        peer = copy(self)
+        peer.number, peer.host = 43, copy(self.host)
+        peer.host.slot = 1
+
+        def second_writer(path):
+            records = self.host.state()["attempts"]
+            both = [records[str(n)][-1] for n in (42, 43)]
+            self.assertEqual([r["slot"] for r in both], [0, 1])
+            self.assertTrue(all(hs.occupies(r) and r["progress"]["pending"] for r in both))
+            self.assertEqual(len({r[k] for r in both for k in ("thread", "reviewer_thread")}), 4)
+            self.assertNotEqual(both[0]["workspace"], both[1]["workspace"])
+            (path / "docs").mkdir()
+            return peer.write_candidate(path)
+
+        def first_writer(path):
+            peer.host.poll()  # Interleave the other worker during the first writable turn.
+            self.assertEqual(peer.current()["status"], "publishing", peer.current().get("reason"))
+            self.assertFalse((path / self.candidate_path).exists())
+            (path / "docs").mkdir()
+            return self.write_candidate(path)
+
+        for case, writer in ((self, first_writer), (peer, second_writer)):
+            case.delegated(case.proposal(), self.review(), writer, self.review(),
+                           self.architecture(), self.review(hs.workflow.FINAL))
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "publishing", self.current().get("reason"))
+        for case, other in ((self, peer), (peer, self)):
+            self.assertIn(f'"{other.number}": ["{self.candidate_path}"]', case.calls[5].implement.call_args.args[0])
+        self.assertIn("shared_paths", peer.calls[4].implement.call_args.args[0])
+
+    def test_delegated_parked_plans_admit_queued_prerequisite(self):
+        self.host.github.add(self.number)
+        parked = []
+        for slot, number in enumerate((40, 41)):
+            case = copy(self)
+            case.number, case.candidate_path, case.host = number, "shared.txt", copy(self.host)
+            case.host.slot = slot
+            plan = case.proposal(prerequisites=[self.number])
+            case.delegated(plan, self.review(), plan, self.review(), case.write_candidate,
+                           self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            case.host.poll()
+            waiting = case.current()
+            self.assertEqual(waiting["status"], "plan-approved", waiting.get("reason"))
+            self.assertIn("prerequisite", waiting["reason"])
+            self.assertFalse(hs.occupies(waiting))
+            parked.append((case, waiting))
+
+        # Both workers have a parked plan. The first must still discover and service #42.
+        self.publication(self.review("MERGE-READY"), delegated=True, capacity=2)
+        self.host.poll()
+        self.hosted()
+        self.host.poll()
+        for case, waiting in parked:
+            self.assertEqual(case.current()["progress"], waiting["progress"])
+            self.assertFalse(Path(waiting["workspace"]).exists())
+        self.owner_merge()
+        self.assertFalse(hs.occupies(self.current()))
+
+        for case, waiting in parked:
+            case.host.base, case.host.tree = self.host.base, self.host.tree
+            case.host.poll()
+            revised = case.current()
+            for key in ("id", "approved", "thread", "reviewer_thread", "slot"):
+                self.assertEqual(revised[key], waiting[key])
+            self.assertEqual(revised["progress"]["turns"][:4], waiting["progress"]["turns"])
+            self.assertEqual(revised["progress"]["corrections"]["plan"], 1)
+            self.assertEqual(revised["progress"]["turns"][-1]["verdict"], "APPROVE")
+            self.assertEqual(revised["base"], self.host.base)
+
+        # Both plans can now use their own worktrees for the same path.
+        first, second = (case for case, _ in parked)
+        first.host.poll()
+        second.host.poll()
+        self.assertEqual(first.current()["status"], "publishing", first.current().get("reason"))
+        self.assertEqual(second.current()["status"], "publishing", second.current().get("reason"))
+        self.assertIn("shared_paths", second.calls[6].implement.call_args.args[0])
+
+    def test_delegated_prerequisite_merge_triggers_bounded_replan(self):
+        host, hub = self.host, self.host.github
+        dep = hub.add(1, label=False)
+        plan = self.proposal(prerequisites=[1])
+        grant = self.delegated(plan, self.review(), plan, self.review(), self.write_candidate,
+                               self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        host.poll()
+        waiting = self.current()
+        self.assertIn("prerequisite", waiting["reason"])
+        self.assertFalse(Path(waiting["workspace"]).exists())
+        self.assertIn('"state": "open"', self.calls[3].implement.call_args.args[0])
+        dep.update(state="closed", state_reason="completed")
+        host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "merged")
+        hub.timeline[1] = [{"source": {"issue": {"pull_request": {
+            "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/10"}}}}]
+        hub.pulls.append(dict(number=10, state="closed", merged=True, merge_commit_sha=host.base,
+                              base=dict(ref="master", repo=dict(full_name=TEST_REPO)), head=dict(sha=host.base)))
+        host.poll()
+        self.assertIn(host.base, self.calls[4].implement.call_args.args[0])
+        self.assertIn('"pr": 10', self.calls[4].implement.call_args.args[0])
+        self.assertIn('"pr": 10', self.calls[5].implement.call_args.args[0])
+        prepare = host.prepare_workspace
+
+        def verify_reservation(record, retry):
+            self.assertEqual(self.current()["dependencies"][0]["integration_commit"], host.base)
+            return prepare(record, retry)
+
+        with patch.object(host, "prepare_workspace", side_effect=verify_reservation) as create:
+            host.poll()
+            create.assert_called_once()
+        record = self.current()
+        self.assertEqual(record["status"], "publishing", record.get("reason"))
+        self.assertEqual(record["approved"]["base"], grant["base"])
+        self.assertEqual(record["base"], host.base)
+        self.assertEqual(record["progress"]["corrections"]["plan"], 1)
+        self.assertEqual(record["dependencies"][0]["integration_commit"], host.base)
+
+    def test_private_target_is_required_verified_and_bound_to_the_source(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        private = self.root / "target.json"
+        current = cli["local_config"]()
+        self.assertEqual(current["source"], self.host.workflow_config()["source"])
+        example = json.loads((SCRIPT.parent.parent / "inventory/target.example.json").read_bytes())
+        private.write_text(json.dumps(example))
+        other = cli["local_config"]()
+        self.assertNotEqual(current["files"]["target.json"], other["files"]["target.json"])
+        self.assertNotIn("daybreak_blue", other)
+        self.assertEqual(other["publication"]["base_branch"], "main")
+        with patch.dict(cli["approve"].__globals__, operator=Mock(return_value={"source": current["source"]})):
+            with self.assertRaisesRegex(rt.AttemptError, "diff"):
+                cli["approve"](self.number)
+        github = hs.GitHub(example)
+        response = dict(id=example["repository_id"], full_name=example["repository"],
+                        default_branch="main", private=False)
+        with patch.object(github, "get", return_value=(response, "")):
+            github.verify()
+            for mismatch in (dict(id=999), dict(default_branch="other"), dict(private=True)):
+                with patch.dict(response, mismatch), self.assertRaises(rt.AttemptError):
+                    github.verify()
+        for change in (dict(repository="org/../other"), dict(repository_id=True), dict(workflow="../ci.yml"),
+                       dict(base_branch="-option"), dict(qualification="skip"), dict(token="unexpected")):
+            private.write_text(json.dumps(example | change))
+            with self.assertRaises(rt.AttemptError):
+                cli["local_config"]()
+        private.unlink()
+        with self.assertRaises(FileNotFoundError):
+            cli["local_config"]()
+
+    def test_actions_target_checks_configured_branch_workflow_and_checkout(self):
+        host, hub = self.host, self.host.github
+        host.config["target"].update(base_branch="main", workflow="verify.yaml", qualification="actions")
+        self.publication(self.review("MERGE-READY"))
+        hub.details["/commits/main"] = dict(sha=host.base)
+        host.poll()
+        self.assertEqual(self.pr["base"]["ref"], "main")
+        run = self.hosted()
+        run.update(path=".github/workflows/verify.yaml")
+        for key in list(hub.details):
+            if "ci.yml" in key:
+                hub.details[key.replace("ci.yml", "verify.yaml")] = hub.details.pop(key)
+        artifacts = hub.details["/actions/runs/19/artifacts?per_page=100"]
+        artifact = dict(artifacts["artifacts"][0], name="holy-integration-" + self.pr["merge_commit_sha"] + "-1")
+        artifacts.update(total_count=1, artifacts=[artifact])
+        policy = host.workflow_config()["publication"]
+        rules = hub.pages("/rules/branches/master")
+        with patch.object(hub, "pages", side_effect=lambda path: iter(rules) if path == "/rules/branches/main" else iter(())):
+            with patch.dict(artifact, expired=True), self.assertRaises(rt.AttemptError):
+                hs.publication.hosted(hub, hub, self.pr, policy)
+            report = hs.publication.hosted(hub, hub, self.pr, policy)
+        def save(name, data):
+            return name
+        report["jobs"][-1]["name"] = "AG2 Chromium other"
+        with self.assertRaisesRegex(rt.AttemptError, "provenance"):
+            hs.publication.review_evidence(hub, report, save)
+        hub.details["/actions/jobs/1/logs"] = hub.details["/actions/jobs/3/logs"]
+        evidence = hs.publication.review_evidence(hub, report, save)
+        self.assertIn("job-1.log", evidence["files"])
+
+    def test_operator_configuration_transport(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        source = cli["local_config"]()["source"]
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(stdout="ok")) as run, patch("sys.stdout"):
+            args = SimpleNamespace(operation="apply", revision="f"*64)
+            with self.assertRaises(rt.AttemptError):
+                cli["configuration"](args)
+            run.assert_not_called()
+            args.revision = source
+            cli["configuration"](args)
+            self.assertEqual(run.call_args_list[0].args[0], ["make", "hs5",
+                             "ARGS=--tags workflow -e holy_hs5_source=" + source])
+            self.assertIn("systemd-run", run.call_args.args[0][-1])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"source": source, "rollback": False})
+            run.reset_mock()
+            args.operation = "rollback"
+            cli["configuration"](args)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"source": source, "rollback": True})
+            run.reset_mock()
+            args.operation, args.continue_premerge = "apply", ["42-1-1234abcd"]
+            active = cli["local_config"]()
+            run.return_value.stdout = json.dumps(active)
+            args.continue_premerge = None
+            args.continue_turn = [["73-1-87654321", "00000000-0000-4000-8000-000000000001",
+                                   "0"*40]]
+            args.continue_baseline = [["72-1-12345678", "e"*64,
+                                       "d"*40, "1=23,2=35,3=42,4=42"]]
+            run.reset_mock()
+            cli["configuration"](args)
+            command = run.call_args_list[1].args[0][-1]
+            self.assertIn("holy_hs5_turn=" + ":".join(args.continue_turn[0]), command)
+            self.assertIn("holy_hs5_baseline=" + ":".join(args.continue_baseline[0]), command)
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["baselines"], args.continue_baseline)
+            args.continue_baseline[0][-1] = "1=23,1=35"
+            with self.assertRaises(rt.AttemptError):
+                cli["configuration"](args)
+            args.continue_turn = args.continue_baseline = None
+            args.continue_premerge = ["42-1-1234abcd"]
+            run.reset_mock()
+            args.continue_question = ["42-1-1234abcd", "b"*64]
+            with self.assertRaises(rt.AttemptError):
+                cli["configuration"](args)
+            args.continue_premerge = None
+            cli["configuration"](args)
+            self.assertIn("holy_hs5_question=42-1-1234abcd:" + "b"*64, run.call_args_list[1].args[0][-1])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["question"], args.continue_question)
+            pinned = dict(active["files"], **{"config.toml": "a"*64})
+            previous = dict(active["programs"], **{"holy-hs5.py": "b"*64})
+            args.retain_policy = "c"*64
+            remote = dict(active, files=pinned, programs=previous, source=args.retain_policy, activated={})
+            run.return_value.stdout = json.dumps(remote)
+            with self.assertRaisesRegex(rt.AttemptError, "Active policy changed"):
+                cli["configuration"](args)
+            remote["activated"][args.retain_policy] = active["revision"]
+            run.return_value.stdout = json.dumps(remote)
+            run.reset_mock()
+            cli["configuration"](args)
+            combined = hs.sha(hs.json_bytes(dict(files=pinned, programs=active["programs"])))
+            for call in run.call_args_list[1:3]:
+                self.assertIn("holy_hs5_retain_policy=" + args.retain_policy, call.args[0][-1])
+            self.assertIn("holy_hs5_source=" + combined, run.call_args_list[2].args[0][-1])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]),
+                             dict(source=combined, rollback=False, previous_programs=previous, question=args.continue_question))
+            args.continue_turn = [["43-1-1234abcd", str(uuid.uuid4()), "d"*40]]
+            run.reset_mock()
+            cli["configuration"](args)
+            command = run.call_args_list[1].args[0][-1]
+            self.assertIn("holy_hs5_question=" + ":".join(args.continue_question), command)
+            self.assertIn("holy_hs5_turn=" + ":".join(args.continue_turn[0]), command)
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]),
+                             dict(source=combined, rollback=False, previous_programs=previous,
+                                  question=args.continue_question, turns=args.continue_turn, baselines=[]))
+            args.continue_turn[0][0] = args.continue_question[0]
+            with self.assertRaises(rt.AttemptError):
+                cli["configuration"](args)
+            args.continue_turn = None
+            args.retain_policy = None
+            run.return_value.stdout = json.dumps(active)
+            args.continue_question, args.continue_premerge = None, ["42-1-1234abcd"]
+            run.reset_mock()
+            cli["configuration"](args)
+            self.assertEqual(run.call_args_list[1].args[0], ["make", "hs5", "ARGS=-e holy_hs5_premerge=42-1-1234abcd"])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]),
+                             dict(source=source, rollback=False, previous_programs=active["programs"],
+                                  premerge=args.continue_premerge))
+            run.reset_mock()
+            args.replace_stale_run = 21
+            cli["configuration"](args)
+            self.assertIn(" -e holy_hs5_stale_run=21", run.call_args_list[1].args[0][-1])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["replace_stale_run"], 21)
+            args.continue_premerge.append("43-1-1234abcd")
+            with self.assertRaises(rt.AttemptError):
+                cli["configuration"](args)
+            args.continue_premerge.pop()
+            args.supplement_evidence = "d"*64
+            with self.assertRaises(rt.AttemptError):
+                cli["configuration"](args)
+            args.replace_stale_run = None
+            run.reset_mock()
+            cli["configuration"](args)
+            self.assertIn(" -e holy_hs5_supplement=" + "d"*64, run.call_args_list[1].args[0][-1])
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["supplement_evidence"], "d"*64)
+
+    def hosted(self, conclusion="success", advance_master=False, run_id=19, attempt=1):
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        head, pr, hub = self.ref, self.pr, self.host.github
+        if advance_master:
+            # AR1 retains its approved parent while AT1 lands independently.
+            def include_other(source):
+                original = self.host.git(self.host.canonical, "ls-tree", source)
+                other = original.splitlines()[0].replace("base.txt", "other.txt")
+                return rt.git_text(self.host.worker, self.host.canonical, "mktree",
+                                   input_data=(original+"\n"+other+"\n").encode())
+            self.host.tree = include_other(self.host.base)
+            self.host.base = self.host.git(self.host.canonical, "commit-tree", self.host.tree,
+                                           "-p", self.host.base, "-m", "other documentation")
+            pr["base"]["sha"] = self.host.base
+            hub.details["/commits/master"] = {"sha": self.host.base}
+        tree = self.host.git(self.host.canonical, "merge-tree", "--write-tree", self.host.base, head)
+        merge = self.host.git(self.host.canonical, "commit-tree", tree, "-p", self.host.base, "-p", head, "-m", "CI")
+        pr["merge_commit_sha"] = merge
+        hub.details["/contents/.github/workflows/ci.yml?ref="+merge] = dict(sha="a"*40)
+        hub.details["/git/commits/"+merge] = dict(sha=merge, tree=dict(sha=tree),
+                                                  parents=[dict(sha=self.host.base), dict(sha=head)])
+        for oid in {tree, self.current()["publication"]["tree"]}:
+            rows = self.host.git(self.host.canonical, "ls-tree", "-r", oid).splitlines()
+            hub.details[f"/git/trees/{oid}?recursive=1"] = dict(sha=oid, truncated=False,
+                tree=[dict(mode=row.split()[0], sha=row.split()[2], path=row.split("\t")[1]) for row in rows])
+        run = dict(id=run_id, head_sha=head, head_branch=pr["head"]["ref"], event="pull_request",
+                   path=".github/workflows/ci.yml", pull_requests=[pr], status="completed", conclusion=conclusion,
+                   workflow_id=TEST_TARGET["workflow_id"], check_suite_id=run_id+14, repository=pr["base"]["repo"],
+                   head_repository=pr["head"]["repo"],
+                   run_attempt=attempt, html_url=pr["html_url"]+"/checks")
+        def page(path, key, values):
+            hub.details[path+"per_page=100"] = {"total_count": len(values), key: values}
+        page("/actions/workflows/ci.yml/runs?event=pull_request&head_sha="+head+"&", "workflow_runs", [run])
+        page("/actions/workflows/ci.yml/runs?event=push&head_sha="+self.host.base+"&", "workflow_runs", [])
+        names = ["Rust (ubuntu-latest)", "CI qualification", "Source and provenance",
+                 "Streaming guard (exact PR head)", "Streaming guard (integration)"] + [str(i) for i in range(16)]
+        jobs = [dict(id=i+100*(attempt-1), run_id=run_id, run_attempt=attempt, head_sha=head, head_branch=run["head_branch"],
+                     name=name, conclusion=conclusion, steps=[])
+                for i, name in enumerate(names, 1)]
+        for i, name in ((0, "Preserve required Rust status"), (1, "Require every qualification job to succeed"),
+                        (3, "Qualify streaming guard on exact PR head")):
+            jobs[i]["steps"].append(dict(name=name, conclusion=conclusion))
+        page(f"/actions/runs/{run_id}/attempts/{attempt}/jobs?", "jobs", jobs)
+        hub.details[f'/actions/jobs/{jobs[2]["id"]}/logs'] = (
+            f"2026-12-16T16:41:07Z integration_commit={merge} integration_tree={tree} parents={self.host.base} {head}\n")
+        page("/commits/"+head+"/check-runs?filter=latest&", "check_runs",
+             [dict(jobs[0], app={"id": 15368}, check_suite={"id": run["check_suite_id"]}, status="completed")])
+        page(f"/actions/runs/{run_id}/artifacts?", "artifacts",
+             [dict(name=(f"css-instrumented-{run_id}-{attempt}-"+merge if name == "css-instrumented" else name+"-"+merge+f"-{attempt}"),
+                   workflow_run=dict(id=run_id, head_sha=head), id=i, expired=False,
+                   size_in_bytes=10, digest="sha256:"+"d"*64)
+              for i, name in enumerate(("aj9-debug", "aj9-release", "aj10-debug", "aj10-release",
+                                        "css-instrumented", "ci-1458-head", "ci-1458-integration"))])
+        return run
+
+    def regenerate_merge(self):
+        hub = self.host.github
+        tested = self.pr["merge_commit_sha"]
+        obj = hub.details["/git/commits/"+tested]
+        merge = self.host.git(self.host.canonical, "commit-tree", obj["tree"]["sha"],
+                              "-p", self.host.base, "-p", self.ref, "-m", "regenerated")
+        hub.details["/git/commits/"+merge] = dict(obj, sha=merge)
+        self.pr["merge_commit_sha"] = merge
+        return tested
+
+    def owner_merge(self):
+        hub = self.host.github
+        self.assertEqual(self.current()["status"], "merge-ready")
+        self.assertFalse(self.pr["draft"])
+        self.pr.update(merged=True, state="closed", merged_by={"login": TEST_REPO.split("/")[0]})
+        hub.items[self.number].update(state="closed", state_reason="completed")
+        hub.timeline[self.number] = [{"source": {"issue": {"pull_request": {
+            "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/{self.pr_number}"}}}}]
+        self.host.base = self.pr["merge_commit_sha"]
+        self.host.tree = self.current()["publication"]["merge_tree"]
+        hub.details["/commits/master"] = {"sha": self.host.base}
+        for oid in (self.host.base, self.ref):
+            hub.details["/commits/"+oid] = dict(sha=oid, commit=hub.details["/git/commits/"+oid])
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "accepted", self.current().get("reason"))
+
+    def test_autonomous_queue_retains_approved_base_after_owner_merge(self):
+        self.publication(self.review("MERGE-READY"), automatic=True)
+        host = self.host
+        host.poll()
+        self.hosted()
+        host.poll()
+        original_tree = host.tree
+        queued = copy(self)
+        queued.number, queued.candidate_path = 44, "candidate.txt"
+        queued.planning(dict(artifact="intake", owner_action=""), self.review(),
+                        dict(artifact="plan", owner_action=""), self.review(),
+                        queued.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        self.authorize(self.full_grant(43, "candidate.txt"))
+        host.github.items[43]["title"] = "Requirements changed after approval"
+        self.authorize(self.full_grant(queued.number, queued.candidate_path))
+        grant = host.state()["approvals"]["44"]
+        host.poll()
+        self.assertEqual(set(host.state()["attempts"]), {"42"})
+        self.owner_merge()
+        state = host.state()
+        self.assertIn("requirements changed", state["queue"]["43"])
+        self.assertNotIn("43", state["attempts"])
+        next_issue = state["attempts"]["44"][0]
+        self.assertEqual(next_issue["status"], "publishing", next_issue.get("reason"))
+        self.assertEqual(len(queued.calls), 8)
+        self.assertEqual(next_issue["approved"], grant)
+        self.assertEqual(next_issue["authorization_revision"], rt.sha(rt.json_bytes(grant)))
+        self.assertNotEqual(next_issue["base"], host.base)
+        self.assertEqual((next_issue["base"], next_issue["base_tree"]), (grant["base"], original_tree))
+        with self.assertRaisesRegex(rt.AttemptError, "no longer reachable"):
+            host.applicable_base(grant, host.git(host.canonical, "commit-tree", original_tree, "-m", "unrelated"))
+
+    def land(self, name, text):
+        host = self.host
+        (host.canonical / name).write_text(text)
+        host.git(host.canonical, "add", name)
+        host.git(host.canonical, "commit", "-qm", "owner merged independent issue")
+        host.base = host.git(host.canonical, "rev-parse", "HEAD")
+        host.tree = host.git(host.canonical, "rev-parse", "HEAD^{tree}")
+        host.github.details["/commits/master"] = {"sha": host.base}
+        if getattr(self, "pr", None):
+            self.pr["base"]["sha"] = host.base
+
+    def test_clean_same_rust_file_reviews_combined_tree_without_republishing(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        self.candidate_path = "engine.rs"
+        original = "fn first() {}\n\n// independent functions\n\nfn second() {}\n"
+        self.land(self.candidate_path, original)
+        def edit(path):
+            (path / self.candidate_path).write_text(original.replace("first", "one"))
+            return dict(artifact="first", owner_action="")
+        def review(path):
+            self.assertEqual((path / "candidate/engine.rs").read_text(), original.replace("first", "one"))
+            self.assertEqual((path / "integration/engine.rs").read_text(),
+                             original.replace("first", "one").replace("second", "two"))
+            return self.review("MERGE-READY")
+        self.write_candidate = edit
+        self.publication(self.review("MERGE-READY"), review, delegated=True)
+        host.poll()
+        self.hosted()
+        host.poll()
+        before = self.current()
+        self.land(self.candidate_path, original.replace("second", "two"))
+        host.poll()
+        self.hosted(run_id=20)
+        host.poll()
+        self.assertTrue(self.pr["draft"])
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(after["publication"]["head"], before["publication"]["head"])
+        self.assertEqual(after["qualification"], before["qualification"])
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+        self.assertEqual(self.calls[-1].open.call_args.args[0], before["reviewer_thread"])
+        self.assertIn("semantic conflicts", self.calls[-1].implement.call_args.args[0])
+        report = host.hosted_record(after)
+        self.assertEqual(report["run"], 20)
+        self.assertIn("engine.rs", report["evidence"]["master_changes"]["integrated_files"])
+        with self.assertRaisesRegex(rt.AttemptError, "differs from local Git integration"):
+            hs.publication.integration_evidence(host, host.github, dict(report, integration_tree=host.tree),
+                                                 report["integration"], after["progress"]["candidate"], None)
+
+    def test_rename_conflict_amends_scope_before_first_publication(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        self.candidate_path = "old.rs"
+        original = "fn first() {}\nfn second() {}\nfn third() {}\nfn fourth() {}\n"
+        self.land("old.rs", original)
+        def edit(path):
+            (path/"old.rs").write_text(original.replace("first", "ours"))
+            return dict(artifact="ours", owner_action="")
+        def amend(path):
+            self.assertIn("ours", (path/"candidate/old.rs").read_text())
+            self.assertIn("theirs", (path/"integration/new.rs").read_text())
+            return self.proposal(paths=["old.rs", "new.rs"])
+        def resolve(path):
+            self.assertEqual(self.current()["progress"]["turns"][-1]["verdict"], "APPROVE")
+            self.assertFalse((path/"old.rs").exists())
+            self.assertIn("<<<<<<<", (path/"new.rs").read_text())
+            self.candidate_path = "new.rs"
+            (path/"new.rs").write_text("fn ours() {}\n" + original.replace("first", "theirs"))
+            return dict(artifact="both", owner_action="")
+        self.write_candidate = edit
+        self.publication(amend, self.review(), resolve, self.review(), self.architecture(),
+                         self.review(hs.workflow.FINAL), delegated=True, amendments=True)
+        host.git(host.canonical, "mv", "old.rs", "new.rs")
+        self.land("new.rs", original.replace("first", "theirs"))
+        host.poll()
+        record = self.current()
+        self.assertEqual(self.writes, [])
+        self.assertEqual(record["status"], "publishing", record.get("reason"))
+        self.assertEqual(record["progress"]["scope"]["paths"], ["old.rs", "new.rs"])
+        self.assertEqual(record["progress"]["corrections"]["plan"], 1)
+        self.assertEqual(record["progress"]["corrections"]["implementation"], 1)
+        self.assertEqual([c.open.call_args.kwargs["development"] for c in self.calls[8:11]], [False, False, True])
+        host.poll()
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        self.assertEqual(self.current()["publication"]["parents"], [host.base])
+
+    def test_text_conflict_repairs_same_draft_and_requalifies(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        self.candidate_path = "tracker.md"
+        def resolve(path):
+            text = (path / self.candidate_path).read_text()
+            self.assertIn("<<<<<<<", text)
+            self.assertIn("other issue", text)
+            self.assertIn("implementation", text)
+            (path / self.candidate_path).write_text("other issue\nimplementation\n")
+            return dict(artifact="preserved both entries", owner_action="")
+        self.publication(self.review("MERGE-READY"), resolve, self.review(), self.architecture(),
+                         self.review(hs.workflow.FINAL), self.review("MERGE-READY"), delegated=True)
+        host.poll()
+        self.hosted()
+        host.poll()
+        before = self.current()
+        self.land(self.candidate_path, "other issue\n")
+        self.pr.update(mergeable=False, merge_commit_sha=None)
+        # Interrupt after each real Git mutation, then after the final ledger write.
+        # Recovery must complete only the missing steps of the same three-way result.
+        run, update = host.worker.run, host.ledger.update
+        applied = []
+        def interrupt_git(argv, cwd, **kwargs):
+            result = run(argv, cwd, **kwargs)
+            for step in ("apply", "read-tree", "update-ref"):
+                if str(cwd) == before["workspace"] and step in argv:
+                    applied.append(step)
+                    if step == "update-ref":
+                        hs.request_stop()
+                        host.monitored(self.current())()  # Observe the stop without waiting for a poll interval.
+                    raise KeyboardInterrupt
+            return result
+        def interrupt_checkpoint(record, **changes):
+            update(record, **changes)
+            if "base_tree" in changes:
+                applied.append("checkpoint")
+                raise KeyboardInterrupt
+        steps = ["apply", "read-tree", "update-ref", "checkpoint"]
+        with patch.object(host.worker, "run", interrupt_git), patch.object(host.ledger, "update", interrupt_checkpoint):
+            for i, step in enumerate(steps, 1):
+                if step == "update-ref":
+                    with patch.object(hs, "STOP", False):
+                        host.poll()
+                    self.assertEqual(self.current()["status"], "answered")
+                else:
+                    with self.assertRaises(KeyboardInterrupt):
+                        host.poll()
+                self.assertEqual(applied, steps[:i])
+                p = self.current()["progress"]
+                self.assertEqual(p["turns"], before["progress"]["turns"])
+                self.assertFalse(p["pending"])
+                if step == "apply":
+                    retained = p["reconciling"]
+                    path = Path(before["workspace"]) / self.candidate_path
+                    result = path.read_bytes()
+                    path.write_bytes(b"unexpected change\n")
+                    with self.assertRaisesRegex(rt.AttemptError, "differs from integration checkpoint"):
+                        host.reconcile_candidate(self.current(), host.evidence_dir(before))
+                    self.assertEqual(path.read_bytes(), b"unexpected change\n")
+                    path.write_bytes(result)
+                if step == "checkpoint":
+                    self.assertEqual(p["candidate"], retained["target"])
+                    self.assertEqual(p["reconciliations"], [retained["change"]])
+                else:
+                    self.assertEqual(p["candidate"], before["progress"]["candidate"])
+                    self.assertEqual(p["reconciling"], retained)
+                host.recover()
+                self.assertEqual(self.current()["status"], "answered")
+        self.assertEqual(len(self.calls), 9)
+        host.poll()
+        fixed = self.current()
+        self.assertEqual(fixed["status"], "publishing", fixed.get("reason"))
+        self.assertTrue(self.pr["draft"])
+        self.assertNotIn("ready_sha256", fixed["publication"])
+        self.assertEqual(fixed["progress"]["corrections"]["hosted"], 1)
+        self.assertNotIn("publication_retries", fixed)
+        self.assertEqual(self.transitions, [])
+        self.assertEqual(fixed["base"], host.base)
+        self.assertEqual(fixed["progress"]["turns"][:-4], before["progress"]["turns"])
+        self.assertEqual(fixed["progress"]["reconciliations"][0]["conflicts"], [self.candidate_path])
+        self.assertEqual(self.calls[9].open.call_args.args[0], before["thread"])
+        self.assertEqual(self.calls[10].open.call_args.args[0], before["reviewer_thread"])
+        hs.workflow.verify_draft(fixed, host.answers(fixed["progress"]))
+        self.crash = "/git/refs/heads/" + fixed["branch"]
+        with self.assertRaises(KeyboardInterrupt):
+            host.poll()
+        host.poll()
+        self.assertEqual(host.git(host.canonical, "show", self.ref+":tracker.md"), "other issue\nimplementation")
+        self.assertEqual(self.current()["publication"]["parents"], [before["publication"]["head"], host.base])
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.assertEqual(self.writes.count("/git/commits"), 2)
+        self.pr["mergeable"] = True
+        self.hosted(run_id=20)
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        for key in ("id", "thread", "reviewer_thread", "approved", "authorization_revision"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(after["publication"]["pr"], before["publication"]["pr"])
+        self.assertEqual(after["publication"]["ci_run"], 20)
+        self.assertEqual(after["qualification"][0]["source_tree"], after["publication"]["tree"])
+        self.assertNotEqual(after["qualification"][0]["log"], before["qualification"][0]["log"])
+
+    def test_clean_merge_semantic_drift_needs_fresh_reviews(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        def incompatible(path):
+            self.assertIn("new contract", (path/"integration/contract.rs").read_text())
+            return self.review("NOT READY", A=["caller violates new contract"], next_prompt="adapt caller")
+        def fix(path):
+            self.assertIn("new contract", (path/"contract.rs").read_text())
+            (path/self.candidate_path).write_text("adapted caller\n")
+            return dict(artifact="adapt caller", owner_action="")
+        self.publication(incompatible, fix, self.review(), self.architecture(), self.review(hs.workflow.FINAL),
+                         self.review("MERGE-READY"), delegated=True)
+        host.poll()
+        old = self.ref
+        self.land("contract.rs", "// new contract\n")
+        self.hosted(run_id=21)
+        host.poll()
+        host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "hosted-ci", record.get("reason"))
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(record["publication"]["parents"], [old, host.base])
+        self.assertIn("adapt caller", self.calls[9].implement.call_args.args[0])
+        self.assertEqual(record["qualification"][0]["log"], "qualification-10-1.log")
+        self.assertEqual([turn.get("verdict") for turn in record["progress"]["turns"][-4:]],
+                         [None, "APPROVE", "READY FOR EXTERNAL REVIEW", hs.workflow.FINAL])
+        self.hosted(run_id=22)
+        host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        self.assertEqual(self.current()["publication"]["ci_run"], 22)
+
+    def test_autonomous_two_prs_requalify_survivor_after_owner_merge(self):
+        self.host.config["implementation_seconds"] = 90
+        peer = copy(self)
+        peer.number, peer.pr_number, peer.candidate_path = 43, 76, "other.txt"
+        peer.host = copy(self.host)
+        peer.host.slot = 1
+        peer.host.github = copy(self.host.github)  # Separate clients, shared repository and ledger.
+        for i, worker in enumerate((self, peer)):
+            worker.publication(self.review("MERGE-READY"), self.review("MERGE-READY"),
+                               delegated=True, capacity=2)
+            worker.host.poll()
+            worker.hosted(run_id=19+i)["pull_requests"] = []
+            worker.host.poll()
+            self.assertEqual(worker.current()["status"], "merge-ready", worker.current().get("reason"))
+        original = self.current()
+        peer.owner_merge()
+        self.host.base, self.host.tree = peer.host.base, peer.host.tree
+        self.pr["base"]["sha"] = self.host.base
+        # The PR shows the merge before the branch endpoint. Withdraw immediately and wait.
+        with patch.dict(self.host.github.details, {"/commits/master": {"sha": original["base"]}}):
+            self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(self.transitions, [])
+        self.assertEqual(self.current()["status"], "hosted-ci")
+        # Lose both PATCH replies. Restart must observe each effect without repeating it.
+        for state in ("closed", "open"):
+            self.crash = state
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            self.assertEqual(self.pr["state"], state)
+            self.assertTrue(self.pr["draft"])
+            self.assertNotIn("ready_sha256", self.current()["publication"])
+            self.host.recover()
+        self.host.poll()
+        self.host.poll()  # The old run is still the latest, with no PR links.
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 9)
+        run = self.hosted(run_id=21)
+        run.update(status="in_progress", pull_requests=[])
+        self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        run["status"] = "completed"
+        self.host.poll()
+        current = self.current()
+        self.assertEqual(current["status"], "merge-ready", current.get("reason"))
+        self.assertFalse(self.pr["draft"])
+        self.assertEqual(self.transitions, ["closed", "open"])
+        self.assertNotIn("publication_retries", current)
+        self.assertEqual(current["publication"]["qualified_base"], peer.host.base)
+        self.assertEqual(current["publication"]["ci_run"], 21)
+        self.assertNotEqual(current["publication"]["ready_sha256"], original["publication"]["ready_sha256"])
+        for name in ("head", "tree", "pr", "node"):
+            self.assertEqual(current["publication"][name], original["publication"][name])
+        self.assertEqual(current["progress"]["turns"][:-1], original["progress"]["turns"])
+        self.assertEqual(self.calls[-1].open.call_args.args[0], original["reviewer_thread"])
+        self.assertEqual(len(self.calls), 10)
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.assertEqual(peer.current()["status"], "accepted")
+        self.owner_merge()
+
+    def test_autonomous_master_advances_while_draft_still_shows_qualified_base(self):
+        self.host.config["implementation_seconds"] = 90
+        self.publication(self.review("MERGE-READY"), self.review("MERGE-READY"), delegated=True)
+        host = self.host
+        host.poll()
+        self.hosted()["pull_requests"] = []
+        host.poll()
+        original = self.current()
+        self.assertEqual(original["status"], "merge-ready", original.get("reason"))
+        # AQ1: master advanced but the PR and its test merge still describe the old integration.
+        host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "independent")
+        host.github.details["/commits/master"] = {"sha": host.base}
+        host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(self.transitions, ["closed", "open"])
+        self.assertEqual(self.current()["publication"]["refresh"], "waiting")
+        self.assertIn("Fresh CI pending", self.pr["body"])
+        host.poll()
+        self.pr["base"]["sha"] = host.base
+        host.poll()  # The old merge commit can lag the base too.
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 9)
+        self.hosted(run_id=21)["pull_requests"] = []
+        host.poll()
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(self.transitions, ["closed", "open"])
+        self.assertNotIn("publication_retries", after)
+        self.assertEqual(after["publication"]["qualified_base"], host.base)
+        self.assertEqual(after["publication"]["ci_run"], 21)
+        for key in ("head", "tree", "pr", "node"):
+            self.assertEqual(after["publication"][key], original["publication"][key])
+        self.assertEqual(after["progress"]["turns"][:-1], original["progress"]["turns"])
+        self.assertEqual(self.calls[-1].open.call_args.args[0], original["reviewer_thread"])
+
+    def test_autonomous_successive_integrations_preserve_review_history(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        self.publication(*(self.review("MERGE-READY") for _ in range(4)), delegated=True)
+        host.poll()
+        self.land("initial.md", "independent change\n")
+        self.hosted()  # GitHub already has a run for this new integration.
+        host.poll()
+        host.poll()
+        original = self.current()
+        self.assertEqual(original["status"], "merge-ready", original.get("reason"))
+        self.assertEqual(self.transitions, [])
+        folder = host.evidence_dir(original)
+        retained = {}
+        for i in range(1, 4):
+            before = self.current()["progress"]
+            n = len(before["turns"])
+            retained[folder / f"review-{n}.json"] = (folder / "review.json").read_bytes()
+            retained[folder / before["hosted_file"]] = rt.json_bytes(host.hosted_record(self.current()))
+            if i == 2:
+                # Another merge during an interrupted close needs only the outstanding reopen.
+                self.land("intermediate.md", "one more change\n")
+                self.crash = "closed"
+                with self.assertRaises(KeyboardInterrupt):
+                    host.poll()
+                host.recover()
+            self.land(f"other-{i}.md", f"independent change {i}\n")
+            host.poll()
+            host.poll()  # Polling the same stale run cannot trigger another close or review.
+            self.assertTrue(self.pr["draft"])
+            self.assertEqual(self.transitions, ["closed", "open"] * i)
+            self.assertEqual(len(self.calls), n)
+            self.hosted(run_id=19+i)
+            host.poll()
+            host.poll()
+            current = self.current()
+            self.assertEqual(current["status"], "merge-ready", current.get("reason"))
+            self.assertFalse(self.pr["draft"])
+            for key in ("id", "thread", "reviewer_thread", "approved", "authorization_revision"):
+                self.assertEqual(current[key], original[key])
+            pub, progress = current["publication"], current["progress"]
+            for key in ("pr", "node", "head", "tree"):
+                self.assertEqual(pub[key], original["publication"][key])
+            self.assertEqual(pub["refresh_for"], [self.ref, host.base])
+            self.assertEqual(pub["qualified_base"], host.base)
+            self.assertEqual(progress["turns"][:-1], before["turns"])
+            review, report = progress["turns"][-1], host.hosted_record(current)
+            self.assertEqual((report["run"], report["base"], report["head"]), (19+i, host.base, self.ref))
+            self.assertEqual(review["hosted_sha256"], pub["ready_sha256"])
+            self.assertEqual(review["verdict"], "MERGE-READY")
+            self.assertEqual(self.calls[-1].open.call_args.args[0], original["reviewer_thread"])
+            self.assertTrue(all(path.read_bytes() == data for path, data in retained.items()))
+        self.assertNotIn("publication_retries", current)
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        # A failed publication on the same pair still has only one retry.
+        args = SimpleNamespace(action="retry", issue=self.number)
+        with patch.object(host, "check_source", side_effect=rt.AttemptError("stale readiness")):
+            host.poll()
+        hs.update_controls(host, args)
+        with patch.object(host, "check_source", side_effect=rt.AttemptError("unavailable", "awaiting")):
+            host.poll()
+        with self.assertRaisesRegex(rt.AttemptError, "Cannot replay"):
+            hs.update_controls(host, args)
+        self.assertEqual(self.current()["publication_retries"], 1)
+        self.assertEqual(self.transitions, ["closed", "open"] * 3)
+
+    def test_first_ci_refresh_tested_an_ancestor_before_any_premerge_review(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        # Original installations stored the action IDs and model override in TOML.
+        original = (hs.WORKFLOW / "config.toml").read_text().replace(
+            'qualification = """\n' + current["policy"]["qualification"] + '"""\n', '')
+        original += '\n[daybreak_blue]\nissue = 73\nmodel = "gpt-6-sol"\n'
+        fields = "".join(f"{key} = {json.dumps(TEST_TARGET[key])}\n"
+                         for key in ("actions_app", "required_check", "workflow_id"))
+        original = original.replace("[publication]\n", "[publication]\n" + fields)
+        with self.assertRaises(rt.AttemptError):
+            hs.workflow.legacy_ci_files(original.replace("workflows = 2", "workflows = 1"), current)
+        files = hs.workflow.legacy_ci_files(original, current)
+        prior = current | hs.workflow.identity(files, programs, {k: v for k, v in host.config.items() if k != "target"})
+        with patch.object(host, "workflow_config", return_value=prior):
+            self.publication(self.review("MERGE-READY"), delegated=True, capacity=host.config["backlog"])
+            host.poll()
+            self.hosted()["pull_requests"] = []
+            old = self.pr["merge_commit_sha"]
+            self.land("peer.md", "owner merge\n")
+            host.poll()
+            self.hosted(run_id=21)
+            new = self.pr["merge_commit_sha"]
+            artifacts = host.github.details["/actions/runs/21/artifacts?per_page=100"]["artifacts"]
+            for item in artifacts:
+                item["name"] = item["name"].replace(new, old)
+            host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], "Actions tested the previous integration")
+        self.assertNotIn("ci_run", blocked["publication"])
+        self.assertEqual(self.transitions, ["closed", "open"])
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        shutil.copytree(hs.WORKFLOW, root / prior["source"])
+        (root / prior["source"] / "config.toml").write_text(original)
+        (self.root / "active").symlink_to(root / prior["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+            state["attempts"]["42"][-1]["reason"] = hs.publication.COMMIT_CHANGED
+        request = dict(source=current["source"], rollback=False, previous_programs=programs, premerge=[blocked["id"]])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, replace_stale_run=21, legacy_source="b"*64))
+        request["legacy_source"] = prior["source"]
+        host.activate(dict(request, replace_stale_run=21))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        obj = host.github.details["/git/commits/"+old]
+        unrelated = host.git(host.canonical, "commit-tree", host.tree, "-m", "unrelated")
+        for change in (dict(tree={"sha": "a"*40}), dict(parents=obj["parents"][::-1]),
+                       dict(parents=[dict(sha=unrelated), dict(sha=self.ref)])):
+            with patch.dict(obj, change), self.assertRaises(rt.AttemptError):
+                host.publish_or_review(self.current(), host.github)
+        self.assertEqual(self.transitions, ["closed", "open"])
+        host.poll()
+        host.poll()
+        self.assertEqual(self.transitions, ["closed", "open"] * 2)
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(self.current()["publication"]["stale_runs"], [19, 21])
+        self.hosted(run_id=22)
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(after["publication"]["ci_run"], 22)
+        self.assertEqual(len(self.calls), 9)
+        for key in ("id", "approved", "authorization_revision", "thread", "reviewer_thread"):
+            self.assertEqual(after[key], blocked[key])
+        for key in ("candidate", "corrections"):
+            self.assertEqual(after["progress"][key], blocked["progress"][key])
+
+    def test_premerge_reopened_run_checked_out_previous_integration(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        history = {}
+
+        def finish_run(run_id):
+            self.hosted(run_id=run_id)
+            # GitHub returns the latest Rust check in each suite for this head.
+            runs = f"/actions/workflows/ci.yml/runs?event=pull_request&head_sha={self.ref}&per_page=100"
+            checks = f"/commits/{self.ref}/check-runs?filter=latest&per_page=100"
+            for url, key in ((runs, "workflow_runs"), (checks, "check_runs")):
+                page = host.github.details[url]
+                page[key].extend(history.get(key, []))
+                page["total_count"] = len(page[key])
+                history[key] = page[key]
+
+        with patch.object(host, "workflow_config", return_value=prior):
+            self.publication(self.review("MERGE-READY"), self.review("MERGE-READY"),
+                             delegated=True, capacity=host.config["backlog"])
+            host.poll()
+            finish_run(19)
+            host.poll()
+            original = self.current()
+            host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "other")
+            host.github.details["/commits/master"] = {"sha": host.base}
+            host.poll()
+            # The run links the new base, but its event captured the old GitHub test merge.
+            self.pr["base"]["sha"] = host.base
+            finish_run(21)
+            artifacts = host.github.details["/actions/runs/21/artifacts?per_page=100"]["artifacts"]
+            for a in artifacts:
+                a["name"] = a["name"].replace(self.pr["merge_commit_sha"], original["publication"]["integration"])
+            host.poll()
+            host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], "Actions tested the previous integration")
+        self.assertEqual(self.transitions, ["closed", "open"])
+        self.assertEqual(len(self.calls), 9)
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+            # The deployed version stopped at the duplicate checks before inspecting artifacts.
+            state["attempts"]["42"][-1]["reason"] = "Required check belongs to a different Actions suite, job or attempt"
+        request = dict(source=current["source"], rollback=False, previous_programs=programs, premerge=[blocked["id"]])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        host.activate(dict(request, replace_stale_run=21))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        with self.assertRaisesRegex(rt.AttemptError, "Required check belongs"):
+            hs.publication.hosted(host.github, host.github, self.pr, current["publication"])
+        with patch.dict(history["check_runs"][0], check_suite={"id": 999}), self.assertRaisesRegex(
+                rt.AttemptError, "Required check belongs"):
+            host.publish_or_review(self.current(), host.github)
+        with patch.dict(artifacts[-1], expired=True), self.assertRaisesRegex(rt.AttemptError, "Missing integration"):
+            host.publish_or_review(self.current(), host.github)
+        self.assertEqual(self.transitions, ["closed", "open"])
+        host.poll()
+        host.poll()
+        self.assertEqual(self.transitions, ["closed", "open"] * 2)
+        self.assertEqual(self.current()["publication"]["stale_runs"], [19, 21])
+        self.assertEqual(len(self.calls), 9)
+        finish_run(22)
+        tested = self.regenerate_merge()
+        # The previous dispatcher blocked before saving a report or starting a turn.
+        host.record_error(self.current(), rt.AttemptError("Missing integration evidence for this Actions run and attempt"))
+        with host.ledger.transaction(write=True) as state:
+            state["paused"] = True
+            state["attempts"]["42"][-1]["premerge_configuration"] = prior["revision"]
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, replace_stale_run=22))
+        host.activate(request)
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(self.transitions, ["closed", "open"] * 2)
+        self.assertEqual(len(self.calls), 10)
+        self.assertEqual(after["publication"]["integration"], tested)
+        report = host.hosted_record(after)
+        self.assertEqual(report["integration"], tested)
+        self.assertEqual(report["evidence"]["equivalent_merge_at_review"], self.pr["merge_commit_sha"])
+        self.assertNotIn("publication_retries", after)
+        self.assertEqual(after["publication"]["replacement"], 21)
+        self.assertEqual(after["publication"]["ci_run"], 22)
+        self.assertEqual(after["progress"]["turns"][:-1], original["progress"]["turns"])
+        self.assertEqual(self.calls[-1].open.call_args.args[0], original["reviewer_thread"])
+        self.owner_merge()
+
+    def test_premerge_activation_keeps_existing_draft_refresh_reservation(self):
+        host = self.host
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        self.publication(self.review("MERGE-READY"), delegated=True, capacity=host.config["backlog"])
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"]["42"][-1]["premerge_configuration"] = prior["revision"]
+        with patch.object(host, "workflow_config", return_value=prior):
+            host.poll()
+            self.hosted()
+            host.poll()
+            host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "other")
+            host.github.details["/commits/master"] = {"sha": host.base}
+            with patch.object(host, "baseline", return_value=(self.pr["base"]["sha"], host.tree)):
+                host.poll()  # Stop before the first PATCH, with the original PR base still visible.
+        waiting = self.current()
+        self.assertEqual(waiting["publication"]["refresh"], "draft")
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        request = dict(source=current["source"], rollback=False, previous_programs=programs,
+                       premerge=[waiting["id"]])
+        for reason in ("different blocker", "PR base did not converge with master", None):
+            with host.ledger.transaction(write=True) as state:
+                state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+                record = state["attempts"]["42"][-1] = dict(waiting)
+                if reason:
+                    record.update(status="blocked", reason=reason, resume_status="hosted-ci")
+            if reason == "different blocker":
+                with self.assertRaisesRegex(rt.AttemptError, "Not waiting"):
+                    host.activate(request)
+                continue
+            host.activate(request)
+            self.assertEqual(self.current(), dict(waiting, premerge_configuration=current["revision"]))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        self.assertEqual(self.transitions, ["closed", "open"])
+        self.assertNotIn("publication_retries", self.current())
+
+    def test_publication_empty_run_pr_links_require_exact_check_and_integration(self):
+        self.publication(self.review("MERGE-READY"))
+        self.host.poll()
+        run = self.hosted(advance_master=True)
+        hub = self.host.github
+        policy = self.host.workflow_config()["publication"]
+        def verify():
+            return hs.publication.hosted(hub, hub, self.pr, policy)
+
+        run["pull_requests"] = [dict(self.pr, number=76)]
+        self.assertIsNone(verify())
+        run["pull_requests"] = []
+        with patch.dict(run, workflow_id=999):
+            self.assertIsNone(verify())
+        check = hub.details[f"/commits/{self.ref}/check-runs?filter=latest&per_page=100"]["check_runs"][0]
+        for mismatch in (dict(check_suite={"id": 99}), dict(id=99)):
+            with patch.dict(check, mismatch), self.assertRaisesRegex(rt.AttemptError, "Required check"):
+                verify()
+        artifact = hub.details["/actions/runs/19/artifacts?per_page=100"]["artifacts"][0]
+        for mismatch in (dict(name="aj9-debug-"+"f"*40+"-1"), dict(name=artifact["name"][:-1]+"2"),
+                         dict(workflow_run=dict(id=20, head_sha=self.ref))):
+            with patch.dict(artifact, mismatch), self.assertRaisesRegex(rt.AttemptError, "integration evidence"):
+                verify()
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 9)
+
+    def test_publication_regenerated_merge_requires_matching_parents_tree_and_provenance(self):
+        self.publication(self.review("MERGE-READY"))
+        self.host.poll()
+        self.hosted(advance_master=True)
+        hub = self.host.github
+        policy = self.host.workflow_config()["publication"]
+        tested = self.regenerate_merge()
+        current = self.pr["merge_commit_sha"]
+
+        def verify():
+            return hs.publication.hosted(hub, hub, self.pr, policy)
+
+        report = verify()
+        self.assertEqual(report["integration"], tested)
+        self.assertNotEqual(tested, current)
+        for oid in (tested, current):
+            obj = hub.details["/git/commits/"+oid]
+            for change in (dict(tree={"sha": "a"*40}), dict(parents=obj["parents"][::-1]),
+                           dict(parents=[{"sha": "b"*40}, obj["parents"][1]]), dict(parents=obj["parents"][:1])):
+                with patch.dict(obj, change), self.assertRaisesRegex(rt.AttemptError, "parents or tree"):
+                    verify()
+        artifacts = hub.details["/actions/runs/19/artifacts?per_page=100"]["artifacts"]
+        with patch.dict(artifacts[-1], expired=True), self.assertRaisesRegex(rt.AttemptError, "Missing integration"):
+            verify()
+        with patch.dict(artifacts[0], name=artifacts[-1]["name"].replace(tested, current)), self.assertRaisesRegex(
+                rt.AttemptError, "ambiguous"):
+            verify()
+        with patch.dict(artifacts[0], name=artifacts[0]["name"].replace(tested, current)), self.assertRaisesRegex(
+                rt.AttemptError, "Conflicting integration"):
+            verify()
+        log = "/actions/jobs/3/logs"
+        with patch.dict(hub.details, {log: hub.details[log].replace(tested, current)}):
+            self.host.poll()
+        self.assertIn("provenance", self.current()["reason"])
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(len(self.calls), 8)
+
+    def test_publication_recovery_readiness_and_closeout(self):
+        self.publication(self.review("MERGE-READY"))
+        for path in ("/git/refs", "/pulls"):
+            self.crash = path
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            self.host.recover()
+        self.host.poll()
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        self.assertTrue(self.pr["draft"])
+        run = self.hosted(advance_master=True)
+        run["status"] = "in_progress"
+        self.host.poll()
+        self.assertEqual(len(self.calls), 8)
+        run["status"] = "completed"
+        self.crash = "/graphql"
+        with self.assertRaisesRegex(rt.AttemptError, "Lost ready reply"):
+            self.host.poll()
+        self.assertEqual(self.current()["status"], "premerge-approved")
+        self.assertFalse(self.pr["draft"])
+        self.host.recover()
+        self.host.poll()
+        self.assertEqual(len(self.calls), 9)
+        self.assertEqual(self.writes.count("/graphql"), 1)
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        self.assertNotEqual(self.current()["publication"]["merge_tree"], self.current()["publication"]["tree"])
+        self.assertFalse(self.pr["draft"])
+        self.assertEqual(self.host.state()["attempts"]["42"][1], self.draft)
+        self.assertEqual(self.calls[-1].open.call_args.args[0], self.draft["reviewer_thread"])
+        self.host.approve(43)
+        self.pr.update(merged=True, state="closed", merged_by={"login": TEST_REPO.split("/")[0]})
+        hub = self.host.github
+        self.host.poll()
+        self.assertNotIn("43", self.host.state()["attempts"])
+        hub.items[42].update(state="closed", state_reason="completed")
+        hub.timeline[42] = [{"source": {"issue": {"pull_request": {
+            "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/75"}}}}]
+        self.host.base = self.pr["merge_commit_sha"]
+        for oid in (self.host.base, self.ref):
+            hub.details["/commits/"+oid] = dict(sha=oid, commit=hub.details["/git/commits/"+oid])
+        self.host.app = FixtureHost.app.__get__(self.host)
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "accepted", self.current().get("reason"))
+        self.assertEqual(self.host.state()["attempts"]["43"][0]["status"], "review-ready")
+
+    def test_publication_failure_requalification_and_drift(self):
+        self.host.config["implementation_seconds"] = 90
+        def repair(path):
+            (path/"candidate.txt").write_text("repair\n")
+            return dict(artifact="repair", owner_action="")
+        self.publication(self.review("NOT READY", A=["wrong boundary"]), repair, self.review(),
+                         self.architecture(), self.review(hs.workflow.FINAL), self.review("MERGE-READY"))
+        self.host.poll()
+        before = self.ref
+        self.hosted("failure")
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        self.assertNotEqual(before, self.ref)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.assertTrue(self.pr["draft"])
+        self.assertIn("test regression", self.calls[8].implement.call_args.args[0])
+        self.assertIn("wrong boundary", self.calls[9].implement.call_args.args[0])
+        self.assertEqual(self.calls[9].open.call_args.args[0], self.draft["thread"])
+        self.assertEqual(self.current()["progress"]["candidate"]["qualification"][0]["log"], "qualification-10-1.log")
+        self.hosted()
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        self.pr["head"]["sha"] = "e"*40
+        self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(self.current()["status"], "blocked")
+
+    def test_publication_waits_for_previous_pr_head_after_fast_forward(self):
+        def repair(path):
+            (path / "candidate.txt").write_text("repair\n")
+            return dict(artifact="repair", owner_action="")
+        self.publication(self.review("NOT READY", A=["lint"]), repair, self.review(),
+                         self.architecture(), self.review(hs.workflow.FINAL))
+        self.host.poll()
+        old = self.ref
+        self.hosted("failure")
+        request = self.host.github.request
+        def delayed(method, path, *args, **kwargs):
+            result = request(method, path, *args, **kwargs)
+            if method == "PATCH" and path.startswith("/git/refs/"):
+                self.pr["head"]["sha"] = old
+            return result
+        with patch.object(self.host.github, "request", delayed):
+            self.host.poll()
+        saved = self.current()
+        self.assertEqual(saved["status"], "publishing", saved.get("reason"))
+        self.assertEqual(saved["publication"]["target"], self.ref)
+        self.assertNotEqual(old, self.ref)
+        for _ in range(2):
+            self.host.poll()
+            self.assertEqual(self.current()["publication"]["head_wait"], saved["publication"]["head_wait"])
+            self.assertEqual(self.current()["status"], "publishing")
+        self.pr["head"]["sha"] = self.ref
+        self.host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "hosted-ci", after.get("reason"))
+        self.assertEqual(after["publication"]["head"], self.ref)
+        self.assertEqual(after["progress"], saved["progress"])
+        self.assertEqual(self.writes.count("/git/commits"), 2)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+
+    def test_blocked_publication_only_reconciles_exact_remote_target(self):
+        def repair(path):
+            (path / "candidate.txt").write_text("fixed\n")
+            return dict(artifact="fixed", owner_action="")
+        self.publication(self.review("NOT READY", A=["lint"]), repair, self.review(),
+                         self.architecture(), self.review(hs.workflow.FINAL))
+        self.host.poll()
+        self.hosted("failure")
+        self.crash = "/git/refs/heads/" + self.current()["branch"]
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        stopped = dict(self.current(), status="blocked", resume_status="publishing",
+                       reason=hs.publication.PR_CHANGED)
+        target = self.ref
+        commit = self.host.github.details["/git/commits/"+target]
+        for obj, change in [(self.pr, dict(node_id="another")), (commit, dict(parents=[])),
+                            (commit, dict(tree=dict(sha="0"*40))), (self.pr["head"], dict(sha="e"*40)),
+                            (self.pr, dict(auto_merge=True)), (self.pr, dict(body="unrelated")), (self.pr, {})]:
+            with self.host.ledger.transaction(write=True) as state:
+                state["attempts"]["42"][-1] = stopped
+            self.ref = target if change else stopped["publication"]["head"]
+            with patch.dict(obj, change):
+                self.host.poll()
+                self.assertEqual(self.current()["status"], "blocked")
+        self.ref = target
+        with self.host.ledger.transaction(write=True) as state:
+            state["attempts"]["42"][-1] = stopped
+        error = rt.AttemptError("GitHub unavailable", "awaiting", True, time.time()+60)
+        with patch.object(self.host.github, "verify", side_effect=error), self.assertRaises(rt.AttemptError):
+            self.host.poll_publication(stopped)
+        self.assertEqual(self.current(), stopped)
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "hosted-ci", self.current().get("reason"))
+        self.assertEqual(self.current()["progress"], stopped["progress"])
+        self.assertEqual(self.writes.count("/git/commits"), 2)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.assertEqual(self.writes.count("/git/refs/heads/"+stopped["branch"]), 1)
+
+    def test_exhausted_hosted_amendment_keeps_candidate_and_checks(self):
+        host = self.host
+        host.config.update(implementation_seconds=300, qualification_seconds=300)
+        path, cmd = "fixture.snap", "cargo test -p css --test model_golden --locked --offline".split()
+        scope = self.proposal()["scope"]
+        plan = self.proposal(paths=scope["paths"]+[path], commands=scope["commands"]+[cmd])
+        def repair(workspace):
+            (workspace / path).write_text("reviewed snapshot\n")
+            return dict(artifact="fixture", owner_action="")
+        self.publication(self.review("NOT READY", A=["snapshot"], amend_plan=True,
+                                     next_prompt=path+" `"+" ".join(cmd)+"`"), plan, self.review(), repair,
+                         self.review(), self.architecture(), self.review(hs.workflow.FINAL),
+                         delegated=True, amendments=True)
+        host.poll()
+        self.hosted("failure")
+        with host.ledger.transaction(write=True) as state:
+            p = state["attempts"]["42"][-1]["progress"]
+            p["corrections"]["plan"] = 6
+            p["plan_extension"] = dict(allocation=dict(corrections=dict(new_limit=6)))
+        host.poll()
+        before = self.current()
+        self.assertEqual(before["reason"], hs.workflow.exhausted("plan"))
+        binding = host.owner_question(host.state(), 42)["binding"]
+        decision = dict(binding=binding, response="fixture only", extend_corrections=1,
+                        amend_path=path, amend_command=cmd)
+        for change in (dict(amend_path="other"), dict(amend_command=["cargo", "build"]),
+                       dict(amend_path="snap"), dict(amend_command=["cargo", "test"]),
+                       dict(amend_command=cmd[:-2]+["--locked --offline"]),
+                       dict(extend_implementation=1), dict(extend_corrections=2),
+                       dict(binding=dict(binding, head="a"*40))):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision | change)
+        host.answer(42, decision)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        queued = self.current()
+        for key in ("thread", "reviewer_thread", "approved", "implementation_left", "qualification_left", "publication"):
+            self.assertEqual(queued[key], before[key])
+        self.assertEqual(queued["progress"]["corrections"], dict(before["progress"]["corrections"], plan=7))
+        self.assertEqual(queued["progress"]["plan_extension"], before["progress"]["plan_extension"])
+        host.poll()
+        for call in self.calls[9:11]:
+            self.assertFalse(call.open.call_args.kwargs["development"])
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(after["publication"]["paths"], plan["scope"]["paths"])
+        self.assertEqual([q["argv"] for q in after["qualification"]], plan["scope"]["commands"])
+        hs.workflow.verify_draft(after, host.answers(after["progress"]))
+
+    def test_publication_source_and_budget(self):
+        self.publication(self.review("NOT READY", A=["defect"]), budget=0)
+        self.host.poll()
+        self.hosted("failure")
+        self.host.poll()
+        self.assertIn("budget exhausted", self.current()["reason"])
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(len(self.calls), 9)
+
+    def test_premerge_blocked_failure_rechecks_full_rerun_on_original_draft(self):
+        self.host.config["implementation_seconds"] = 90
+        self.publication(self.review("BLOCKED", A=["mandatory job failed"]), self.review("MERGE-READY"),
+                         delegated=True)
+        host = self.host
+        host.poll()
+        self.hosted("failure")
+        host.poll()
+        old = self.current()
+        self.assertEqual(old["status"], "blocked", old.get("reason"))
+        with patch.dict(old["progress"], pending=True), self.assertRaises(rt.AttemptError):
+            host.premerge_checkpoint(old)
+        hs.update_controls(host, SimpleNamespace(action="retry", issue=42))
+        self.hosted(attempt=2)
+        host.poll()
+        new = self.current()
+        self.assertEqual(new["status"], "merge-ready", new.get("reason"))
+        self.assertEqual(new["progress"]["turns"][:-1], old["progress"]["turns"])
+        self.assertEqual(self.calls[-1].open.call_args.args[0], old["reviewer_thread"])
+        self.assertEqual(new["thread"], old["thread"])
+        self.assertEqual(new["approved"], old["approved"])
+        self.assertEqual(new["progress"]["corrections"]["hosted"], 0)
+        self.assertEqual(new.get("publication_retries", 0), 0)
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.assertEqual(host.hosted_record(old)["conclusion"], "failure")
+        report = host.hosted_record(new)
+        self.assertEqual(report["attempt"], 2)
+        self.assertEqual(report["evidence"]["prior_failure"]["attempt"], 1)
+
+    def test_premerge_pending_requires_new_evidence_and_explicit_compatible_binding(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        def recheck(workspace):
+            exported = workspace / "evidence/hosted-10-job-1.log"
+            self.assertEqual(exported.read_text(), "test regression at candidate.txt:1")
+            self.assertEqual(exported.stat().st_mode & 0o222, 0)
+            return self.review("MERGE-READY")
+        with patch.object(host, "workflow_config", return_value=old), \
+                patch.object(hs.publication, "review_evidence", return_value={"files": {}}):
+            self.publication(self.review("PENDING", B=["need actual counts"]), recheck,
+                             delegated=True, capacity=host.config["backlog"])
+            host.poll()
+            self.hosted()
+            host.poll()
+        before = self.current()
+        self.assertEqual(before["status"], "blocked", before.get("reason"))
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+        request = dict(source=current["source"], rollback=False)
+        with self.assertRaisesRegex(rt.AttemptError, "pinned"):
+            host.activate(request)
+        request.update(premerge=[before["id"]], previous_programs=programs)
+        with patch.dict(host.config, implementation_seconds=123), self.assertRaisesRegex(rt.AttemptError, "settings"):
+            host.activate(request)
+        host.activate(request)
+        hs.update_controls(host, SimpleNamespace(action="retry", issue=42))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(after["approved"], before["approved"])
+        self.assertEqual(after["premerge_configuration"], current["revision"])
+        self.assertEqual(after["progress"]["turns"][:-1], before["progress"]["turns"])
+        self.assertEqual(after["reviewer_thread"], before["reviewer_thread"])
+        self.assertEqual(host.hosted_record(after)["run"], host.hosted_record(before)["run"])
+        self.assertNotEqual(after["progress"]["hosted_sha256"], before["progress"]["hosted_sha256"])
+        self.assertIn("hosted-10-job-1.log", self.calls[-1].implement.call_args.args[0])
+        self.assertIn("need actual counts", self.calls[-1].implement.call_args.args[0])
+        (host.evidence_dir(after) / "hosted-10-job-1.log").write_bytes(b"changed")
+        host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertIn("Candidate evidence changed", self.current()["reason"])
+
+    def test_premerge_supplement_reuses_exact_run_once(self):
+        host, hub = self.host, self.host.github
+        host.config["implementation_seconds"] = 90
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        prior = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+
+        def recheck(workspace):
+            report = host.hosted_record(self.current())
+            evidence = report["evidence"]
+            self.assertEqual(evidence["supplements"], old_digest)
+            for role, oid in (("tested", tested), ("current", self.pr["merge_commit_sha"])):
+                self.assertEqual(evidence["integrations"][role],
+                                 dict(sha=oid, parents=[host.base, self.ref], tree=report["integration_tree"]))
+            changes = evidence["master_changes"]
+            self.assertEqual(changes["numstat"], [["1", "0", "other.txt"]])
+            self.assertEqual(changes["preserved_files"][self.candidate_path],
+                             dict(mode="100644", sha=host.git(host.canonical, "rev-parse", self.ref+":"+self.candidate_path)))
+            patch_file = workspace / "evidence" / changes["patch"]
+            self.assertEqual(patch_file.stat().st_mode & 0o222, 0)
+            self.assertIn("new file mode 100644", patch_file.read_text())
+            self.assertIn("+" + (workspace/"candidate/base.txt").read_text(), patch_file.read_text())
+            self.assertTrue((workspace/"evidence/hosted-9-job-1.log").is_file())
+            return self.review("MERGE-READY")
+
+        # Reproduce a pending decision on an older report with logs but no master patch.
+        with patch.object(host, "workflow_config", return_value=prior), patch.object(hs.publication, "integration_evidence"):
+            self.publication(self.review("PENDING", B=["need master changes"]), recheck,
+                             delegated=True, capacity=host.config["backlog"])
+            host.poll()
+            run = self.hosted(advance_master=True)
+            tested = self.regenerate_merge()
+            host.poll()
+            host.poll()
+        before = self.current()
+        self.assertEqual(before["status"], "blocked", before.get("reason"))
+        old_digest = before["progress"]["hosted_sha256"]
+        retained = [host.evidence_dir(before) / name for name in ("hosted-9.json", "workflow-9.json")]
+        originals = [path.read_bytes() for path in retained]
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        (self.root / "active").symlink_to(hs.WORKFLOW)
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+            saved = state["attempts"]["42"][-1]
+            saved["premerge_configuration"] = prior["revision"]
+            saved["publication"]["recheck"] = "b"*64
+        request = dict(source=current["source"], rollback=False, previous_programs=programs, premerge=[before["id"]])
+        for kwargs in ({}, dict(supplement_evidence="e"*64)):
+            with self.assertRaises(rt.AttemptError):
+                host.activate(dict(request, **kwargs))
+        host.activate(dict(request, supplement_evidence=old_digest))
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, previous_programs=current["programs"], supplement_evidence=old_digest))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        with patch.dict(self.pr["head"], sha="b"*40), self.assertRaisesRegex(rt.AttemptError, "PR identity"):
+            host.publish_or_review(self.current(), hub)
+        obj = hub.details["/git/commits/"+self.pr["merge_commit_sha"]]
+        with patch.dict(obj, tree={"sha": "c"*40}), self.assertRaisesRegex(rt.AttemptError, "parents or tree"):
+            host.publish_or_review(self.current(), hub)
+        with patch.dict(hub.details["/commits/master"], sha="d"*40), self.assertRaisesRegex(rt.AttemptError, "Master changed"):
+            host.publish_or_review(self.current(), hub)
+        with patch.dict(run, html_url="different"), self.assertRaisesRegex(rt.AttemptError, "changed since"):
+            host.publish_or_review(self.current(), hub)
+        tree = hub.details["/git/trees/"+obj["tree"]["sha"]+"?recursive=1"]
+        row = next(item for item in tree["tree"] if item["path"] == self.candidate_path)
+        with patch.dict(row, mode="100755"), self.assertRaisesRegex(rt.AttemptError, "reviewed file or mode"):
+            host.publish_or_review(self.current(), hub)
+        self.assertEqual(len(self.calls), 9)
+        with patch.object(hs.publication, "review_evidence", side_effect=AssertionError("CI downloads repeated")):
+            host.poll()
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(after["progress"]["turns"][:-1], before["progress"]["turns"])
+        self.assertEqual([path.read_bytes() for path in retained], originals)
+        self.assertEqual(after.get("publication_retries"), before.get("publication_retries"))
+        self.assertEqual(after["publication"]["recheck"], "b"*64)
+        self.assertEqual(after["publication"]["ci_run"], run["id"])
+        self.assertEqual(self.calls[-1].open.call_args.args[0], before["reviewer_thread"])
+        self.assertIn("need master changes", self.calls[-1].implement.call_args.args[0])
+        self.assertIn("hosted-10-master.patch", self.calls[-1].implement.call_args.args[0])
+        self.assertEqual(len(self.calls), 10)
+        self.assertEqual(self.transitions, [])
+
+    def test_premerge_failure_diagnostic_and_digest_bound_ag2_export(self):
+        api, files = Mock(), {}
+        api.get.return_value = (dict(sha="a"*40), "")
+        def save(name, data):
+            files[name] = data
+            return name
+        log = "panicked at execute.rs:1532\nlistener refusal unverified\n##[error]exit 101\n" + "tail"*5000
+        api.request.return_value = (log, "")
+        report = dict(integration="c"*40, workflow=".github/workflows/ci.yml", conclusion="failure",
+                      jobs=[dict(id=11, result="failure", name="Rust correctness")], base="d"*40, attempt=1)
+        with patch.object(hs.publication, "page", return_value=[]):
+            data = hs.publication.review_evidence(api, report, save)
+        self.assertIn("listener refusal unverified", data["failed_logs"]["Rust correctness"])
+        self.assertEqual(files["job-11.log"], log.encode())
+        archive = io.BytesIO()
+        witness = json.dumps(dict(complete=True, source_bytes=8, retained_bytes=8))
+        with zipfile.ZipFile(archive, "w") as z:
+            for name in ("environment.log", "native-status.txt", "native.log", "conformance.log",
+                         "ag41-witness.log", "result.txt"):
+                z.writestr(name, "evidence")
+            z.writestr("ag41-witness-status.json", witness)
+            z.writestr("remaining-artifacts.log", "")
+            z.writestr("../unexpected", "must not be exported")
+        api.request.return_value = (archive.getvalue(), "")
+        artifact = ["ag2-linux-x86-64-"+report["integration"]+"-1", 99, "sha256:"+"0"*64]
+        report.update(jobs=[], conclusion="success", artifacts=[artifact])
+        with self.assertRaisesRegex(rt.AttemptError, "digest mismatch"):
+            hs.publication.review_evidence(api, report, save)
+        artifact[2] = "sha256:" + rt.sha(archive.getvalue())
+        data = hs.publication.review_evidence(api, report, save)
+        self.assertEqual(data["files"]["ag2-99-ag41-witness-status.json"], rt.sha(witness.encode()))
+        self.assertEqual(len(data["files"]), 7)
+
+    def test_publication_changed_before_first_write(self):
+        self.publication()
+        (Path(self.draft["workspace"])/"candidate.txt").write_text("drift")
+        self.host.poll()
+        self.assertIn("Source or index", self.current()["reason"])
+        self.assertEqual(self.writes, [])
+
+    def test_publication_missing_integration_artifact(self):
+        self.publication()
+        self.host.poll()
+        self.hosted()
+        artifacts = self.host.github.details["/actions/runs/19/artifacts?per_page=100"]["artifacts"]
+        artifacts[0]["expired"] = True
+        self.host.poll()
+        self.assertIn("Missing integration evidence", self.current()["reason"])
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(len(self.calls), 8)
+
+    def test_publication_wrong_owner_merge_tree(self):
+        self.publication(self.review("MERGE-READY"))
+        self.host.poll()
+        self.hosted()
+        self.host.poll()
+        current = self.current()
+        self.assertEqual(current["status"], "merge-ready", current.get("reason"))
+        pub, hub = current["publication"], self.host.github
+        self.pr.update(merged=True, state="closed", merged_by={"login": TEST_REPO.split("/")[0]})
+        hub.items[42].update(state="closed", state_reason="completed")
+        hub.timeline[42] = [{"source": {"issue": {"pull_request": {
+            "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/75"}}}}]
+        self.host.base = self.pr["merge_commit_sha"]
+        for oid, tree in ((self.ref, pub["tree"]), (self.host.base, "f"*40)):
+            hub.details["/commits/"+oid] = dict(sha=oid, commit={"tree": {"sha": tree}})
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertIn("tested integration", self.current()["reason"])
+
+    def test_publication_changed_ci_invalidates_readiness(self):
+        self.publication(self.review("MERGE-READY"))
+        self.host.poll()
+        run = self.hosted()
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        run["status"] = "in_progress"
+        self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertEqual(self.current()["status"], "blocked")
+
+    def test_publication_ready_monitor_and_draft_withdrawal_survive_outages(self):
+        self.publication(self.review("MERGE-READY"))
+        self.host.poll()
+        run = self.hosted()
+        self.host.poll()
+        hub = self.host.github
+        outage = rt.AttemptError("GitHub unavailable", "awaiting", True, time.time()+60)
+        with patch.object(hub, "get", side_effect=outage), self.assertRaisesRegex(rt.AttemptError, "unavailable"):
+            self.host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready")
+        self.host.recover()
+        self.host.poll()
+        self.assertFalse(self.pr["draft"])
+        run["status"] = "in_progress"
+        with patch.object(hub, "request", side_effect=outage), self.assertRaisesRegex(rt.AttemptError, "unavailable"):
+            self.host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertTrue(blocked["draft_pending"])
+        self.assertFalse(self.pr["draft"])
+        self.host.recover()
+        run["status"] = "completed"
+        self.crash = "/graphql"  # GitHub converted the PR but the reply was lost.
+        with self.assertRaisesRegex(rt.AttemptError, "Lost ready reply"):
+            self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertTrue(self.current()["draft_pending"])
+        self.host.poll()
+        self.assertFalse(self.current()["draft_pending"])
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertEqual(self.current()["reason"], blocked["reason"])
+        self.assertIn("Blocked.", self.pr["body"])
+        self.assertEqual(self.writes.count("/graphql"), 2)
+        self.assertEqual(len(self.calls), 9)
+
+    def test_publication_premerge_checkpoint_and_master_drift(self):
+        self.publication(KeyboardInterrupt(), self.review("MERGE-READY"))
+        self.host.poll()
+        self.hosted()
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
+        self.host.poll()
+        self.assertEqual(self.current()["status"], "merge-ready", self.current().get("reason"))
+        self.assertEqual(self.writes.count("/git/commits"), 1)
+        self.assertEqual(self.writes.count("/pulls"), 1)
+        self.host.github.details["/commits/master"] = {"sha": "a"*40}
+        self.host.poll()
+        self.assertTrue(self.pr["draft"])
+        self.assertIn("current master", self.current()["reason"])
 
     def test_select_independent_in_order_and_keep_completed(self):
         self.host.approve(7)
@@ -352,10 +4408,10 @@ class HS5Tests(unittest.TestCase):
             hub = self.host.github
             hub.items[issue].update(state="closed", state_reason="completed")
             hub.timeline[issue] = [{"source": {"issue": {"pull_request": {
-                "url": f"https://api.github.com/repos/{hs.REPO}/pulls/{pull}"}}}}]
+                "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/{pull}"}}}}]
             hub.details[f"/pulls/{pull}"] = {"number": pull, "merged": True, "merge_commit_sha": head,
                                             "head": {"sha": head},
-                                            "base": {"ref": "master", "repo": {"full_name": hs.REPO}}}
+                                            "base": {"ref": "master", "repo": {"full_name": TEST_REPO}}}
             hub.details[f"/commits/{head}"] = {"sha": head, "commit": {"tree": {"sha": tree}}}
             self.assertNotEqual(tree, original[str(issue)][0]["source"]["source_tree"])
 
@@ -415,9 +4471,9 @@ class HS5Tests(unittest.TestCase):
         hub = self.host.github
         hub.items[2].update(state="closed", state_reason="completed")
         hub.timeline[2] = [{"source": {"issue": {"pull_request": {
-            "url": f"https://api.github.com/repos/{hs.REPO}/pulls/22"}}}}]
+            "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/22"}}}}]
         hub.details["/pulls/22"] = {"number": 22, "merged": True, "merge_commit_sha": head, "head": {"sha": head},
-                                    "base": {"ref": "master", "repo": {"full_name": hs.REPO}}}
+                                    "base": {"ref": "master", "repo": {"full_name": TEST_REPO}}}
         hub.details[f"/commits/{head}"] = {"sha": head, "commit": {"tree": {"sha": tree}}}
         self.host.poll()
         current = self.host.state()["attempts"]["2"][0]
@@ -671,6 +4727,79 @@ class HS5Tests(unittest.TestCase):
         self.host.poll()
         self.assertEqual(self.host.state()["attempts"]["3"][0]["status"], "review-ready")
 
+    def historical_reference(self, number):
+        # AI3's PR mentions AK4 only under deliberate exclusions.
+        owner, pull = number + 1, self.pr_number
+        source = dict(number=pull, title=f"AI3 — Typed fetch response contracts (#{owner})", state="closed",
+                      body=f"Related issue: [#{owner} — AI3]\n## Deliberate exclusions\n"
+                           f"- AK4 #{number}: broader image results, retries and lifecycle.",
+                      pull_request=dict(url=f"https://api.github.com/repos/{TEST_REPO}/pulls/{pull}",
+                                        merged_at="2026-11-07T06:24:32Z"))
+        hub = self.host.github
+        hub.timeline[number] = [dict(event="cross-referenced", source=dict(issue=source))]
+        pr = dict(number=pull, title=source["title"], body=source["body"],
+                  state="closed", merged=True, merge_commit_sha=self.host.base,
+                  head=dict(ref=f"feat/{owner}-typed-fetch-response", sha=self.host.base),
+                  base=dict(ref="master", repo=dict(full_name=TEST_REPO)))
+        hub.details[f"/pulls/{pull}"] = pr
+        return source, pr
+
+    def test_historical_exclusion_requires_consistent_fetched_pr_evidence(self):
+        host, number = self.host, self.number
+        source, pr = self.historical_reference(number)
+        event = host.github.timeline[number][0]
+        for change in (dict(title=f"Implement #{number}"), dict(body=f"Closes #{number}"),
+                       dict(title=None), dict(body=None), dict(body=" ")):
+            with self.subTest(change=change), patch.dict(pr, change):
+                host.github.requests.clear()
+                self.assertEqual(host.linked_pull(number, event), pr["number"])
+                self.assertEqual(host.github.requests, [f"/pulls/{pr['number']}"])
+        for change in (dict(body=f"Resolves #{number}"), dict(body=None)):
+            with self.subTest(timeline=change), patch.dict(source, change):
+                host.github.requests.clear()
+                self.assertEqual(host.linked_pull(number, event), pr["number"])
+                self.assertEqual(host.github.requests, [])
+
+    def test_historical_exclusion_allows_autonomous_admission_but_implementation_blocks(self):
+        host, number = self.host, self.number
+        grant = self.delegated()
+        source, pr = self.historical_reference(number)
+        for obj, change in ((source, dict(title=f"Implement #{number}")),
+                            (source, dict(body=f"Closes #{number}")),
+                            (source, dict(body=f"Fixes: https://github.com/{TEST_REPO}/issues/{number}")),
+                            (pr["head"], dict(ref=f"feat/{number}-existing")),
+                            (pr["head"], dict(ref="unknown")),
+                            (pr, dict(merged=False)),
+                            (source["pull_request"], dict(merged_at=None))):
+            with self.subTest(change=change), patch.dict(obj, change):
+                with self.assertRaisesRegex(rt.AttemptError, "Existing linked pull request"):
+                    host.conflicts(number)
+                host.conflicts(number, allowed_pr=pr["number"])
+        timeline = host.github.timeline[number]
+        timeline.append(dict(event="referenced", commit_id=host.base))
+        with self.assertRaisesRegex(rt.AttemptError, "Existing implementation reference"):
+            host.conflicts(number)
+        timeline.pop()
+        with patch.object(host, "git", return_value=f"refs/heads/feat/{number}-existing"):
+            with self.assertRaisesRegex(rt.AttemptError, "Existing local branch"):
+                host.conflicts(number)
+        with patch.object(host, "run_attempt") as start:
+            host.poll()
+            start.assert_called_once()
+        self.assertEqual(self.current()["approved"], hs.approval(grant))
+
+    def test_historical_exclusion_cannot_prove_prerequisite_or_closeout(self):
+        host, number = self.host, self.number
+        host.github.add(number).update(state="closed", state_reason="completed")
+        _, pr = self.historical_reference(number)
+        grant = host.approve(number + 2, prerequisites={str(number): pr["number"]})
+        with self.assertRaisesRegex(rt.AttemptError, "lacks accepted integration"):
+            host.fixed_dependencies(grant, host.base)
+        self.assertNotIn("pr", host.plan_dependencies(grant["issue"], host.base, [number])[0])
+        with patch.object(host.ledger, "finish_review") as finish, patch.object(host, "commit_tree", return_value=host.tree):
+            host.accept_reviewed(number, dict(status="review-ready", source=dict(source_tree=host.tree)), host.base)
+            finish.assert_not_called()
+
     def test_dependencies_require_merged_ancestry_and_issue_link(self):
         approved = self.host.approve(3, prerequisites={"1": 10})
         issue = self.host.github.add(1)
@@ -680,7 +4809,7 @@ class HS5Tests(unittest.TestCase):
               "head": {"ref": "feat/1-dependency"}, "merge_commit_sha": self.host.base, "title": "Prerequisite"}
         self.host.github.pulls = [pr]
         self.host.github.timeline[1] = [{"source": {"issue": {"pull_request": {
-            "url": f"https://api.github.com/repos/{hs.REPO}/pulls/10"}}}}]
+            "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/10"}}}}]
         with self.assertRaisesRegex(rt.AttemptError, "accepted"):
             self.host.authorized(approved, self.host.base)
         pr["merged"] = True
@@ -845,13 +4974,13 @@ class HS5Tests(unittest.TestCase):
         self.assertIn("ignored.txt", result["candidate_patch"])
 
     def test_pagination_discovery(self):
-        github = hs.GitHub()
+        github = hs.GitHub(TEST_TARGET)
         with patch.object(github, "get", side_effect=[([1], 'rel="next"'), ([2], "")]) as get:
             self.assertEqual(list(github.pages("/issues?state=open")), [1, 2])
             self.assertIn("page=2", get.call_args.args[0])
 
     def test_quota_headers_gate_requests_until_reset(self):
-        github = hs.GitHub()
+        github = hs.GitHub(TEST_TARGET)
         with patch.object(hs.time, "time", return_value=100), patch.object(github.client, "open") as opener:
             github.observe_quota({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "500"})
             with self.assertRaises(rt.AttemptError) as result:
@@ -863,6 +4992,141 @@ class HS5Tests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_native_history_checks_cursor_input_and_policy(self):
+        server, _ = self.functions("ok")
+        server.thread = "00000000-0000-4000-8000-000000000002"
+        prior = dict(id="00000000-0000-4000-8000-000000000003", status="completed")
+        turn = dict(id="00000000-0000-4000-8000-000000000001", status="failed",
+                    error=dict(codexErrorInfo="cyberPolicy", message="restricted"))
+        pending = dict(turn=turn["id"], previous=prior["id"], previous_status="completed")
+        page = dict(data=[turn, prior])
+        item = dict(type="userMessage", content=[dict(type="text", text="original")])
+        full = dict(data=[dict(turn, items=[item])])
+        with patch.object(server, "call", side_effect=[page, full]) as call:
+            native = server.history(pending)
+            self.assertEqual(call.call_args.args[1]["itemsView"], "full")
+            self.assertEqual(server.error(native["error"]).classification, "policy")
+        for changed in (dict(turn=prior["id"]), dict(previous="stale"),
+                        dict(turn=None, prompt_sha256=rt.sha(b"other"))):
+            with patch.object(server, "call", side_effect=[page, full]), self.assertRaises(rt.AttemptError):
+                server.history(pending | changed)
+        server.role = {"model": "configured-reviewer", "effort": "xhigh", "service_tier": "default",
+                       "cyber_access_program": "daybreakBlue"}
+        events = [{"method": "error", "params": {"threadId": server.thread, "turnId": turn["id"],
+                                                 "error": turn["error"], "willRetry": False}},
+                  {"method": "turn/completed", "params": {"threadId": server.thread, "turn": turn}}]
+        server.on_started = Mock()
+        with patch.object(server, "call", return_value={"turn": {"id": turn["id"]}}), \
+                patch.object(server, "read", side_effect=events), self.assertRaises(rt.AttemptError) as failed:
+            server.implement("fixture")
+        server.on_started.assert_called_once_with(turn["id"])
+        self.assertEqual(server.outcome, "failed")
+        self.assertEqual(failed.exception.native_error, turn["error"])
+        self.assertEqual(failed.exception.classification, "policy")
+
+    def test_native_specialist_failure_cannot_authorize_parent_retry(self):
+        server, _ = self.functions("ok")
+        server.role, server.thread, server.turn = {"model": "configured"}, "parent", "request"
+        for code in ("serverOverloaded", "cyberPolicy", "unauthorized", "sandboxError"):
+            event = dict(method="error", params=dict(threadId="child", turnId="other", willRetry=False,
+                                                     error=dict(codexErrorInfo=code)))
+            with self.assertRaises(rt.AttemptError) as failed:
+                server.event(event)
+            self.assertEqual(failed.exception.classification, "policy" if code == "cyberPolicy" else "specialist")
+            self.assertEqual(failed.exception.systemic, code in ("unauthorized", "sandboxError"))
+            self.assertIsNone(server.outcome)
+
+    def test_native_allowance_never_enables_credits(self):
+        server, _ = self.functions("ok")
+        server.role = {"model": "configured"}
+        rate = dict(primary=dict(usedPercent=100, resetsAt=2100000000),
+                    credits=dict(hasCredits=False, unlimited=False, balance="0"))
+        with patch.object(server, "call", return_value=dict(ordinaryUsageAllowed=False, rateLimits=rate)):
+            with self.assertRaises(rt.AttemptError) as waiting:
+                server.check_subscription(server.role)
+            self.assertEqual(waiting.exception.retry_at, 2100000000)
+            self.assertFalse(waiting.exception.systemic)
+            rate["credits"]["balance"] = "1"
+            with self.assertRaises(rt.AttemptError) as blocked:
+                server.check_subscription(server.role)
+            self.assertTrue(blocked.exception.systemic)
+            self.assertFalse(blocked.exception.retry_at)
+
+    def test_workflow_native_role_settings_and_resumption(self):
+        server, _ = self.functions("ok")
+        role = {"model": "configured-reviewer", "effort": "xhigh", "service_tier": "default",
+                "cyber_access_program": "daybreakBlue"}
+        thread = str(uuid.uuid4())
+        response = {"thread": {"id": thread, "ephemeral": False}, "model": role["model"],
+                    "modelProvider": "openai", "serviceTier": "default", "reasoningEffort": "xhigh",
+                    "cwd": str(server.workspace), "activePermissionProfile": {"id": "holy-qualification"},
+                    "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": {"networkAccess": False}}
+        limits = {"ordinaryUsageAllowed": True, "rateLimits": {"primary": {"usedPercent": 7}, "credits": {
+            "hasCredits": False, "balance": "0", "unlimited": False}}}
+        models = {"data": [{"model": role["model"], "availableAccessPrograms": {"cyber": ["standard", "daybreakBlue"]},
+                            "supportedReasoningEfforts": [{"reasoningEffort": "xhigh"}]}]}
+        for access in (None, {}, {"cyber": ["standard"]}):
+            unsupported = {"data": [dict(models["data"][0], availableAccessPrograms=access)]}
+            with patch.object(server, "call", side_effect=[limits, unsupported]), self.assertRaises(rt.AttemptError):
+                server.check_subscription(role)
+        replies = [{}, {"account": {"type": "chatgpt"}}, limits, models, response,
+                   {"data": [{"id": "last", "status": "completed"}]}]
+        with patch.object(server, "call", side_effect=replies) as call:
+            server.open(thread, lambda saved: self.assertEqual(saved, thread), role=role, last_turn="last")
+            self.assertTrue(call.call_args_list[0].args[1]["capabilities"]["experimentalApi"])
+            self.assertEqual(call.call_args_list[4].args[0], "thread/resume")
+            self.assertTrue(call.call_args_list[4].args[1]["excludeTurns"])
+        writer = response | {"activePermissionProfile": {"id": "holy-development"}}
+        with patch.object(server, "call", side_effect=replies[:4] + [writer, replies[-1]]) as call:
+            server.open(thread, lambda _: None, role=role, last_turn="last", development=True)
+            self.assertEqual(call.call_args_list[4].args[1]["config"]["default_permissions"], "holy-development")
+        for change in ({"serviceTier": "priority"}, {"reasoningEffort": "high"},
+                       {"activePermissionProfile": {"id": "holy-development"}}):
+            with patch.object(server, "call", side_effect=replies[:4] + [response | change]), \
+                    self.assertRaises(rt.AttemptError):
+                server.open(thread, self.fail, role=role, last_turn="last")
+        with patch.object(server, "call", side_effect=replies), self.assertRaisesRegex(rt.AttemptError, "differs"):
+            server.open(thread, self.fail, role=role, last_turn="drift")
+        for invalid in ({"ordinaryUsageAllowed": None}, {"rateLimits": {}},
+                        {"rateLimits": {"credits": {"hasCredits": True, "balance": "1", "unlimited": False}}}):
+            with patch.object(server, "call", return_value=limits | invalid), self.assertRaises(rt.AttemptError):
+                server.check_subscription(role)
+        with patch.object(server, "call", side_effect=[limits, models]), self.assertRaises(rt.AttemptError):
+            server.check_subscription(role | {"effort": "high"})
+
+    def test_workflow_skill_inputs_and_complete_final_artifact(self):
+        server, _ = self.functions("ok")
+        folder = Path("/managed/skills")
+        skills = [{"name": name, "path": str(folder / name / "SKILL.md"), "enabled": True}
+                  for name in hs.workflow.SKILLS]
+        with patch.object(server, "call", return_value={"data": [{"cwd": str(server.workspace), "skills": skills}]}):
+            inputs = server.skills(folder, hs.workflow.SKILLS)
+            skills[0]["enabled"] = False
+            with self.assertRaisesRegex(rt.AttemptError, "unavailable"):
+                server.skills(folder, hs.workflow.SKILLS)
+        server.thread = "thread"
+        server.role = {"model": "configured-writer", "effort": "high", "service_tier": "default",
+                       "cyber_access_program": "daybreakBlue"}
+        artifact = json.dumps({"artifact": "a" * 17000, "owner_action": ""})
+        events = [{"method": "item/completed", "params": {"threadId": "thread", "turnId": "turn",
+                   "item": {"type": "agentMessage", "phase": "final_answer", "text": artifact}}},
+                  {"method": "turn/completed", "params": {"threadId": "thread",
+                   "turn": {"id": "turn", "status": "completed"}}}]
+        schema = hs.workflow.schema("implementation")
+        with patch.object(server, "call", return_value={"turn": {"id": "turn"}}) as call, \
+                patch.object(server, "read", side_effect=events):
+            self.assertEqual(server.implement("intake", skills=inputs, schema=schema), artifact)
+            method, turn = call.call_args.args
+            self.assertEqual(method, "turn/start")
+            self.assertEqual(turn["serviceTierForTurn"], "default")
+            self.assertEqual(turn["cyberAccessProgram"], "daybreakBlue")
+            self.assertEqual(turn["effort"], "high")
+            self.assertEqual(turn["model"], "configured-writer")
+            self.assertEqual(turn["outputSchema"], schema)
+            self.assertEqual([item["name"] for item in turn["input"][1:]], list(hs.workflow.SKILLS))
+        with self.assertRaisesRegex(rt.AttemptError, "rerouted"):
+            server.event({"method": "model/rerouted", "params": {}})
+
     def test_structured_subprocess_output_excludes_stderr(self):
         argv = [sys.executable, "-c", "import sys; print('payload'); print('warning', file=sys.stderr)"]
         runner = rt.Runner(ENV)
@@ -986,6 +5250,8 @@ def capability_boundary(unit_path):
         os.chown(original, engineer.pw_uid, engineer.pw_gid)
         scratch.mkdir()
         scratch.chmod(0o755)
+        (scratch / "work").mkdir()
+        (scratch / "work").chmod(0o755)
         worker.run([sys.executable, "-c", "from pathlib import Path; Path('source').write_text('captured')"],
                    original)
         rt.git(worker, original, "init", "-q")
@@ -1031,7 +5297,7 @@ sys.exit(result)
                         verify()
                 except rt.AttemptError as error:
                     assert result == 13 and str(error) == "qualification returned 13", error
-                assert not any(scratch.iterdir())
+                assert not any((scratch / "work").iterdir())
                 assert (original / "source").read_text() == "captured"
                 print(f"PASS initialization and cleanup for qualification exit {result}")
 

@@ -1,0 +1,40 @@
+# Holy CLI
+
+Run `./holy --help` from the checkout using Python 3.11 or later. Run `./holy config apply --help` for the exact continuation argument formats. SSH uses the private `holy-admin` alias in batch mode. Load the admin key first. Treat operator output as private.
+
+## Everyday operations
+
+| Command | Effect |
+| --- | --- |
+| `./holy status` | Workers, pause, hold, backlog and latest issue states |
+| `./holy queue` | Latest queue and attempt dispositions |
+| `./holy inspect 123` | Scope, identities, blocker, revision and publication evidence where available |
+| `./holy logs 123` | Selected events, turn outcomes and evidence references |
+| `./holy approve 123` | Read the issue and review the pinned grant. Type `approve 123` once to authorize it. |
+| `./holy question 123` | Verify and display a supported pending owner decision |
+| `./holy answer 123` | Enter and confirm a response against that decision |
+| `./holy pause` | Pause admissions. An active command may still be running. |
+| `./holy pause --stop` | Pause and stop both services. Use at an idle checkpoint. |
+| `./holy resume` | Clear the hold, resume admissions and start the primary service. Check the hold and queue first. |
+| `./holy health` | Inspect infrastructure, backup and repository access. Use stopped idle workers for the account and model probe. |
+
+## Exceptional decisions
+
+`./holy withdraw 123` removes the approval. `./holy cancel 123` requests cancellation of active work. Neither is a cleanup command. Keep the candidate and investigate first.
+
+`./holy retry 123` requests only a supported, reconciled retry within existing authority. It does not repair ambiguous evidence. An explicit policy denial requires external resolution. Only for a legitimately resolved, eligible read-only turn use `./holy retry 123 --resolved-turn UUID` with the exact native ID and the prompted confirmation. Never replay a denied turn to test access.
+
+The CLI offers extensions only for eligible checkpoints. For example, `./holy answer 123 --extend-corrections 1` requests an additional correction. Use `--extend-implementation SECONDS` or `--extend-qualification SECONDS` only when explicitly authorizing more time and the checkpoint permits it. The CLI shows the allocation before confirmation. `--amend-path` and `--amend-command` are limited to the specific plan decisions described by `./holy answer --help`. Never include a credential in an answer.
+
+## Configuration
+
+| Command | Effect |
+| --- | --- |
+| `./holy config validate` | Validate local definitions and the private target offline |
+| `./holy config show` | Read the installed revision, manifest and active TOML |
+| `./holy config diff` | Compare configured source and program hashes with local files |
+| `./holy config apply --revision "$SOURCE"` | Stage a reviewed source via Ansible and activate under the dispatcher lock |
+| `./holy config rollback --revision "$OLD_SOURCE"` | Reactivate a registered compatible revision |
+| `./holy codex --role reviewer` | Start local read-only Codex using [linked definitions](workflow.md#optional-local-codex-use) |
+
+Use [the idle procedure](operations.md#change-the-installation) for a normal rollout. The `--continue-*`, `--retain-policy` and `--migrate-policy` options exist for explicitly reviewed matching checkpoints. They are unnecessary for installing a controller. Never guess a digest or use them to bypass a live binding.

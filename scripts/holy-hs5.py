@@ -1,7 +1,8 @@
 #!/usr/bin/python3
-"""Operate one owner-approved Borrowser issue at a time."""
+"""One HS5 dispatcher worker for owner-approved repository issues."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 import fcntl
 import hashlib
 import json
@@ -23,17 +24,16 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 # Isolated Python deliberately excludes the script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import workflow_v2 as workflow
+import hs5_publication as publication
 from hs5_runtime import (
-    AppServer, AttemptError, EVIDENCE_LIMIT, Runner, git, git_text, json_bytes, materialize_tree,
+    AppServer, AttemptError, EVIDENCE_LIMIT, REFERENCE_DOMAINS, THREAD_ID, Runner, git, git_text, json_bytes, materialize_tree,
     sha, source_snapshot, verify_materialized,
 )
 
 
-REPO = "joris97jansen/borrowser"
-REPO_ID = 1050868341
 LABEL = "holy-server-ready"
-REMOTE = f"https://github.com/{REPO}.git"
-REF = "refs/holy-hs5/master"
+REF = "refs/holy-hs5/master"  # Private tracking ref, independent of the remote branch.
 MOUNT = Path("/srv/engineering")
 STATE = MOUNT / ".holy-hs5"
 ANCHOR = Path("/var/lib/holy-hs5")
@@ -43,13 +43,17 @@ RUST = Path("/usr/local/lib/holy-hs5/rust-1.92.0/bin")
 POLICY = Path("/etc/codex/requirements.toml")
 PYTHON = "/usr/bin/python3"
 SETTINGS = Path("/etc/holy-hs5/settings.json")
+WORKFLOW = SETTINGS.parent / "active"
+REVISIONS = SETTINGS.parent / "revisions"
+SKILL_ROOT = Path("/etc/codex/skills")
 UNIT = "holy-hs5.service"
+PEER = "holy-hs5-peer.service"
 GUARD = "/usr/local/bin/holy-engineering-shell"
 SYSTEMCTL = "/usr/bin/systemctl"
 OID = re.compile(r"[0-9a-f]{40}")
 ACTIVE = {"creating", "running", "qualifying", "stopping"}
 RETRIABLE = {"awaiting", "failed", "blocked", "cancelled", "interrupted"}
-REVIEW_PACKET_STATES = {"review-ready", "accepted", "superseded", "rejected"}
+REVIEW_PACKET_STATES = {workflow.DRAFT, workflow.READY, "review-ready", "accepted", "superseded", "rejected"}
 STOP = False
 AUTHORITY_UID = 0
 
@@ -87,13 +91,28 @@ def atomic(path, data):
 
 
 @contextmanager
-def execution_lock():
+def execution_lock(*, shared=False):
     with os.fdopen(os.open(STATE / "execution-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
                            0o600), "rb") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise AttemptError("HS5 execution slot already held") from error
+        yield
+
+
+@contextmanager
+def qualification_lock(tick):
+    """Both systemd units share this one heavy-work slot. A stop releases it."""
+    with os.fdopen(os.open(STATE / ".qualification-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                            0o600), "rb") as stream:
+        while True:
+            tick()
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.25)
         yield
 
 
@@ -175,10 +194,10 @@ class Ledger:
             attempt.update(changes)
             record.update(changes)
 
-    def finish_review(self, record, **changes):
+    def finish_review(self, record, expected="review-ready", **changes):
         with self.transaction(write=True) as state:
             latest = state["attempts"][str(record["issue"])][-1]
-            if latest["id"] != record["id"] or latest["status"] != "review-ready":
+            if latest["id"] != record["id"] or latest["status"] != expected:
                 return False
             latest.update(changes)
             record.update(changes)
@@ -191,8 +210,11 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GitHub:
-    def __init__(self):
-        # Borrowser is public. The dispatcher has no token and the worker inherits none.
+    def __init__(self, target, token=None):
+        self.target = target
+        self.repo = target["repository"]
+        # Anonymous for ordinary HS5. Only the coordinator's publication client has a token.
+        self.token = token
         self.client = build_opener(NoRedirect())
         self.remaining = None
         self.reset = 0
@@ -208,12 +230,22 @@ class GitHub:
             self.remaining, self.reset = int(remaining), int(reset)
 
     def get(self, suffix):
+        return self.request("GET", suffix)
+
+    def request(self, method, suffix, body=None, *, missing=False, log=False, archive=False):
         self.reserve(1)
-        url = f"https://api.github.com/repos/{REPO}{suffix}"
+        url = ("https://api.github.com/graphql" if suffix == "/graphql"
+               else f"https://api.github.com/repos/{self.repo}{suffix}")
+        if method != "GET" and not self.token:
+            raise AttemptError("Publication credential unavailable", "awaiting")
         try:
-            request = Request(url, headers={"Accept": "application/vnd.github+json",
-                                           "X-GitHub-Api-Version": "2022-11-28",
-                                           "User-Agent": "holy-hs5"})
+            request = Request(url, method=method, data=json_bytes(body) if body is not None else None,
+                              headers={"Accept": "application/vnd.github+json",
+                                       "Content-Type": "application/json",
+                                       "X-GitHub-Api-Version": "2022-11-28",
+                                       "User-Agent": "holy-hs5"})
+            if self.token:
+                request.add_unredirected_header("Authorization", "Bearer " + self.token)
             with self.client.open(request, timeout=12) as response:
                 self.observe_quota(response.headers)
                 data = response.read(8 * 1024 * 1024 + 1)
@@ -222,6 +254,21 @@ class GitHub:
                 return json.loads(data), response.headers.get("Link", "")
         except HTTPError as error:
             self.observe_quota(error.headers)
+            if missing and error.code == 404:
+                return None, ""
+            if (log or archive) and error.code == 302:
+                # GitHub issues a temporary download URL. Never forward our token.
+                location = error.headers.get("Location", "")
+                if not location.startswith("https://"):
+                    raise AttemptError("Missing Actions download redirect")
+                try:
+                    with self.client.open(Request(location), timeout=15) as stream:
+                        data = stream.read(EVIDENCE_LIMIT + 1)
+                    if len(data) > EVIDENCE_LIMIT:
+                        raise AttemptError("Actions download exceeds evidence limit")
+                    return (data if archive else data.decode("utf-8", "replace")), ""
+                except (URLError, OSError, ValueError) as failure:
+                    raise AttemptError("Actions evidence unavailable", "awaiting", True, time.time()+300) from failure
             if error.code == 429 or (error.code == 403 and (
                     error.headers.get("Retry-After") or error.headers.get("X-RateLimit-Remaining") == "0")):
                 now = int(time.time())
@@ -229,13 +276,16 @@ class GitHub:
                 reset = error.headers.get("X-RateLimit-Reset", "")
                 until = max(now + 300, now + int(retry) if retry.isdecimal() else 0,
                             int(reset) if reset.isdecimal() else 0)
-                raise AttemptError("GitHub read quota reached", "awaiting", True, until) from error
+                raise AttemptError("GitHub quota reached", "awaiting", True, until) from error
+            if self.token and method == "GET" and suffix.startswith("/issues") and error.code == 403:
+                # Preserve the existing public reader for endpoints outside the PR token's scope.
+                return GitHub(self.target).get(suffix)
             if error.code in (401, 403, 404) or 300 <= error.code < 400:
                 raise AttemptError(f"GitHub repository access returned HTTP {error.code}",
                                    "awaiting", True) from error
-            raise AttemptError(f"GitHub read returned HTTP {error.code}", "awaiting", True,
-                               int(time.time()) + 600) from error
-        except (URLError, TimeoutError, ValueError) as error:
+            raise AttemptError(f"GitHub {method} returned HTTP {error.code}", "awaiting", True,
+                               int(time.time()) + 600 if error.code >= 500 else 0) from error
+        except (URLError, OSError, ValueError) as error:
             raise AttemptError("GitHub temporarily unavailable", "awaiting", True,
                                int(time.time()) + 600) from error
 
@@ -253,13 +303,13 @@ class GitHub:
     def verify(self):
         info, _ = self.get("")
         if (info.get("id"), info.get("full_name"), info.get("default_branch"),
-                info.get("private")) != (REPO_ID, REPO, "master", False):
+                info.get("private")) != (self.target["repository_id"], self.repo, self.target["base_branch"], False):
             raise AttemptError("Unexpected GitHub repository identity", systemic=True)
 
     def issue(self, number):
         issue, _ = self.get(f"/issues/{number}")
         if (issue.get("number") != number or "pull_request" in issue
-                or issue.get("repository_url") != f"https://api.github.com/repos/{REPO}"):
+                or issue.get("repository_url") != f"https://api.github.com/repos/{self.repo}"):
             raise AttemptError(f"Unexpected GitHub issue identity for #{number}", systemic=True)
         return issue
 
@@ -268,22 +318,110 @@ def revision(issue):
     return sha(json_bytes([issue["title"], issue.get("body") or ""]))
 
 
-def approval(data):
-    if not isinstance(data, dict):
-        raise AttemptError("Approval must be a JSON object")
-    number = data.get("issue")
-    if type(number) is not int or number < 1:
-        raise AttemptError("An exact positive issue number is required")
-    if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,64}", data.get("slug", ""))
-            or not re.fullmatch(r"[0-9a-f]{64}", data.get("revision", ""))):
-        raise AttemptError("Approval requires a branch slug and a SHA-256 requirements revision")
-    prerequisites = data.get("prerequisites")
-    if not isinstance(prerequisites, dict):
-        raise AttemptError("List prerequisites explicitly, including an empty object")
-    for issue, pr in prerequisites.items():
-        if not issue.isdecimal() or int(issue) in (0, number) or type(pr) is not int or pr < 1:
-            raise AttemptError("Prerequisites map issue numbers to accepted PR numbers")
-    commands = data.get("commands")
+def fresh_after(history, current, notes=None, revision=None):
+    """Bind a new grant to a recorded discontinuation, never to a retry."""
+    last = history[-1]
+    if last["status"] != "rejected" or not last.get("review_disposition") or "publication" in last:
+        raise AttemptError("No discontinued attempt eligible for fresh approval")
+    if current is not None:
+        raise AttemptError("An execution approval already exists. Do not overwrite its authority.")
+    binding = {"fresh_after": last["id"]}
+    denied = [turn for record in history for turn in record.get("inference", ())
+              if turn.get("classification") == "policy" and not turn.get("resolved")]
+    if denied:
+        # A protected, turn-specific clarification can permit a new intake only.
+        # Never resolve, resume or change the old pending checkpoint.
+        note = (notes or {}).get(last["id"], {})
+        turn = (last.get("inference") or [{}])[-1]
+        if not (len(denied) == 1 and denied[0] is turn and turn.get("outcome") == "failed"
+                and turn.get("role") == "reviewer" and turn.get("writable") is False
+                and (turn.get("error") or {}).get("codexErrorInfo") == "cyberPolicy"
+                and note.get("scope") == "fresh-only" and note["issue"] == last["issue"]
+                and note["attempt"] == turn["attempt"] == last["id"] and note["turn"] == turn["turn"]
+                and note["denial_sha256"] == sha(json_bytes(turn))
+                and note["revision"] == revision == last["approved"]["revision"]
+                and turn["authorization"] == last["authorization_revision"] == sha(json_bytes(last["approved"]))):
+            raise AttemptError("Unresolved policy denial. Fresh execution is not permitted.")
+        binding["clarification_sha256"] = sha(json_bytes(note))
+    elif last.get("progress", {}).get("pending"):
+        raise AttemptError("Unreconciled pending turn. Fresh execution is not permitted.")
+    return binding
+
+
+def grant_attempt(history, grant):
+    """A fresh grant has no execution checkpoint until its first admission."""
+    if not history or grant.get("fresh_after") == history[-1]["id"]:
+        return None
+    return history[-1]
+
+
+def occupies(record):
+    if record["status"] in ("accepted", "superseded", "rejected"):
+        return False
+    if record["status"] in ("review-ready", workflow.DRAFT) or "publication" in record:
+        return True
+    if record["approved"].get("scope_from_plan"):
+        return "amendment" in record["progress"] or record["progress"]["stage"] not in ("intake", "plan")
+    return (record["approved"].get("workflow") == workflow.AUTONOMOUS
+            or (record["status"] in ACTIVE and record["approved"].get("workflow") != workflow.MODE))
+
+
+def overlaps(paths, scope):
+    return any(x == y or x.startswith(y + "/") or y.startswith(x + "/")
+               for x in paths for y in scope)
+
+
+def admission_wait(histories, approved, slot, capacity, scope=None):
+    """Recheck under the ledger lock so two simultaneous polls cannot claim one issue."""
+    if approved.get("workflow") == workflow.MODE:
+        return None
+    others = [h[-1] for n, h in histories.items() if int(n) != approved["issue"] and h]
+    for other in others:
+        if (other.get("slot", 0) == slot and other.get("approved", {}).get("workflow") == workflow.AUTONOMOUS
+                and (occupies(other) or other["status"] in ACTIVE)):
+            return "Worker already has an autonomous issue"
+    if approved.get("scope_from_plan") and scope is None:
+        return None  # Read-only discovery holds a worker, not a writer reservation.
+    scope = scope or approved
+    busy = [other for other in others if occupies(other)]
+    if len(busy) >= capacity:
+        return "Implementation backlog full"
+    for other in busy:
+        if workflow.AUTONOMOUS not in (approved.get("workflow"), other.get("approved", {}).get("workflow")):
+            continue
+        grant = workflow.scope(other) if "approved" in other else {}
+        if (other["issue"] in map(int, scope["prerequisites"])
+                or approved["issue"] in map(int, grant.get("prerequisites", {}))):
+            return f"Prerequisite relationship with #{other['issue']}"
+    return None
+
+
+def shared_paths(histories, number, paths):
+    """Share only issue numbers and intersecting paths, never another worker's checkout."""
+    shared = {}
+    for key, history in histories.items():
+        if int(key) == number or not history:
+            continue
+        other = history[-1]
+        if not occupies(other) and other["status"] != "plan-approved":
+            continue
+        scope = other.get("progress", {}).get("scope", other.get("approved", {}))
+        files = scope.get("paths") or [row[2] for row in other.get("changed_files", [])]
+        common = [path for path in paths if overlaps([path], files)]
+        if common:
+            shared[key] = common
+    return shared
+
+
+def check_paths(paths):
+    if not isinstance(paths, list) or not paths or any(
+            not isinstance(p, str) or not re.fullmatch(r"[a-zA-Z0-9._/-]+", p)
+            or p.startswith(("/", ".github/workflows/"))
+            or any(part in ("", ".", "..", ".git") for part in p.split("/")) for p in paths):
+        raise AttemptError("Specify exact repository-relative editable files")
+
+
+def check_commands(commands):
     if not isinstance(commands, list) or not 1 <= len(commands) <= 24:
         raise AttemptError("Approval requires at least one bounded local qualification command")
     for argv in commands:
@@ -291,6 +429,173 @@ def approval(data):
                 or not all(isinstance(arg, str) and 0 < len(arg) <= 4096 and "\0" not in arg for arg in argv)
                 or argv[0] not in ("cargo", "make", "python3", "bash", "git")):
             raise AttemptError("Use literal argv arrays with an approved local executable")
+
+
+def check_plan_scope(scope, number):
+    check_paths(scope["paths"])
+    for path in scope["paths"]:
+        if set(path.split("/")) & {".github", ".aws", ".ssh", ".codex", ".agents", ".env", "auth.json"}:
+            raise AttemptError("Sensitive changes require an owner decision")
+    deps = scope["prerequisites"]
+    if not isinstance(deps, list) or any(type(n) is not int or n <= 0 or n == number for n in deps):
+        raise AttemptError("Prerequisites must identify other repository issues")
+    check_commands(scope["commands"])
+    workflow.check_indices(scope.get("baseline", []), scope["commands"])
+    for argv in scope["commands"]:
+        if not (argv[:2] == ["python3", "-I"] and len(argv) > 2
+                or argv[0] == "cargo" and len(argv) > 1 and argv[1] in ("test", "check", "fmt", "clippy", "build")
+                or argv[0] == "make" and len(argv) > 1
+                and all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", a) for a in argv[1:])):
+            raise AttemptError("Use isolated python3 -I checks, local cargo checks or literal make targets")
+
+
+def test_inventory(receipt, output):
+    """Compare named Rust results with libtest's own totals, never declarations."""
+    if sha(output) != receipt["sha256"]:
+        raise AttemptError("Qualification log digest changed")
+    text = output.decode(errors="replace")
+    # With uncaptured output libtest can print diagnostics between the name
+    # and a standalone result. Never pair a result across tests or suites.
+    uncaptured = any(arg in ("--nocapture", "--no-capture") for arg in receipt["argv"])
+    tests, pending = [], None
+    error = f"Incomplete or contradictory test inventory in {receipt['log']}"
+    for line in text.splitlines():
+        start = re.fullmatch(r"test (.+?) \.\.\. (.*)", line)
+        if start:
+            if pending is not None:
+                raise AttemptError(error)
+            pending, line = start.groups()
+        if pending is not None:
+            result = re.fullmatch(r"(ok|FAILED|ignored)(?:, .*)?", line)
+            if result:
+                tests.append((pending, result[1]))
+                pending = None
+            elif not uncaptured or line.startswith("test result:"):
+                raise AttemptError(error)
+        elif uncaptured and line in ("ok", "FAILED", "ignored"):
+            raise AttemptError(error)
+    if pending is not None:
+        raise AttemptError(error)
+    summaries = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", text, re.M)
+    counts = [sum(int(row[i]) for row in summaries) for i in (1, 2, 3)]
+    if (tests or summaries or receipt["argv"][:2] == ["cargo", "test"]) and (
+            not sum(counts[:2]) or len(dict(tests)) != len(tests)
+            or counts != [sum(v == status for _, v in tests) for status in ("ok", "FAILED", "ignored")]
+            or any((row[0] == "FAILED") != bool(int(row[2])) for row in summaries)
+            or bool(receipt["status"]) != bool(counts[1])):
+        raise AttemptError(error)
+    return dict(passed=counts[0], failed=counts[1], ignored=counts[2], tests=dict(tests))
+
+
+def save_report(folder, name, report):
+    raw = json_bytes(report)
+    if (folder / name).exists():
+        if private_read(folder / name, AUTHORITY_UID) != raw:
+            raise AttemptError(f"Refusing to overwrite {name}")
+    else:
+        atomic(folder / name, raw)
+    return dict(file=name, sha256=sha(raw))
+
+
+def read_report(folder, ref):
+    raw = private_read(folder / ref["file"], AUTHORITY_UID)
+    if sha(raw) != ref["sha256"]:
+        raise AttemptError("Protected qualification report changed")
+    return json.loads(raw)
+
+
+def check_amendment(record, answers, proposed):
+    p = record["progress"]
+    change = p["amendment"]
+    old = answers[change["plan"]]["scope"]
+    if change["path"]:
+        decision = p["owner_answers"][-1]
+        commands = old["commands"] + ([decision["amend_command"]] if "amend_command" in decision else [])
+        if (decision.get("amend_path") != change["path"]
+                or decision["binding"]["sha256"] != p["turns"][change["trigger"]]["sha256"]
+                or decision["binding"]["amendment"]["plan"] != p["turns"][change["plan"]]["sha256"]
+                or decision["binding"]["candidate_sha256"] != sha(json_bytes(p["candidate"]))
+                or proposed != dict(old, paths=old["paths"] + [change["path"]], commands=commands)):
+            raise AttemptError("Amend only the owner-authorized path and checks")
+    elif not workflow.execution_policy(record).get("plan_amendments"):
+        raise AttemptError("No standing plan amendment authority")
+    paths = set(proposed["paths"])
+    if (len(paths) != len(proposed["paths"]) or proposed["prerequisites"] != old["prerequisites"]
+            or not set(old.get("baseline", [])).issubset(proposed.get("baseline", []))
+            or not paths.issuperset(change.get("integration_paths", []))
+            or proposed["commands"][:len(old["commands"])] != old["commands"]
+            or any(row[2] not in paths for row in p.get("candidate", {}).get("changed_files", []))
+            or (paths == set(old["paths"]) and proposed["commands"] == old["commands"]
+                and set(old.get("baseline", [])) == set(proposed.get("baseline", [])))):
+        raise AttemptError("Amend exact paths or append checks. Preserve candidate files, prerequisites and checks")
+
+
+def approval(data):
+    if not isinstance(data, dict):
+        raise AttemptError("Approval must be a JSON object")
+    number = data.get("issue")
+    if type(number) is not int or number < 1:
+        raise AttemptError("An exact positive issue number is required")
+    if data.get("workflow") == workflow.PUBLISH:
+        if (set(data) != {"issue", "workflow", "configuration", "draft_attempt", "source_tree",
+                          "candidate_sha256", "automatic_reload_disabled", "hosted_corrections"}
+                or data["automatic_reload_disabled"] is not True
+                or type(data["hosted_corrections"]) is not int or data["hosted_corrections"] < 0
+                or not all(isinstance(data[k], str) for k in
+                           ("draft_attempt", "configuration", "candidate_sha256", "source_tree"))
+                or not OID.fullmatch(data["source_tree"])
+                or not all(re.fullmatch(r"[a-f0-9]{64}", data[k]) for k in ("configuration", "candidate_sha256"))):
+            raise AttemptError("Publication requires a pinned draft, configuration and correction limit")
+        return data
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,64}", data.get("slug", ""))
+            or not re.fullmatch(r"[0-9a-f]{64}", data.get("revision", ""))):
+        raise AttemptError("Approval requires a branch slug and a SHA-256 requirements revision")
+    delegated = data.get("workflow") == workflow.AUTONOMOUS and data.get("scope_from_plan") is True
+    prerequisites = {} if delegated else data.get("prerequisites")
+    if not isinstance(prerequisites, dict):
+        raise AttemptError("List prerequisites explicitly, including an empty object")
+    for issue, pr in prerequisites.items():
+        if not issue.isdecimal() or int(issue) in (0, number) or type(pr) is not int or pr < 1:
+            raise AttemptError("Prerequisites map issue numbers to accepted PR numbers")
+    mode = data.get("workflow")
+    if data.keys() & {"workflow", "configuration", "automatic_reload_disabled", "plan_attempt", "plan_sha256"}:
+        fields = {"workflow", "issue", "revision", "slug", "prerequisites", "configuration",
+                  "automatic_reload_disabled"}
+        if mode == workflow.AUTONOMOUS and "fresh_after" in data:
+            if not isinstance(data["fresh_after"], str) or not re.fullmatch(
+                    rf"{number}-[1-9]\d*-[0-9a-f]{{8}}", data["fresh_after"]):
+                raise AttemptError("Specify the exact discontinued attempt")
+            fields.add("fresh_after")
+            if "clarification_sha256" in data:
+                fields.add("clarification_sha256")
+        if (data.get("automatic_reload_disabled") is not True
+                or not isinstance(data.get("configuration"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", data["configuration"])):
+            raise AttemptError("Workflow approval requires configuration digest and automatic reload disabled")
+        if mode == workflow.MODE and set(data) == fields:
+            return data
+        expected = fields | {"base", "commands", "remaining"}
+        if mode == workflow.AUTONOMOUS:
+            if (type(data.get("reopen_for_ci", False)) is not bool
+                    or not isinstance(data.get("base"), str) or not OID.fullmatch(data["base"])
+                    or type(data.get("hosted_corrections")) is not int or data["hosted_corrections"] < 0):
+                raise AttemptError("Autonomous approval requires pinned master and hosted budget")
+            if delegated:
+                expected = (fields - {"prerequisites"}) | {"base", "scope_from_plan", "hosted_corrections", "reopen_for_ci"}
+                if data.get("plan_amendments", True) is not True or set(data) - {"plan_amendments"} != expected:
+                    raise AttemptError("Only the independently approved plan can supply engineering details")
+                return data
+            if set(data) - {"ignored_inputs", "reopen_for_ci"} != expected | {"paths", "hosted_corrections"}:
+                raise AttemptError("Missing or unexpected fixed scope fields")
+            check_paths(data["paths"])
+        elif (mode != workflow.CONTINUE or set(data) - {"ignored_inputs"} != expected | {"plan_attempt", "plan_sha256"}
+                or not all(isinstance(data[k], str) for k in ("plan_attempt", "plan_sha256", "base"))
+                or not re.fullmatch(rf"{number}-[1-9]\d*-[0-9a-f]{{8}}", data["plan_attempt"])
+                or not re.fullmatch(r"[a-f0-9]{64}", data["plan_sha256"])
+                or not OID.fullmatch(data["base"])):
+            raise AttemptError("Use intake-plan without commands or a pinned implement-review continuation")
+    commands = data.get("commands")
+    check_commands(commands)
     remaining = data.get("remaining")
     if not isinstance(remaining, list) or not all(isinstance(gate, str) and gate.strip() for gate in remaining):
         raise AttemptError("List remaining hosted and operator qualification gates explicitly")
@@ -302,6 +607,8 @@ def approval(data):
         for name in extra
     ):
         raise AttemptError("Ignored reproduction inputs require safe, explicit relative paths")
+    if mode in (workflow.CONTINUE, workflow.AUTONOMOUS):
+        return dict(data, ignored_inputs=extra)
     return {"issue": number, "slug": data["slug"], "revision": data["revision"], "commands": commands,
             "prerequisites": prerequisites, "remaining": remaining, "ignored_inputs": extra}
 
@@ -314,6 +621,8 @@ def cgroup():
 
 
 class Host:
+    slot = 0
+
     def __init__(self):
         self.account = pwd.getpwnam("holy-engineer")
         self.home = Path(self.account.pw_dir)
@@ -322,7 +631,7 @@ class Host:
         self.scope = None
         self.config = json.loads(private_read(SETTINGS, 0))
         self.ledger = Ledger(STATE, ANCHOR, self.storage)
-        self.github = GitHub()
+        self.github = GitHub(self.target)
         self.platform = Runner({"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
         self.rust = self.home / ".local/share/rust-proxies/bin"
         dirs = {
@@ -336,6 +645,18 @@ class Host:
         }
         self.worker = Runner(dirs, self.account.pw_uid, self.account.pw_gid, self.members)
 
+    @property
+    def target(self):
+        return workflow.validate_target(self.config.get("target"))
+
+    @property
+    def repo(self):
+        return self.target["repository"]
+
+    @property
+    def base_branch(self):
+        return self.target["base_branch"]
+
     def storage(self):
         if self.platform.run([GUARD, "--check"], "/", check=False, timeout=10)[0]:
             raise AttemptError("Verified encrypted Volume is unavailable", systemic=True)
@@ -346,7 +667,8 @@ class Host:
 
     def in_slice(self):
         scope = cgroup()
-        if scope.parent.name != f"user-{self.account.pw_uid}.slice":
+        uid = self.account.pw_uid
+        if scope.parent.name not in (f"user-{uid}.slice", f"user-{uid}-hs5.slice"):
             raise AttemptError("HS5 writer is outside the engineering slice", systemic=True)
         return scope
 
@@ -362,6 +684,12 @@ class Host:
     def other_work(self):
         """Refuse visible manual Codex and build work outside our supervised unit."""
         own = {os.getpid(), *self.members()}
+        if self.scope:
+            peer = self.scope.with_name(UNIT if self.slot else PEER)
+            try:
+                own.update(map(int, (peer / "cgroup.procs").read_text().split()))
+            except FileNotFoundError:
+                pass
         for entry in Path("/proc").iterdir():
             if not entry.name.isdecimal() or int(entry.name) in own:
                 continue
@@ -394,6 +722,49 @@ class Host:
         available = re.search(r"(?m)^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text())
         if not available or int(available[1]) < self.config.get("available_mib", 3072) * 1024:
             raise AttemptError("Insufficient available host memory for a new workload", "awaiting")
+
+    def diagnostics(self):
+        """Check the existing credentials without sending a turn or refreshing login."""
+        self.storage()
+        volume = os.statvfs(STATE)
+        memory = re.search(r"(?m)^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text())
+        report = {"encrypted_free_gib": volume.f_bavail * volume.f_frsize // 2**30,
+                  "available_mib": int(memory[1]) // 1024 if memory else None,
+                  "last_backup": int(private_read(MOUNT / ".holy-backup/last-success", 0, 1024).split()[0])}
+        try:
+            self.health()
+            report["resources_and_backup"] = "ok"
+        except AttemptError as error:
+            report["resources_and_backup"] = str(error)
+        try:
+            self.publisher().verify()
+            report["github"] = "repository verified"
+        except AttemptError as error:
+            report["github"] = str(error)
+        try:
+            with execution_lock():
+                if self.other_work():
+                    raise AttemptError("Engineering workload active")
+                self.launchers()
+                config = self.workflow_config()
+                server = self.app(self.home, time.monotonic()+75, lambda: None, lambda _: None, role="reviewer")
+                try:
+                    server.call("initialize", {"clientInfo": {"name": "holy-hs5", "version": "1"},
+                                               "capabilities": {"experimentalApi": True}})
+                    server.send({"method": "initialized"})
+                    account = server.call("account/read", {"refreshToken": False}).get("account") or {}
+                    if account.get("type") != "chatgpt":
+                        raise AttemptError("ChatGPT login required")
+                    for role in ("implementation", "reviewer"):
+                        server.check_subscription(workflow.role_settings(config, role, None))
+                        if config.get("daybreak_blue"):
+                            server.check_subscription(workflow.role_settings(config, role, config["daybreak_blue"]["issue"]))
+                    report["codex"] = "ChatGPT, both roles, included allowance and zero credits verified"
+                finally:
+                    server.close()
+        except AttemptError as error:
+            report["codex"] = str(error)
+        return report
 
     def launchers(self):
         index = CODEX.parent / "sha256sums"
@@ -428,17 +799,35 @@ class Host:
     def baseline(self):
         self.github.verify()
         self.verify_git_config()
-        tip, _ = self.github.get("/commits/master")
+        tip, _ = self.github.get(f"/commits/{self.base_branch}")
         base = tip.get("sha", "")
         if not OID.fullmatch(base):
-            raise AttemptError("Invalid Borrowser master identity", systemic=True)
-        self.git(self.canonical, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                 REMOTE, f"+refs/heads/master:{REF}")
+            raise AttemptError("Invalid default branch identity", systemic=True)
+        with os.fdopen(os.open(STATE / ".fetch-lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                0o600), "rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.git(self.canonical, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                     f"https://github.com/{self.repo}.git", f"+refs/heads/{self.base_branch}:{REF}")
         if (self.git(self.canonical, "rev-parse", REF) != base
                 or self.git(self.canonical, "rev-parse", f"{base}^{{tree}}") != tip["commit"]["tree"]["sha"]):
-            raise AttemptError("Borrowser master moved during fetch. Recheck on the next poll.",
+            raise AttemptError("The default branch moved during fetch. Recheck on the next poll.",
                                "awaiting")
         return base, tip["commit"]["tree"]["sha"]
+
+    def applicable_base(self, approved, master, previous=None, *, record=None):
+        """Check ancestry. Git and independent review assess integration on the actual candidate."""
+        base = record["base"] if record else approved["base"]
+        for commit in {approved["base"], base, previous} - {None, master}:
+            if git(self.worker, self.canonical, "merge-base", "--is-ancestor", commit, master, check=False)[0]:
+                raise AttemptError("Retained base is no longer reachable from the default branch")
+        return base, self.git(self.canonical, "rev-parse", f"{base}^{{tree}}")
+
+    def scope_changed(self, base, master, paths):
+        if base == master:
+            return False
+        changed = git(self.worker, self.canonical, "diff", "--no-renames", "--name-only", "-z",
+                      base, master, "--")[1].split(b"\0")
+        return overlaps(map(os.fsdecode, changed), paths)
 
     def verify_git_config(self):
         config = self.canonical / ".git/config"
@@ -464,9 +853,38 @@ class Host:
                 or self.git(workspace, "rev-parse", "HEAD") != record["base"]):
             raise AttemptError("Candidate workspace, branch or Git base changed", systemic=True)
 
-    def conflicts(self, number, exclude=None, allowed_pr=None):
+    def linked_pull(self, number, event):
+        """A merged PR on another issue's branch may only mention this issue in passing."""
+        source = (event.get("source") or {}).get("issue") or {}
+        link = source.get("pull_request") or {}
+        match = re.fullmatch(rf"https://api.github.com/repos/{re.escape(self.repo)}/pulls/(\d+)", link.get("url", ""))
+        if not match:
+            return None
+        pull = int(match[1])
+        if event.get("event") != "cross-referenced" or not link.get("merged_at"):
+            return pull
+        target = rf"(?:#|https://github\.com/{re.escape(self.repo)}/issues/){number}\b"
+        claim = r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implements?|issue)\b[^\n]*"
+
+        def permits_exclusion(item):
+            title, body = item.get("title"), item.get("body")
+            return (all(isinstance(text, str) and text.strip() for text in (title, body))
+                    and not re.search(target, title) and not re.search(claim + target, body, re.I))
+
+        if not permits_exclusion(source):
+            return pull
+        # Timeline entries omit the head ref. Keep ambiguous ownership blocking.
+        pr, _ = self.github.get(f"/pulls/{pull}")
+        branch = (pr.get("head") or {}).get("ref") or ""
+        if (pr.get("number") == pull and pr.get("merged") is True and permits_exclusion(pr)
+                and re.match(r"(?:feat|fix|chore)/[1-9]\d*-", branch)
+                and not re.search(rf"(?:^|/){number}(?:-|$)", branch)):
+            return None
+        return pull
+
+    def conflicts(self, number, exclude=None, allowed_pr=None, own_commits=()):
         refs = self.git(self.canonical, "for-each-ref", "--format=%(refname)", "refs/heads")
-        operator = self.home / "borrowser"
+        operator = self.home / self.repo.split("/")[1]
         if operator.is_dir():
             refs += "\n" + self.git(operator, "for-each-ref", "--format=%(refname)", "refs/heads")
         for ref in refs.splitlines():
@@ -474,10 +892,12 @@ class Host:
             if branch != exclude and re.search(rf"(?:^|/){number}(?:-|$)", branch):
                 raise AttemptError(f"Existing local branch {branch}")
         for event in self.github.pages(f"/issues/{number}/timeline"):
-            linked = pull_number(event)
+            linked = self.linked_pull(number, event)
             if linked is not None and linked != allowed_pr:
                 raise AttemptError(f"Existing linked pull request #{linked}")
             commit = event.get("commit_id") or ""
+            if commit and commit in own_commits:
+                continue
             if event.get("event") in ("closed", "referenced") and OID.fullmatch(commit):
                 if not git(self.worker, self.canonical, "merge-base", "--is-ancestor", commit, REF,
                            check=False)[0]:
@@ -500,9 +920,43 @@ class Host:
                 raise AttemptError("Operator approval was withdrawn or changed", "awaiting")
         return issue
 
+    def plan_dependencies(self, number, base, proposed=()):
+        """Resolve native and agent-identified prerequisites from GitHub, never agent-supplied PRs."""
+        native = {item["number"] for item in self.github.pages(f"/issues/{number}/dependencies/blocked_by")
+                  if self.dependency_repo(item)}
+        decisions = []
+        for dep in sorted(native | set(proposed)):
+            issue = self.github.issue(dep)
+            entry = dict(issue=dep, title=issue["title"], state=issue["state"], native=dep in native)
+            if issue["state"] == "closed" and issue.get("state_reason") == "completed":
+                for event in self.github.pages(f"/issues/{dep}/timeline"):
+                    pull = self.linked_pull(dep, event)
+                    merged = self.merged_pr(pull) if pull else None
+                    if merged and not git(self.worker, self.canonical, "merge-base", "--is-ancestor",
+                                          merged[0], base, check=False)[0]:
+                        entry.update(pr=pull, integration_commit=merged[0])
+                        break
+            decisions.append(entry)
+        return decisions
+
     def authorized(self, approved, base, candidate=None):
         number = approved["issue"]
         issue = self.authorized_issue(approved)
+        if approved.get("scope_from_plan"):
+            proposed = workflow.scope(candidate)["prerequisites"] if candidate else []
+            decisions = self.plan_dependencies(number, base, proposed)
+            if candidate and (any("pr" not in d for d in decisions)
+                              or decisions != candidate["dependencies"]):
+                raise AttemptError("Approved prerequisites changed or lack an accepted merge")
+        else:
+            decisions = self.fixed_dependencies(approved, base)
+        published = (candidate or {}).get("publication", {})
+        self.conflicts(number, exclude=candidate["branch"] if candidate else None,
+                       allowed_pr=published.get("pr"), own_commits=published.get("commits", []))
+        return issue, decisions
+
+    def fixed_dependencies(self, approved, base):
+        number = approved["issue"]
         decisions = []
         dependencies = {str(item["number"]) for item in self.github.pages(f"/issues/{number}/dependencies/blocked_by")
                         if self.dependency_repo(item)}
@@ -512,20 +966,18 @@ class Host:
             issue_dep = self.github.issue(int(dep))
             merged, _ = self.github.get(f"/pulls/{pull}")
             commit = merged.get("merge_commit_sha") or ""
-            linked = any(pull_number(event) == pull for event in self.github.pages(f"/issues/{dep}/timeline"))
+            linked = any(self.linked_pull(dep, event) == pull for event in self.github.pages(f"/issues/{dep}/timeline"))
             if (issue_dep.get("state") != "closed" or issue_dep.get("state_reason") != "completed"
-                    or not merged.get("merged") or merged["base"]["ref"] != "master"
+                    or not merged.get("merged") or merged["base"]["ref"] != self.base_branch
                     or not linked or not OID.fullmatch(commit) or git(
                         self.worker, self.canonical, "merge-base", "--is-ancestor", commit, base,
                         check=False)[0]):
                 raise AttemptError(f"Prerequisite #{dep} lacks accepted integration in selected master")
             decisions.append({"issue": int(dep), "pr": pull, "integration_commit": commit})
-        self.conflicts(number, exclude=candidate["branch"] if candidate else None)
-        return issue, decisions
+        return decisions
 
-    @staticmethod
-    def dependency_repo(item):
-        if item.get("repository_url") != f"https://api.github.com/repos/{REPO}":
+    def dependency_repo(self, item):
+        if item.get("repository_url") != f"https://api.github.com/repos/{self.repo}":
             raise AttemptError("Cross-repository dependency needs operator resolution")
         return True
 
@@ -541,7 +993,7 @@ class Host:
     def snapshot(self, record, export=False, timeout=180, tick=lambda: None):
         self.verify_workspace(record)
         argv = [PYTHON, "-I", str(Path(__file__).resolve()), "snapshot",
-                record["base"], json.dumps(record["approved"]["ignored_inputs"]), str(int(export))]
+                record["base"], json.dumps(record["approved"].get("ignored_inputs", [])), str(int(export))]
         status, output = self.worker.run(argv, record["workspace"], timeout=timeout, check=False,
                                          limit=EVIDENCE_LIMIT, tick=tick, merge_stderr=False)
         if status:
@@ -560,14 +1012,15 @@ class Host:
         return result
 
     @contextmanager
-    def qualification_workspace(self, record, candidate, remaining):
+    def qualification_workspace(self, record, candidate, remaining, *, planning=False, review=False):
         self.storage()
         root = QUALIFICATION
         info = root.lstat()
         if (root.resolve() != root or not stat.S_ISDIR(info.st_mode) or info.st_uid != AUTHORITY_UID
                 or info.st_mode & 0o022 or info.st_dev != MOUNT.stat().st_dev):
             raise AttemptError("Unsafe qualification workspace parent", systemic=True)
-        source, output = root / "source", root / "output"
+        # The same path is privately bound to a different directory in each unit.
+        source, output = root / "work/source", root / "work/output"
         for parent in source.parents:
             if any(os.path.lexists(parent / ".cargo" / name) for name in ("config", "config.toml")):
                 raise AttemptError("Ancestor Cargo configuration would affect qualification", systemic=True)
@@ -575,7 +1028,7 @@ class Host:
         def clear():
             if self.members():
                 raise AttemptError("Qualification processes remain in the service cgroup", "interrupted", True)
-            for path in (source, output):
+            for path in (root / "work/source", output):
                 if os.path.lexists(path):
                     if path.is_symlink() or not path.is_dir():
                         raise AttemptError("Unexpected qualification scratch path", systemic=True)
@@ -584,9 +1037,46 @@ class Host:
         clear()
         try:
             source.mkdir(mode=0o755)
-            entries = materialize_tree(self.worker, record["workspace"], candidate["source_tree"],
+            if review:
+                source.chmod(0o755)
+                source = source / "candidate"
+                source.mkdir()
+            original = self.canonical if planning else record["workspace"]
+            entries = materialize_tree(self.worker, original, candidate["source_tree"],
                                        source, remaining)
             verify_materialized(source, entries)
+            if review:
+                folder = source.parent / "evidence"
+                folder.mkdir()
+                folder.chmod(0o755)
+                for name, data in self.review_files(candidate, record):
+                    path = folder / name
+                    path.write_bytes(data)
+                    path.chmod(0o444)
+                exports = [(source, entries)]
+                progress = record["progress"]
+                combined_tree = None
+                if progress["stage"] == "premerge":
+                    report = self.hosted_record(record)
+                    if "master_changes" in report["evidence"]:
+                        combined_tree = report["integration_tree"]
+                elif progress["stage"] == "plan" and progress.get("integrate"):
+                    combined_tree = progress["integrate"]
+                if combined_tree:
+                    combined = source.parent / "integration"
+                    combined.mkdir()
+                    combined.chmod(0o755)
+                    exports.append((combined, materialize_tree(self.worker, original, combined_tree, combined, remaining)))
+
+                def verify_review():
+                    for directory, expected in exports:
+                        verify_materialized(directory, expected)
+                yield source.parent, self.worker, verify_review, None
+                return
+            if planning:
+                # Intake needs the pinned source only. No writable build output or vendor seed.
+                yield source, self.worker, lambda: verify_materialized(source, entries), None
+                return
             output.mkdir(mode=0o700)
             cargo_home = output / "cargo"
             for directory in (output / "home", output / "tmp", cargo_home):
@@ -660,10 +1150,223 @@ class Host:
                              for path in (workspace, self.canonical))
         return ["-c", f"projects={{{projects}}}"]
 
-    def app(self, workspace, deadline, tick, intervene):
-        argv = [CODEX, "app-server", "--listen", "stdio://", "--disable", "multi_agent",
-                "--disable", "multi_agent_v2", *self.settings_args(workspace)]
+    def app(self, workspace, deadline, tick, intervene, *, role=None, development=False):
+        # V2 takes precedence over agents.enabled. Never delegate a writable turn.
+        if development and role != "implementation":
+            raise AttemptError("Only the implementation writer may use development permissions")
+        delegate = bool(role and not development)
+        agents = "--enable" if delegate else "--disable"
+        argv = [CODEX, "app-server", "--listen", "stdio://", agents, "multi_agent",
+                agents, "multi_agent_v2", "-c", f"agents.enabled={str(delegate).lower()}",
+                *self.settings_args(workspace)]
+        if role:
+            profile = "holy-development" if development else "holy-qualification"
+            argv += ["--disable", "apps", "--disable", "memories", "-c",
+                     f"default_permissions={profile}", "-c", "service_tier=default",
+                     "-c", 'web_search="live"', "-c", "tools.web_search.allowed_domains=" + json.dumps(REFERENCE_DOMAINS)]
         return AppServer(self.worker, argv, workspace, deadline, tick, intervene)
+
+    def workflow_config(self, directory=None):
+        directory = directory or WORKFLOW
+        try:
+            return workflow.load(directory, self.config)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            raise AttemptError("Cannot load the installed WorkflowV2 definitions", "awaiting", True) from error
+
+    def activate(self, request):
+        source = request["source"]
+        if not re.fullmatch(r"[a-f0-9]{64}", source):
+            raise AttemptError("Supply the reviewed source digest")
+        directory = REVISIONS / source
+        proposed = self.workflow_config(directory)
+        if directory.is_symlink() or proposed["source"] != source:
+            raise AttemptError("Staged definitions or installed runtime differ from the approved digest")
+        with execution_lock(), self.ledger.transaction(write=True) as state:
+            if not state["paused"] or state["manual"]:
+                raise AttemptError("Pause and stop both workers before configuration activation")
+            self.launchers()
+            continuing = set(request.get("premerge", []))
+            question = request.get("question")
+            checkpoints = {}
+            for kind, size in (("turns", 3), ("baselines", 4)):
+                for entry in request.get(kind, []):
+                    publication.require(isinstance(entry, list) and len(entry) == size and OID.fullmatch(entry[2])
+                                        and entry[0] not in checkpoints and
+                                        (THREAD_ID.fullmatch(entry[1]) if size == 3 else re.fullmatch("[0-9a-f]{64}", entry[1])),
+                                        "Specify distinct blocked attempts and exact turn or review and tree")
+                    checkpoints[entry[0]] = entry
+            if checkpoints:
+                publication.require(set(request) <= {"source", "rollback", "turns", "baselines", "previous_programs", "question"}
+                                    and not (question and request.get("baselines")),
+                                    "Only a retained policy denial can accompany a question")
+            migration = request.get("migration")
+            if migration is not None:
+                publication.require(question and set(request) == {
+                    "source", "rollback", "question", "previous_programs", "migration"},
+                    "Migrate only a single reviewed checkpoint")
+            if question is not None:
+                publication.require(not continuing and isinstance(question, list) and len(question) == 2,
+                                    "Specify a single owner decision checkpoint")
+                publication.require(question[0] not in checkpoints, "Specify distinct blocked attempts")
+            replace = request.get("replace_stale_run")
+            supplement = request.get("supplement_evidence")
+            if supplement is not None:
+                publication.require(replace is None and len(continuing) == 1 and re.fullmatch("[0-9a-f]{64}", supplement),
+                                    "Evidence supplement requires one attempt and its hosted SHA-256")
+            if replace is not None:
+                publication.require(type(replace) is int and replace > 0 and len(continuing) == 1,
+                                    "Replacement requires one named attempt and one run")
+            if continuing or question or checkpoints:
+                # The playbook has installed the new programs and time limits. Verify the
+                # previous settings against the registered revision before using them.
+                settings = self.config.copy()
+                if migration is not None:
+                    for name in ("implementation", "qualification"):
+                        settings[name + "_seconds"] = migration["times"][name]["original"]
+                if replace and request.get("legacy_source"):
+                    files = workflow.legacy_ci_files((WORKFLOW / "config.toml").read_text(), proposed)
+                    settings.pop("target")
+                    prior = workflow.identity(files, request["previous_programs"], settings)
+                    publication.require(prior["source"] == request["legacy_source"] == WORKFLOW.resolve().name,
+                                        "Legacy CI source changed")
+                else:
+                    prior = workflow.load(WORKFLOW if migration is not None else directory, settings,
+                                          previous_programs=request["previous_programs"])
+                publication.require(not request["rollback"]
+                                    and state["configurations"].get(prior["source"]) == prior["revision"],
+                                    "Recovery cannot change engineering definitions or settings")
+            for key, grant in state["approvals"].items():
+                latest = grant_attempt(state["attempts"].get(key), grant) or {}
+                if latest.get("status") in ("accepted", "rejected", "superseded"):
+                    continue
+                if latest.get("id") in checkpoints:
+                    entry = checkpoints.pop(latest["id"])
+                    if request.get("question"):
+                        native = (latest.get("inference") or [{}])[-1]
+                        publication.require(native.get("classification") == "policy" and not native["writable"],
+                                            "Only a retained policy denial can accompany a question")
+                    bind = self.bind_pending_turn if len(entry) == 3 else self.bind_baseline_review
+                    bind(state, latest, entry, prior["revision"], proposed["revision"])
+                if question and latest.get("id") == question[0]:
+                    if migration is not None:
+                        names = ("implementation", "qualification")
+                        expected = workflow.migration(latest, prior, proposed,
+                                                      {k: settings[k+"_seconds"] for k in names},
+                                                      {k: self.config[k+"_seconds"] for k in names})
+                        publication.require(json_bytes(expected) == json_bytes(migration),
+                                            "Policy, allocations or checkpoint changed since confirmation")
+                    info = self.owner_question(state, int(key), prior, migration=migration)
+                    progress = latest["progress"]
+                    previous = progress.get("continuation")
+                    publication.require(info["binding"]["sha256"] == question[1]
+                                        and workflow.binding(latest) == prior["revision"]
+                                        and proposed["revision"] != prior["revision"]
+                                        and (not previous or (("budgets" in info["binding"] or "amendment" in info["binding"])
+                                                              and previous.get("question") != question[1]))
+                                        and ("publication" not in latest or "hosted_sha256" in info["binding"]
+                                             or "draft" in info["binding"])
+                                        and grant["workflow"] == workflow.AUTONOMOUS,
+                                        "Wrong owner decision checkpoint or configuration")
+                    if previous:
+                        progress.setdefault("continuation_history", []).append(previous)
+                    progress["continuation"] = dict(previous=prior["revision"], revision=proposed["revision"],
+                                                    question=question[1], at=time.time())
+                    if migration is not None:
+                        progress["continuation"]["migration"] = migration
+                        for name, allocation in migration["times"].items():
+                            latest[name + "_left"] = allocation["new_remaining"]
+                        status, reason = workflow.correct(progress, proposed["corrections"]["implementation"])
+                        publication.require(status == "running", reason)
+                        progress["finished"] = False
+                        latest.update(status="answered", reason=None)
+                    question = None
+                if latest.get("id") in continuing:
+                    binding = workflow.binding(latest)
+                    publication.require(grant == latest["approved"] and binding == prior["revision"],
+                                        "Wrong premerge grant or attempt")
+                    pub = latest.get("publication", {})
+                    if supplement:
+                        previous = self.premerge_checkpoint(latest)
+                        publication.require(latest["status"] == "blocked" and not latest.get("resume_status")
+                                            and latest["progress"]["hosted_sha256"] == supplement
+                                            and latest["progress"]["hosted_passed"] and previous["conclusion"] == "success"
+                                            and previous["base"] == pub["ci_base"] != previous["approved_base"]
+                                            and previous["evidence"].get("files") and "master_changes" not in previous["evidence"]
+                                            and "supplement" not in pub and "refresh" not in pub and "ready_sha256" not in pub
+                                            and latest["implementation_left"] > 0 and latest["qualification_left"] > 0
+                                            and self.retry_limit(latest) > 0, "Not eligible for supplemental premerge evidence")
+                        pub["supplement"] = supplement
+                        latest.update(status=publication.CI, reason=None)
+                    elif replace:
+                        publication.require(latest["status"] == "blocked" and latest.get("resume_status") == publication.CI
+                                            and latest.get("reason") in ("Required check belongs to a different Actions suite, job or attempt",
+                                                                         "Actions tested the previous integration",
+                                                                         publication.COMMIT_CHANGED)
+                                            and "replacement" not in pub and "refresh" not in pub
+                                            and replace not in pub["stale_runs"], "Not eligible for stale run replacement")
+                        p = latest["progress"]
+                        if p["stage"] == "architecture":
+                            workflow.verify_draft(latest, self.answers(p))
+                            publication.require(grant["workflow"] == workflow.AUTONOMOUS and grant.get("reopen_for_ci") is True
+                                                and not latest.get("cancel") and not latest.get("draft_pending")
+                                                and pub.get("refresh_for") == [pub["head"], pub["ci_base"]]
+                                                and pub["tree"] == p["candidate"]["source_tree"]
+                                                and not {"qualified_base", "integration", "ci_run", "ready_sha256", "target"} & pub.keys()
+                                                and "hosted_sha256" not in p and latest["implementation_left"] > 0
+                                                and min(self.config["retries"], proposed["execution"]["retries"]) > 0,
+                                                "Not a reserved first CI refresh")
+                        else:
+                            publication.require(pub["qualified_base"] != pub["ci_base"] and pub["ci_run"] in pub["stale_runs"],
+                                                "No stale prior qualification")
+                            self.premerge_checkpoint(latest, refreshing=True)
+                        pub.update(refresh="replace", replacement=replace)
+                        latest.update(status=latest.pop("resume_status"), reason=None)
+                    elif latest.get("reason") == "Missing integration evidence for this Actions run and attempt":
+                        # Reinspect the completed replacement. Never reserve another reopen.
+                        publication.require(latest["status"] == "blocked" and latest.get("resume_status") == publication.CI
+                                            and "refresh" not in pub and pub["qualified_base"] != pub["ci_base"]
+                                            and pub["ci_run"] in pub["stale_runs"] and pub.get("replacement") in pub["stale_runs"],
+                                            "Not waiting for replacement CI evidence")
+                        self.premerge_checkpoint(latest, refreshing=True)
+                        latest.update(status=latest.pop("resume_status"), reason=None)
+                    elif pub.get("refresh") == "draft":
+                        # Continue the reserved operation, even if the old convergence wait timed out.
+                        expired = (latest["status"] == "blocked" and latest.get("resume_status") == publication.CI
+                                   and latest.get("reason") == "PR base did not converge with master")
+                        waiting = latest["status"] == publication.CI and not latest.get("resume_status")
+                        publication.require(waiting or expired, "Not waiting for the PR base")
+                        self.premerge_checkpoint(latest, refreshing=True)
+                        if expired:
+                            latest.update(status=latest.pop("resume_status"), reason=None)
+                    else:
+                        publication.require(latest["status"] == "blocked" and not latest.get("resume_status")
+                                            and "premerge_configuration" not in latest, "Wrong premerge checkpoint")
+                        self.premerge_checkpoint(latest)
+                    latest["premerge_configuration"] = proposed["revision"]
+                    continuing.remove(latest["id"])
+                if grant.get("workflow") and (workflow.binding(latest) if latest else grant["configuration"]) != proposed["revision"]:
+                    raise AttemptError(f"Configuration pinned by #{key}. Finish or explicitly withdraw it first.")
+            publication.require(not continuing and not question and not checkpoints, "Unknown continuation attempt")
+            if any(h[-1]["status"] in ACTIVE or h[-1].get("draft_pending")
+                   or ("publication" in h[-1] and h[-1]["status"] in (workflow.CHECKED, workflow.READY))
+                   for h in state["attempts"].values()):
+                raise AttemptError("Resolve outstanding execution and readiness before activating")
+            known = state.setdefault("configurations", {})
+            if request["rollback"] and known.get(source) != proposed["revision"]:
+                raise AttemptError("Rollback requires a previously activated compatible revision")
+            # Only definitions change. The ledger, grants and revocations stay in place.
+            temporary = WORKFLOW.with_name(".activate-" + secrets.token_hex(4))
+            temporary.symlink_to(directory)
+            os.replace(temporary, WORKFLOW)
+            sync_directory(WORKFLOW.parent)
+            known[source] = proposed["revision"]
+        return proposed["revision"]
+
+    def retry_limit(self, record):
+        limit = self.config["retries"]
+        if record["approved"].get("workflow"):
+            limit = min(limit, self.workflow_config()["execution"]["retries"])
+        return limit
 
     def usage(self):
         if not self.scope:
@@ -738,29 +1441,1257 @@ class Host:
 
         return bounded_tick
 
+    def qualification_sandbox(self, source):
+        return [CODEX, "sandbox", "--include-managed-config", "-P", "holy-qualification",
+                *self.settings_args(source), "--"]
+
+    def qualify(self, record, candidate, exported, evidence, remaining, tick, deadline, prefix="",
+                *, baseline=False, environment=None):
+        approved = workflow.scope(record)
+        p = record.get("progress", {})
+        indices = workflow.baseline_indices(p) if baseline else range(len(approved["commands"]))
+        results = []
+        with qualification_lock(remaining), self.qualification_workspace(
+                record, candidate, remaining) as (source, qualifier, verify_inputs, dependency_lock):
+            sandbox = self.qualification_sandbox(source)
+            system = os.uname()
+            identity = dict(platform=[system.sysname, system.release, system.machine], policy=self.config["policy_digest"],
+                            environment=sha(json_bytes(qualifier.env)), cargo_lock_sha256=dependency_lock)
+            if dependency_lock:
+                for tool in ("cargo", "rustc"):
+                    _, version = qualifier.run([*sandbox, RUST / tool, "--version"], source,
+                                               timeout=remaining(), tick=tick)
+                    if not any(line.startswith(f"{tool} 1.92.0 ".encode()) for line in version.splitlines()):
+                        raise AttemptError(f"Incorrect pinned qualification {tool} version", "awaiting")
+                    identity[tool] = version.decode().strip()
+            if environment is not None:
+                environment.update(identity)
+            reusable = {}
+            if baseline and p.get("baseline"):
+                old = read_report(evidence, p["baseline"])
+                if (old["attempt"] == record["id"] and old["base"] == record["base"]
+                        and old["environment"] == identity and old["tree"] == record["base_tree"]):
+                    reusable = {q["index"]: q for q in old["qualification"]}
+            for i in indices:
+                command = approved["commands"][i]
+                prior = reusable.get(i)
+                if prior and prior["argv"] == command and prior["source_tree"] == record["base_tree"]:
+                    if prior["inventory"] != test_inventory(prior, private_read(evidence / prior["log"], AUTHORITY_UID)):
+                        raise AttemptError("Baseline inventory changed")
+                    results.append(prior)
+                    continue
+                index = i + 1
+                if not baseline:
+                    self.ledger.update(record, command_index=index, qualification=results)
+                log_name = f"baseline-{prefix}{index}.log" if baseline else f"qualification-{prefix}{index}.log"
+                if (evidence / log_name).exists():
+                    raise AttemptError(f"Inspect interrupted qualification before replacing {log_name}")
+                program = RUST / "cargo" if command[0] == "cargo" else Path("/usr/bin") / command[0]
+                argv = [*sandbox, program, *command[1:]]
+                started = time.monotonic()
+                status, output = qualifier.run(argv, source, timeout=max(0, deadline - started),
+                                               check=False, tick=tick)
+                self.storage()
+                atomic(evidence / log_name, output)
+                results.append({"argv": command, "status": status, "log": log_name,
+                                "sha256": sha(output), "seconds": time.monotonic() - started,
+                                "source_tree": candidate["source_tree"]})
+                verify_inputs()
+                if baseline:
+                    results[-1].update(index=i, inventory=test_inventory(results[-1], output))
+                    continue  # Keep real baseline failures. Candidate gates still require success.
+                self.ledger.update(record, qualification=results)
+                if status:
+                    if prefix:
+                        break  # Send the failure and its log to the independent reviewer.
+                    raise AttemptError(f"Qualification command {index} failed with status {status}", "failed")
+        if baseline:
+            return dict(attempt=record["id"], base=record["base"], tree=record["base_tree"],
+                        environment=identity, qualification=results)
+        if self.snapshot(record, timeout=remaining(), tick=tick) != candidate:
+            raise AttemptError("Original candidate changed after reconstruction", "blocked", True)
+        inventory = [entry.split("\t", 2) for entry in exported["numstat"].split("\0") if entry]
+        return results, dependency_lock, inventory
+
+    @staticmethod
+    def candidate_source(record, exported):
+        source = {key: exported[key] for key in ("source_tree", "index_tree")}
+        if source["index_tree"] != record["base_tree"] or source["source_tree"] == record["base_tree"]:
+            raise AttemptError("Expected an unstaged candidate against the approved base")
+        allowed = workflow.scope(record).get("paths")
+        if allowed and any(row.split("\t", 2)[2] not in allowed
+                           for row in exported["numstat"].split("\0") if row):
+            raise AttemptError("Candidate exceeds the independently approved plan paths" if
+                               record["approved"].get("scope_from_plan") else
+                               "Candidate exceeds the owner-approved paths. Review scope before continuing.")
+        return source
+
+    def qualify_changes(self, record, evidence, turn, tick):
+        deadline = time.monotonic() + record["qualification_left"]
+
+        def remaining():
+            tick()
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise AttemptError("Qualification deadline expired", "interrupted")
+            return min(180, budget)
+
+        exported = self.snapshot(record, export=True, timeout=remaining(), tick=tick)
+        source = self.candidate_source(record, exported)
+        patch = exported["candidate_patch"].encode("utf-8", "surrogateescape")
+        name = f"candidate-{turn}.patch"
+        atomic(evidence / name, patch)
+        environment = {}
+        results, lock, inventory = self.qualify(record, source, exported, evidence, remaining, tick,
+                                                deadline, prefix=f"{turn}-", environment=environment)
+        remaining()
+        record["qualification_left"] = deadline - time.monotonic()
+        return dict(source, attempt=record["id"], patch=name, patch_sha256=sha(patch),
+                    changed_files=inventory, cargo_lock_sha256=lock, qualification=results, environment=environment,
+                    passed=len(results) == len(workflow.scope(record)["commands"]) and
+                    all(item["status"] == 0 for item in results))
+
+    def qualify_base(self, record, evidence, tick):
+        p = record["progress"]
+        deadline = time.monotonic() + record["qualification_left"]
+
+        def remaining():
+            tick()
+            if time.monotonic() >= deadline:
+                raise AttemptError("Qualification deadline expired", "interrupted")
+            return min(180, deadline - time.monotonic())
+
+        if self.git(self.canonical, "rev-parse", record["base"] + "^{tree}") != record["base_tree"]:
+            raise AttemptError("Approved baseline tree changed")
+        n = len(p["turns"])
+        # An inventory error leaves the raw log but no trustworthy exit receipt.
+        # Collect again on the same base without replacing that evidence.
+        link = p.get("continuation", {})
+        recheck = link.get("inventory_log") and link["baseline"][1] == p["turns"][-1]["sha256"]
+        prefix = f"{n}-retry-" if recheck else f"{n}-"
+        report = self.qualify(record, {"source_tree": record["base_tree"]}, None, evidence,
+                              remaining, tick, deadline, prefix=prefix, baseline=True)
+        if recheck:
+            expected = workflow.expected_guards(link["baseline"][3])
+            for q in report["qualification"]:
+                count = expected.get(str(q["index"]))
+                inventory = q["inventory"]
+                if count and inventory["passed"] + inventory["failed"] != count:
+                    raise AttemptError("Baseline execution count changed")
+        if not p.get("baseline") or p["baseline"]["sha256"] != sha(json_bytes(report)):
+            p["baseline"] = save_report(evidence, f"baseline-{n}.json", report)
+        remaining()
+        return deadline - time.monotonic()
+
+    def compare_base(self, record, evidence):
+        p = record["progress"]
+        candidate, scope = p["candidate"], workflow.scope(record)
+        base = read_report(evidence, p["baseline"])
+        identity = base["environment"]
+        request = workflow.supplement(p)
+        checks = candidate["qualification"]
+        indices = workflow.baseline_indices(p)
+        if (base["attempt"] != record["id"] or base["base"] != record["base"]
+                or base["tree"] != record["base_tree"] or candidate["index_tree"] != base["tree"]
+                or [q["index"] for q in base["qualification"]] != indices
+                or identity["cargo_lock_sha256"] != candidate["cargo_lock_sha256"]
+                or candidate.get("environment", identity) != identity
+                or ("environment" not in candidate and not (request and request["expected"]))
+                or [q["argv"] for q in checks] != scope["commands"][:len(checks)]
+                or any(q["source_tree"] != candidate["source_tree"] for q in checks)
+                or candidate["passed"] != (len(checks) == len(scope["commands"]) and not any(q["status"] for q in checks))):
+            raise AttemptError("Baseline and candidate qualification identities differ")
+        report = dict(baseline=p["baseline"], candidate_sha256=sha(json_bytes(candidate)),
+                      plan=p["turns"][p["approved_plan"]]["sha256"], request=request,
+                      candidate_environment=candidate.get("environment", "Legacy pinned versions only"),
+                      comparisons=[])
+        for old in base["qualification"]:
+            i = old["index"]
+            if old["source_tree"] != base["tree"] or old["argv"] != scope["commands"][i]:
+                raise AttemptError("Baseline selection changed")
+            inventory = test_inventory(old, private_read(evidence / old["log"], AUTHORITY_UID))
+            if inventory != old["inventory"]:
+                raise AttemptError("Baseline inventory changed")
+            if i >= len(checks):
+                continue  # Candidate qualification stopped on an earlier mandatory failure.
+            new = checks[i]
+            row = dict(index=i, baseline_status=old["status"], candidate_status=new["status"])
+            report["comparisons"].append(row)
+            try:
+                current = test_inventory(new, private_read(evidence / new["log"], AUTHORITY_UID))
+            except AttemptError:
+                if not new["status"]:
+                    raise
+                row["incomplete"] = True  # E.g. a compiler error. Never eligible for approval.
+                continue
+            before, after = inventory["tests"], current["tests"]
+            if request and str(i) in request["expected"] and (
+                    inventory["passed"] + inventory["failed"] != request["expected"][str(i)]
+                    or inventory["ignored"] or not before.keys() <= after.keys()
+                    or any(after[name] == "ignored" for name in before)):
+                raise AttemptError("Baseline guard executions differ from the requested comparison")
+            row.update(candidate_inventory=current, missing=sorted(before.keys() - after.keys()),
+                       added=sorted(after.keys() - before.keys()),
+                       changed={k: [before[k], after[k]] for k in before.keys() & after.keys() if before[k] != after[k]},
+                       existing_failures=sorted(k for k in after if before.get(k) == after[k] == "FAILED"),
+                       new_failures=sorted(k for k in after if after[k] == "FAILED" and before.get(k) != "FAILED"))
+        p["comparison"] = save_report(evidence, f'comparison-{len(p["turns"])}.json', report)
+
+    def review_files(self, candidate, record=None):
+        folder = self.evidence_dir({"id": candidate["attempt"]})
+        files = [(folder, candidate["patch"], candidate["patch_sha256"])]
+        files.extend((folder, q["log"], q["sha256"]) for q in candidate["qualification"])
+        if record and record["progress"].get("comparison") and candidate == record["progress"].get("candidate"):
+            p = record["progress"]
+            comparison = read_report(folder, p["comparison"])
+            base = read_report(folder, p["baseline"])
+            if (comparison["candidate_sha256"] != sha(json_bytes(candidate)) or comparison["baseline"] != p["baseline"]
+                    or base["tree"] != record["base_tree"] or base["base"] != record["base"]):
+                raise AttemptError("Comparison no longer covers this candidate and base")
+            files.extend((folder, ref["file"], ref["sha256"]) for ref in (p["baseline"], p["comparison"]))
+            files.extend((folder, q["log"], q["sha256"]) for q in base["qualification"])
+        if record and record["progress"].get("reconciliations"):
+            change = record["progress"]["reconciliations"][-1]
+            files.extend((self.evidence_dir({"id": change["attempt"]}), name, digest)
+                         for name, digest in change["files"].items())
+        if record and (record["progress"]["stage"] == "premerge" or
+                       ("amendment" in record["progress"] and "hosted_file" in record["progress"])):
+            directory = self.evidence_dir(record)
+            hosted = self.hosted_record(record).get("evidence", {})
+            files.extend((directory, name, digest) for name, digest in hosted.get("files", {}).items())
+        for folder, name, digest in files:
+            data = private_read(folder / name, AUTHORITY_UID)
+            if sha(data) != digest:
+                raise AttemptError(f"Candidate evidence changed: {name}")
+            yield name, data
+
+    def answers(self, progress):
+        answers = []
+        for step in progress["turns"]:
+            previous = self.evidence_dir({"id": step["attempt"]})
+            saved = private_read(previous / step["file"], AUTHORITY_UID)
+            if sha(saved) != step["sha256"]:
+                raise AttemptError("WorkflowV2 evidence changed. Reconcile before resumption.")
+            answers.append(json.loads(saved))
+        return answers
+
+    def hosted_amendment(self, record, config):
+        # A NOT READY correction already reserved its hosted slot and invalidated
+        # candidate approvals before discovering that planning was exhausted.
+        p, pub = record["progress"], record["publication"]
+        turn = p["turns"][-1]
+        answers = self.answers(p)
+        last, report = answers[-1], self.hosted_record(record)
+        workflow.verify_decisions(record, answers)
+        candidate = p["candidate"]
+        original = config["corrections"]["plan"]
+        limit = p.get("plan_extension", {}).get("allocation", {}).get("corrections", {}).get("new_limit", original)
+        publication.require(
+            record["approved"]["workflow"] == workflow.AUTONOMOUS and record["approved"].get("scope_from_plan")
+            and workflow.execution_policy(record).get("plan_amendments") and not record.get("draft_pending")
+            and workflow.binding(record) == config["revision"] and "premerge_configuration" not in record
+            and p["stage"] == p["role"] == "implementation" and "amendment" not in p
+            and "approved_implementation" not in p and "approved_architecture" not in p
+            and p["corrections"]["plan"] == limit and limit in (original, original+1)
+            and not any("amend_command" in d for d in p.get("owner_answers", []))
+            and 0 < p["corrections"]["hosted"] <= workflow.execution_policy(record)["hosted_corrections"]
+            and min(record["implementation_left"], record["qualification_left"]) > 0
+            and turn["attempt"] == record["id"] and turn["stage"] == "premerge" and turn["role"] == "reviewer"
+            and turn["thread"] == record["reviewer_thread"] and turn["verdict"] == last["verdict"] == "NOT READY"
+            and last.get("amend_plan") and not last["owner_action"] and last["A"] and last["next_prompt"].strip()
+            and turn["hosted_sha256"] == last["hosted_sha256"] == p["hosted_sha256"]
+            and report["conclusion"] == "failure" and not p["hosted_passed"] and "target" not in pub
+            and report["pr"] == pub["pr"] and report["run"] == pub["ci_run"] and report["head"] == pub["head"]
+            and pub["paths"] == workflow.scope(record)["paths"] and turn["candidate_sha256"] == sha(json_bytes(candidate))
+            and candidate["passed"] and turn["attempt"] == candidate["attempt"]
+            and turn["source_tree"] == last["reviewed_tree"] == candidate["source_tree"] == pub["tree"] == report["head_tree"],
+            "No eligible hosted plan amendment")
+        self.check_source(record)
+        binding = {key: turn[key] for key in ("attempt", "turn", "file", "sha256", "role", "source_tree",
+                                             "candidate_sha256", "hosted_sha256")}
+        binding.update(configuration=workflow.binding(record), authorization=record["authorization_revision"],
+                       stage="plan", head=pub["head"], pr=pub["pr"],
+                       amendment=dict(plan=p["turns"][p["approved_plan"]]["sha256"]),
+                       budgets=dict(corrections=dict(original=original, limit=limit, consumed=limit, remaining=0)))
+        return dict(last, binding=binding, decision="Authorize one reviewed path and test with --extend-corrections 1")
+
+    def owner_question(self, state, issue, prior=None, *, migration=None):
+        history = state["attempts"].get(str(issue))
+        if not history:
+            raise AttemptError("No attempt for this issue")
+        record = history[-1]
+        p = record.get("progress", {})
+        stage = p.get("stage")
+        planning = stage in ("intake", "plan")
+        hosted = ("publication" in record and record["status"] == "blocked" and migration is None
+                  and record.get("reason") == workflow.exhausted("plan"))
+        exhausted = (record["status"] == "blocked" and (planning or stage in ("implementation", "architecture"))
+                     and record.get("reason") == workflow.exhausted(stage))
+        if (record["issue"] != issue or (record["status"] != "awaiting" and not exhausted and not hosted) or not p.get("finished")
+                or p["pending"] or not p["turns"]
+                or record.get("cancel") or record.get("retry_requested")
+                or record["approved"] != state["approvals"].get(str(issue))
+                or record["authorization_revision"] != sha(json_bytes(record["approved"]))):
+            raise AttemptError("No outstanding authorized owner decision")
+        if hosted:
+            return self.hosted_amendment(record, prior or self.workflow_config())
+        turn = p["turns"][-1]
+        answers = self.answers(p)
+        last = answers[-1]
+        if ((not exhausted and not last["owner_action"].strip()) or turn["attempt"] != record["id"]
+                or turn["stage"] != p["stage"] or turn["role"] != p["role"]
+                or turn["thread"] != record["thread" if p["role"] == "implementation" else "reviewer_thread"]
+                or turn.get("verdict") != last.get("verdict")):
+            raise AttemptError("Owner question differs from the completed turn")
+        if "candidate" in p:
+            candidate = p["candidate"]
+            if (turn["candidate_sha256"] != sha(json_bytes(candidate))
+                    or turn["source_tree"] != candidate["source_tree"]
+                    or last.get("reviewed_tree", turn["source_tree"]) != turn["source_tree"]):
+                raise AttemptError("Question differs from the retained candidate")
+            if p["stage"] == "implementation" and p["role"] == "reviewer":
+                writer = workflow.writer_index(p)
+                previous = p["turns"][writer]
+                manifest = self.evidence_dir({"id": candidate["attempt"]}) / f"candidate-{writer+1}.json"
+                if (previous.get("candidate_sha256") != turn["candidate_sha256"]
+                        or sha(private_read(manifest, AUTHORITY_UID)) != turn["candidate_sha256"]):
+                    raise AttemptError("Implementation and review evidence differ")
+            if migration is not None or (prior and exhausted and stage == "architecture"):
+                self.check_source(record)
+            else:
+                for _ in self.review_files(candidate, record):
+                    pass
+        if not planning and (exhausted or record["approved"].get("scope_from_plan")):
+            workflow.verify_decisions(record, answers)
+        binding = {key: turn[key] for key in ("attempt", "stage", "role", "turn", "sha256", "file")}
+        binding.update(configuration=workflow.binding(record), authorization=record["authorization_revision"])
+        details = {key: last[key] for key in ("owner_action", "verdict", "assessment", "A", "B", "C",
+                                               "reviewed_tree", "next_prompt") if key in last}
+        amendable = (record["approved"].get("scope_from_plan") and not workflow.execution_policy(record).get("plan_amendments")
+                     and p["stage"] == "architecture" and "candidate" in p
+                     and p["role"] == "reviewer" and last.get("verdict") == "BLOCKED"
+                     and (last["A"] or last["B"]) and "publication" not in record
+                     and last.get("reviewed_tree") == p["candidate"]["source_tree"]
+                     and not any("amend_path" in a for a in p.get("owner_answers", [])))
+        if exhausted or amendable:
+            config = prior or self.workflow_config()
+            limit = workflow.correction_limit(record, config, stage)
+            if migration is not None:
+                limit = migration["previous_limits"]["implementation"]
+            if exhausted and (last["owner_action"].strip()
+                    or not (last["A"] or last["B"])
+                    or record["approved"]["workflow"] != workflow.AUTONOMOUS
+                    or binding["configuration"] != config["revision"] or p["corrections"][stage] != limit):
+                raise AttemptError("No eligible exhausted review")
+            if "publication" in record:
+                # The remote draft still points at the prior failed candidate.
+                pub = record["publication"]
+                publication.require(exhausted and stage == "architecture" and p["role"] == "reviewer"
+                                    and migration is None and not record.get("draft_pending")
+                                    and not record.get("resume_status") and "premerge_configuration" not in record
+                                    and not {"target", "ready_sha256", "refresh"} & pub.keys()
+                                    and 0 < p["corrections"]["hosted"] <= workflow.execution_policy(record)["hosted_corrections"]
+                                    and pub["paths"] == workflow.scope(record)["paths"] and not p["hosted_passed"],
+                                    "No exhausted architecture review during draft correction")
+                report = self.hosted_record(record)
+                publication.require(report["conclusion"] == "failure" and report["pr"] == pub["pr"]
+                                    and report["run"] == pub["ci_run"] and report["head"] == pub["head"]
+                                    and report["head_tree"] == pub["tree"] != candidate["source_tree"],
+                                    "Draft differs from failed hosted qualification")
+                binding["draft"] = dict(pr=pub["pr"], head=pub["head"], hosted_sha256=p["hosted_sha256"])
+            if planning:
+                # Intake and initial planning have a reviewed artifact and a base, but no candidate yet.
+                if (migration is not None or "candidate" in p or "amendment" in p or "approved_plan" in p
+                        or f"{stage}_extension" in p or p["role"] != "reviewer" or last.get("verdict") != "REVISE"
+                        or not last["next_prompt"].strip() or not p.get("context") or len(answers) < 2
+                        or not record["thread"] or not record["reviewer_thread"] or record["thread"] == record["reviewer_thread"]):
+                    raise AttemptError("No eligible exhausted intake or plan review")
+                artifact = p["turns"][-2]
+                if (artifact["stage"] != stage or artifact["role"] != "implementation"
+                        or artifact["attempt"] != record["id"] or artifact["thread"] != record["thread"]
+                        or not answers[-2]["artifact"].strip() or answers[-2]["owner_action"].strip()):
+                    raise AttemptError("Missing corresponding intake or plan artifact")
+                if stage == "plan":
+                    workflow.verify_approval(record, answers, "intake")
+                binding.update(base=record["base"], base_tree=record["base_tree"], artifact_sha256=artifact["sha256"])
+            elif exhausted and ("candidate" not in p or last.get("reviewed_tree") != candidate["source_tree"]
+                                or candidate["attempt"] != record["id"]):
+                raise AttemptError("No eligible exhausted review")
+            if stage == "implementation" and (p["role"] != "reviewer" or last.get("verdict") != "REVISE"
+                    or not last["next_prompt"].strip() or ("budget_extension" in p and migration is None)
+                    or previous["stage"] != "implementation" or previous["role"] != "implementation"
+                    or previous["thread"] != record["thread"] or previous["attempt"] != record["id"]
+                    or previous["source_tree"] != candidate["source_tree"]):
+                raise AttemptError("No eligible exhausted implementation review")
+            if stage == "architecture" and exhausted:
+                extension = p.get("architecture_extension")
+                if extension and ("draft" not in binding or p.get("architecture_extension_history")
+                                  or extension["question"] == turn["sha256"]
+                                  or limit != config["corrections"][stage] + 1
+                                  or extension["allocation"]["corrections"]["new_limit"] != limit):
+                    raise AttemptError("No further draft architecture allocation available")
+                if (last.get("amend_plan")
+                        or (p["role"], last["verdict"]) not in (("implementation", "NEEDS FIXES"), ("reviewer", "REVISE"))
+                        or not last["artifact" if p["role"] == "implementation" else "next_prompt"].strip()):
+                    raise AttemptError("No eligible exhausted architecture review")
+                if p["role"] == "implementation":
+                    details["artifact"] = last["artifact"]
+            if not planning:
+                binding.update(source_tree=candidate["source_tree"], candidate_sha256=turn["candidate_sha256"])
+            if migration is not None:
+                binding["budgets"] = migration["times"]
+                return dict(details, binding=binding)
+            budgets = {}
+            extensions = p.get("owner_answers", [])[workflow.execution_policy(record).get("answers_included", 0):]
+            for name in ("implementation", "qualification"):
+                original = self.config[name + "_seconds"]
+                total = original + sum(a.get("extend_" + name, 0) for a in extensions)
+                left = record[name + "_left"]
+                if not 0 < left <= total:
+                    raise AttemptError(f"Invalid remaining {name} time")
+                budgets[name] = dict(original=original, limit=total, consumed=total-left, remaining=left)
+            if stage == "architecture":
+                i = p.get("approved_implementation")
+                if type(i) is not int or not 0 <= i < len(answers) - 2:
+                    raise AttemptError("Missing approved implementation")
+                approval = i + 2 if p["turns"][i+2].get("supplement_for") else i + 1
+                manifest = self.evidence_dir(record) / f"candidate-{i+1}.json"
+                if (candidate["attempt"] != record["id"] or not candidate["passed"]
+                        or binding["configuration"] != config["revision"]
+                        or sha(private_read(manifest, AUTHORITY_UID)) != turn["candidate_sha256"]
+                        or answers[approval]["verdict"] != "APPROVE"
+                        or answers[approval]["reviewed_tree"] != candidate["source_tree"]
+                        or p["turns"][approval]["role"] != "reviewer"
+                        or p["turns"][approval]["thread"] != record["reviewer_thread"]
+                        or p["turns"][approval]["stage"] != "implementation"
+                        or any(t.get("candidate_sha256") != turn["candidate_sha256"] for t in p["turns"][i:])):
+                    raise AttemptError("Architecture question differs from the approved implementation")
+            if exhausted:
+                binding["budgets"] = dict(corrections=dict(original=limit, limit=limit, consumed=limit, remaining=0),
+                                          **budgets)
+                details["decision"] = f"Use --extend-corrections 1 to authorize one more {stage} correction."
+                if stage == "architecture" and p.get("architecture_extension"):
+                    binding["budgets"]["corrections"].update(original=config["corrections"][stage], max_additional=5)
+                    details["decision"] = "Use --extend-corrections 1 to 5 for one final draft architecture allocation."
+            else:
+                binding["amendment"] = dict(plan=p["turns"][p["approved_plan"]]["sha256"], budgets=budgets,
+                                            architecture_left=limit-p["corrections"]["architecture"])
+                details["decision"] = "Use --amend-path FILE only for one necessary path within the original issue."
+        return dict(details, binding=binding, qualification=dict(original_seconds=self.config["qualification_seconds"],
+                    remaining_seconds=record["qualification_left"], extension=p.get("qualification_extension")))
+
+    def answer(self, issue, request):
+        with self.ledger.transaction(write=True) as state:
+            question = self.owner_question(state, issue)
+            record = state["attempts"][str(issue)][-1]
+            p = record["progress"]
+            config = self.workflow_config()
+            response = request.get("response") if isinstance(request, dict) else None
+            hosted = "hosted_sha256" in question["binding"]
+            if (not isinstance(response, str) or not response.strip() or len(response) > 4096
+                    or set(request) - {"binding", "response", "extend_qualification",
+                                       "extend_corrections", "extend_implementation", "amend_path", "amend_command"}
+                    or ("amend_command" in request) != hosted
+                    or request.get("binding") != question["binding"] or state["manual"]
+                    or config["revision"] != workflow.binding(record)
+                    or record["approved"].get("workflow") != workflow.AUTONOMOUS
+                    or ("publication" in record and not hosted and "draft" not in question["binding"])
+                    or p["stage"] not in ("intake", "plan", "implementation", "architecture")
+                    or record["implementation_left"] <= 0):
+                raise AttemptError("Stale or unauthorized answer. Inspect the current owner question.")
+            budget = config["corrections"][p["stage"]]
+            if hosted:
+                path, cmd = request.get("amend_path"), request["amend_command"]
+                check_paths([path])
+                check_commands([cmd])
+                old = workflow.scope(record)
+                prompt = question["next_prompt"]
+                if (set(request) != {"binding", "response", "extend_corrections", "amend_path", "amend_command"}
+                        or path in old["paths"] or cmd in old["commands"] or cmd[:2] != ["cargo", "test"]
+                        or not re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.\w)", prompt)
+                        or cmd not in [quoted.split() for quoted in re.findall(r"`([^`\n]+)`", prompt)]):
+                    raise AttemptError("Specify only the reviewed additional path and Cargo test")
+                check_plan_scope(dict(old, paths=old["paths"]+[path], commands=old["commands"]+[cmd]), issue)
+                allocation = workflow.correction_extension(question["binding"]["budgets"], request)
+                p["corrections"]["plan"] += 1
+                workflow.begin_amendment(p, path)
+                p.setdefault("owner_answers", []).append(dict(request, allocation=allocation, asked=record["ended"], at=time.time()))
+                record.update(status="answered", reason=None)
+                return
+            if "amend_path" in request:
+                proposal = question["binding"].get("amendment")
+                path = request["amend_path"]
+                check_paths([path])
+                if (not proposal or "extend_corrections" in request or path in p["scope"]["paths"]
+                        or not re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.\w)", question["owner_action"])):
+                    raise AttemptError("Specify only the new path requested by the independent reviewer")
+                check_plan_scope(dict(p["scope"], paths=p["scope"]["paths"] + [path]), issue)
+                allocation = workflow.correction_extension(proposal["budgets"], request)
+                for name, row in allocation.items():
+                    record[name + "_left"] = row["new_remaining"]
+                request = dict(request, allocation=allocation)
+            elif "budgets" in question["binding"]:
+                stage = p["stage"]
+                if stage != "implementation" and ("extend_implementation" in request or "extend_qualification" in request):
+                    raise AttemptError("Only implementation corrections can also extend time limits")
+                if stage == "architecture":
+                    self.check_source(record)
+                allocation = workflow.correction_extension(question["binding"]["budgets"], request)
+                key = "budget_extension" if stage == "implementation" else f"{stage}_extension"
+                if stage == "architecture" and key in p:
+                    p.setdefault("architecture_extension_history", []).append(p[key])
+                p[key] = dict(question=question["binding"]["sha256"], allocation=allocation)
+                budget = allocation["corrections"]["new_limit"]
+                for name in ("implementation", "qualification"):
+                    record[name + "_left"] = allocation[name]["new_remaining"]
+            elif "extend_corrections" in request or "extend_implementation" in request:
+                raise AttemptError("Only an exhausted correction review permits this extension")
+            elif "extend_qualification" in request:
+                extra = request["extend_qualification"]
+                original = self.config["qualification_seconds"]
+                left = record["qualification_left"]
+                if (type(extra) is not int or not 0 < extra <= original or not 0 <= left <= original
+                        or "qualification_extension" in p or "budget_extension" in p
+                        or p["stage"] not in ("implementation", "architecture")):
+                    raise AttemptError("Invalid or already used qualification extension")
+                p["qualification_extension"] = dict(original=original, consumed=original-left, additional=extra,
+                                                     limit=original+extra, remaining=left+extra,
+                                                     question=question["binding"]["sha256"])
+                record["qualification_left"] += extra
+            if record["qualification_left"] <= 0:
+                raise AttemptError("Qualification budget exhausted")
+            status, reason = workflow.correct(p, budget)
+            if status != "running":
+                raise AttemptError(reason)
+            if "amend_path" in request:
+                workflow.begin_amendment(p, request["amend_path"])
+            p.setdefault("owner_answers", []).append(dict(request, asked=record["ended"], at=time.time()))
+            p["finished"] = False
+            record.update(status="answered", reason=None)
+
+    def bind_baseline_review(self, state, record, entry, previous, revision):
+        """Recollect a failed plan baseline or supplement a completed independent review."""
+        self.workflow_record(state, record)
+        p = record["progress"]
+        answers = self.answers(p)
+        workflow.verify_decisions(record, answers)
+        folder = self.evidence_dir(record)
+        writer, review = p["turns"][-2:]
+        expected = workflow.expected_guards(entry[3])
+        indices = list(map(int, expected))
+        commands = workflow.scope(record)["commands"]
+        workflow.check_indices(indices, commands)
+        publication.require(record["approved"]["workflow"] == workflow.AUTONOMOUS
+                            and record["approved"].get("scope_from_plan") and previous == workflow.binding(record) != revision
+                            and record["status"] == "blocked" and not p["pending"]
+                            and not record.get("retry_requested") and "publication" not in record
+                            and review["sha256"] == entry[1] and review["attempt"] == record["id"]
+                            and all(commands[i][:2] == ["cargo", "test"] for i in indices)
+                            and min(record["implementation_left"], record["qualification_left"]) > 0,
+                            "Incompatible baseline review checkpoint")
+        if review["stage"] == "plan":
+            log = f"baseline-{len(answers)}-{indices[0]+1}.log"
+            publication.require(p["approved_plan"] == len(answers)-2 and review["base"] == record["base"]
+                                and p["stage"] == p["role"] == "implementation" and not p["finished"]
+                                and not {"candidate", "baseline", "amendment"} & p.keys()
+                                and len(indices) == 1 and indices[0] in workflow.baseline_indices(p)
+                                and record["reason"] == f"Incomplete or contradictory test inventory in {log}"
+                                and entry[2] == record["base_tree"]
+                                and self.snapshot(record) == dict(source_tree=entry[2], index_tree=entry[2]),
+                                "Incompatible approved-plan baseline checkpoint")
+            failure = dict(file=log, sha256=sha(private_read(folder / log, AUTHORITY_UID)))
+            if "continuation" in p:
+                p.setdefault("continuation_history", []).append(p["continuation"])
+            p["continuation"] = dict(previous=previous, revision=revision, baseline=entry,
+                                     inventory_log=failure, at=time.time())
+            record.update(status="answered", retry_at=0, reason="Recollect approved-plan baseline")
+            return
+        candidate = p["candidate"]
+        checks = candidate["qualification"]
+        digest = sha(json_bytes(candidate))
+        publication.require(p["finished"]
+                            and record["reason"] == f'implementation review blocked. See {review["file"]} for required evidence.'
+                            and review["verdict"] == answers[-1]["verdict"] == "BLOCKED"
+                            and writer["role"] == "implementation" and writer["thread"] == record["thread"]
+                            and review["role"] == "reviewer" and review["thread"] == record["reviewer_thread"]
+                            and candidate["attempt"] == record["id"] and candidate["index_tree"] == record["base_tree"]
+                            and all(t["stage"] == "implementation" and t["attempt"] == record["id"]
+                                    and t["source_tree"] == entry[2] == candidate["source_tree"]
+                                    and t["candidate_sha256"] == digest for t in (writer, review))
+                            and private_read(folder / f"candidate-{len(answers)-1}.json", AUTHORITY_UID) == json_bytes(candidate)
+                            and not (folder / f"workflow-{len(answers)+1}.json").exists()
+                            and [q["argv"] for q in checks] == commands
+                            and all(not q["status"] and q["source_tree"] == entry[2] for q in checks),
+                            "Incompatible baseline review checkpoint")
+        self.check_source(record)
+        for i in indices:
+            q = checks[i]
+            inventory = test_inventory(q, private_read(folder / q["log"], AUTHORITY_UID))
+            publication.require(inventory["passed"] >= expected[str(i)], "Insufficient candidate guard inventory")
+        workflow.request_baseline(p, answers[-1], indices, expected)
+        if "continuation" in p:
+            p.setdefault("continuation_history", []).append(p["continuation"])
+        p["continuation"] = dict(previous=previous, revision=revision, baseline=entry, at=time.time())
+        p["finished"] = False
+        record.update(status="answered", retry_at=0, reason="Collect approved-base evidence for independent review")
+
+    def bind_pending_turn(self, state, record, turn, previous, revision):
+        """Bind the exact native checkpoint to a compatible dispatcher."""
+        self.workflow_record(state, record)
+        p = record["progress"]
+        candidate = p["candidate"]
+        steps = p["turns"]
+        last = steps[-1]
+        prior = [s for s in steps if s["role"] == p["role"]]
+        folder = self.evidence_dir(record)
+        packet = p["stage"] == "architecture" and p["role"] == "implementation"
+        response = folder / f"workflow-{len(steps)+1}.json"
+        publication.require(record["approved"]["workflow"] == workflow.AUTONOMOUS
+                            and p["pending"] and not p["finished"] and not record.get("retry_requested")
+                            and previous == workflow.binding(record) != revision and prior
+                            and (packet or ("publication" not in record and p["stage"] == "implementation"))
+                            and candidate["attempt"] == last["attempt"] == record["id"]
+                            and candidate["source_tree"] == last["source_tree"]
+                            and sha(json_bytes(candidate)) == last["candidate_sha256"]
+                            and response.exists() == packet
+                            and turn[1] not in {s["turn"] for s in steps}
+                            and min(record["implementation_left"], record["qualification_left"]) > 0,
+                            "Incompatible pending turn checkpoint")
+        answers = self.answers(p)
+        workflow.verify_decisions(record, answers)
+        if packet:
+            entry = record["inference"][-1]
+            raw = private_read(response, AUTHORITY_UID)
+            publication.require(record["status"] == "blocked" and not record.get("draft_pending")
+                                and p["approved_implementation"] == workflow.writer_index(p) and candidate["passed"]
+                                and entry["outcome"] == "completed" and not entry["writable"] and not entry.get("error")
+                                and entry["classification"] == "invalid-response" and entry["retry"] < self.retry_limit(record)
+                                and sha(raw) == entry["response"] and turn[2] == candidate["source_tree"]
+                                and workflow.unclear_packet(json.loads(raw), turn[2]),
+                                "Expected a contradictory read-only architecture packet")
+            workflow.verify_approval(record, answers, "implementation")
+            self.check_source(record)
+        cursor = prior[-1]["turn"]
+        continuation = dict(previous=previous, revision=revision, turn=turn[1], at=time.time())
+        if "inference" in record:
+            entry = record["inference"][-1]
+            publication.require(entry["turn"] == turn[1] and entry["completed_cursor"] == cursor
+                                and entry["thread"] == prior[-1]["thread"]
+                                and re.fullmatch("[0-9a-f]{64}", entry.get("prompt_sha256", ""))
+                                and self.matches_turn(record, entry) and not entry.get("resolved"),
+                                "Pending turn binding changed")
+            continuation.update(turn_configuration=entry["configuration"], tree=turn[2], reason=record["reason"])
+            if packet:
+                record.pop("resume_status", None)
+                record.update(status="answered", reason="Reconcile read-only architecture packet")
+            elif entry["writable"]:
+                publication.require(record["status"] == "interrupted" and entry["outcome"] == "completed"
+                                    and record["reason"] == "Command left engineering processes running"
+                                    and entry["classification"] == "unconfirmed" and not entry.get("error")
+                                    and "source_after" not in entry
+                                    and re.fullmatch("[0-9a-f]{64}", entry.get("response", "")),
+                                    "Missing completed writer checkpoint")
+                for _ in self.review_files(candidate, record):
+                    pass
+                source = self.candidate_source(record, self.snapshot(record, export=True))
+                publication.require(source["source_tree"] == turn[2], "Interrupted writer tree changed")
+                record.update(status="answered", reason="Reconcile completed writer response")
+            else:
+                publication.require(record["status"] == "blocked" and p["role"] == "reviewer"
+                                    and entry["outcome"] == "failed" and entry["classification"] == "policy"
+                                    and entry.get("error") and candidate["source_tree"] == turn[2],
+                                    "Expected an unresolved read-only denial")
+                self.check_source(record)  # Keep the denial blocked, with its original native evidence.
+        else:
+            publication.require(record["status"] == "blocked" and p["role"] == "reviewer"
+                                and record["reason"] == "Codex returned a failed turn or protocol response"
+                                and last["stage"] == "implementation" and last["role"] == "implementation"
+                                and last["thread"] == record["thread"] and prior[-1]["thread"] == record["reviewer_thread"]
+                                and candidate["source_tree"] == turn[2]
+                                and private_read(folder / f"candidate-{len(steps)}.json", AUTHORITY_UID) == json_bytes(candidate),
+                                "Incompatible pending reviewer checkpoint")
+            self.check_source(record)
+        if "continuation" in p:
+            p.setdefault("continuation_history", []).append(p["continuation"])
+        p["continuation"] = continuation
+        if "inference" in record:
+            return
+        entry = dict(self.turn_binding(record), legacy=True, previous=cursor, previous_status="completed",
+                     completed_cursor=cursor, turn=turn[1], outcome="unknown", retry=0, original_reason=record["reason"])
+        record.update(inference=[entry], status="answered", retry_at=0, reason="Inspect pending reviewer history")
+
+    @staticmethod
+    def turn_binding(record):
+        p = record["progress"]
+        candidate = p.get("candidate")
+        return dict(attempt=record["id"], stage=p["stage"], role=p["role"], number=len(p["turns"])+1,
+                    thread=record["thread" if p["role"] == "implementation" else "reviewer_thread"],
+                    writable=p["stage"] == p["role"] == "implementation",
+                    base=record["base"], workspace=record["workspace"], branch=record["branch"],
+                    tree=candidate["source_tree"] if candidate else record["base_tree"],
+                    index=candidate["index_tree"] if candidate else record["base_tree"],
+                    manifest=sha(json_bytes(candidate)), hosted=p.get("hosted_sha256"),
+                    baseline=p.get("baseline"), comparison=p.get("comparison"),
+                    authorization=record["authorization_revision"], configuration=workflow.binding(record),
+                    context=p["context"], previous_response=p["turns"][-1]["sha256"] if p["turns"] else None)
+
+    def matches_turn(self, record, entry):
+        binding = self.turn_binding(record)
+        # A compatible activation pins this exact turn to its original submission revision.
+        link = record["progress"].get("continuation", {})
+        if link.get("turn") == entry["turn"] and "turn_configuration" in link:
+            binding["configuration"] = link["turn_configuration"]
+        return all(entry.get(k) == v for k, v in binding.items())
+
+    def workflow_turn(self, record, server, role, prompt, schema, names, prior, answers, evidence):
+        p = record["progress"]
+        writer = p["role"] == "implementation"
+        key = "thread" if writer else "reviewer_thread"
+        writable = writer and p["stage"] == "implementation"
+        history = record.setdefault("inference", [])
+        pending = history[-1] if p["pending"] and history else None
+        last = prior[-1]["turn"] if prior else None
+        filename = f"workflow-{len(answers)+1}.json"
+        path = evidence / filename
+        def save(identity):
+            if identity == record["reviewer_thread" if writer else "thread"]:
+                raise AttemptError("Implementation and reviewer identities overlap", systemic=True)
+            record[key] = identity
+
+        def checkpoint():
+            with self.ledger.transaction(write=True) as state:
+                current = self.workflow_record(state, record)
+                if state["paused"] or state["hold"] or state["manual"]:
+                    raise AttemptError("Paused between workflow turns. Resume and retry.", "awaiting")
+                record["recovery_checks"] = 0
+                current.update({key: record[key], "progress": p, "inference": history, "recovery_checks": 0})
+
+        def started(identity):
+            if (not THREAD_ID.fullmatch(identity) or any(t["turn"] == identity for t in p["turns"])
+                    or any(t["turn"] == identity for t in history[:-1])):
+                raise AttemptError("Invalid or duplicate native turn identity")
+            entry.update(turn=identity, outcome="submitted")
+            self.ledger.update(record, inference=history)
+
+        result = None
+        entry = None
+        writer_deadline = None
+        try:
+            if p["pending"]:
+                if (not pending or not self.matches_turn(record, pending)
+                        or pending["completed_cursor"] != last):
+                    raise AttemptError("Pending native turn differs from the authorized checkpoint")
+            elif path.exists():
+                raise AttemptError("Unreconciled workflow artifact already exists")
+            native = server.open(record[key], save, role=role, development=writable, last_turn=last, pending=pending)
+            if pending:
+                # A legacy pending reviewer did not record the input hash. Require the exact
+                # candidate manifest, approved plan and implementation report in native input.
+                if pending.get("legacy") and not pending.get("prompt_sha256"):
+                    text = native["prompt"]
+                    marker = "Actual candidate evidence:\n"
+                    if ("Stage: implementation. Role: reviewer." not in text or text.count(marker) != 1
+                            or json.JSONDecoder().raw_decode(text.split(marker)[1])[0] != p["candidate"]
+                            or "Approved plan:\n" + answers[p["approved_plan"]]["artifact"] not in text
+                            or json.dumps(answers[-1], ensure_ascii=False) not in text):
+                        raise AttemptError("Legacy review input does not match protected evidence")
+                    pending["prompt_sha256"] = sha(text.encode())
+                status = native["status"]
+                if (any(t["turn"] == native["id"] for t in p["turns"])
+                        or pending["outcome"] in ("failed", "completed") and pending["outcome"] != status
+                        or pending.get("classification") == "policy" and native.get("error") != pending["error"]):
+                    raise AttemptError("Duplicate or contradictory native outcome")
+                pending.update(turn=native["id"], outcome=status)
+                self.ledger.update(record, inference=history)
+                if status == "completed" and not native.get("error"):
+                    finals = [i["text"] for i in native["items"] if i["type"] == "agentMessage"
+                              and i.get("phase") in (None, "final_answer")]
+                    if len(finals) != 1 or not finals[0]:
+                        raise AttemptError("Missing or ambiguous native final response")
+                    result, entry = finals[0], pending
+                    entry["reconciled"] = True
+                elif status == "failed" and native.get("error"):
+                    failure = server.error(native["error"])
+                    failure.native_terminal = True
+                    authorized = (failure.classification in ("transient", "allowance")
+                                  and pending.get("classification") != "policy")
+                    if (failure.classification == "policy" and pending.get("resolved")
+                            and pending["error"] == native["error"]):
+                        authorized = True
+                    if (not authorized or writable or path.exists() or pending.get("response")
+                            or pending.get("legacy") and not pending.get("resolved")
+                            or pending["retry"] >= self.retry_limit(record)):
+                        entry = pending
+                        raise failure
+                    if pending.get("resolved"):
+                        prompt = native["prompt"]  # Exact original input, verified against the protected digest.
+                    pending.update(classification=failure.classification, error=native["error"])
+                else:
+                    self.ledger.update(record, inference=history)
+                    raise AttemptError("Native turn is not definitively complete or failed")
+            if result is None:
+                skills = server.skills(SKILL_ROOT, names) if names else []
+                entry = dict(self.turn_binding(record), completed_cursor=last, turn=None, outcome="submitting",
+                             prompt_sha256=sha(prompt.encode()), previous=pending["turn"] if pending else last,
+                             previous_status="failed" if pending else "completed",
+                             retry=pending["retry"] + 1 if pending else 0)
+                history.append(entry)
+                if writable:
+                    p.pop("integrate", None)
+                p["pending"] = True
+                checkpoint()
+                server.on_started = started
+                result = server.implement(prompt, skills=skills, schema=schema)
+                if server.turn != entry["turn"]:
+                    raise AttemptError("Native submission ID changed")
+            digest = sha(result.encode())
+            if (entry.get("response", digest) != digest
+                    or path.exists() and private_read(path, AUTHORITY_UID) != result.encode()):
+                raise AttemptError("Saved response differs from the native final answer")
+            entry.update(outcome="completed", response=digest)
+            self.ledger.update(record, inference=history)
+            if not path.exists():
+                atomic(path, result.encode())
+            if writable:
+                writer_deadline = server.deadline  # finish() narrows this to the shutdown grace period.
+            server.finish()
+            return result, filename, entry["turn"]
+        except AttemptError as error:
+            if entry is not None:
+                if server.outcome in ("failed", "completed", "interrupted"):
+                    entry["outcome"] = server.outcome
+                if error.native_error is not None:
+                    entry.setdefault("error", error.native_error)
+                entry["classification"] = error.classification or "unconfirmed"
+                self.ledger.update(record, inference=history)
+            if server.turn and record["status"] != "stopping" and not server.outcome:
+                server.interrupt()
+            raise
+        finally:
+            server.close()
+            # Snapshot Git commands require the entire supervised unit to be idle.
+            # Pin a verified final answer's source even if the shutdown handshake failed.
+            if writer_deadline is not None:
+                source = self.snapshot(record, timeout=min(180, max(0, writer_deadline - time.monotonic())),
+                                       tick=server.tick)
+                if entry.get("source_after", source) != source or source["index_tree"] != entry["index"]:
+                    raise AttemptError("Writer workspace or index changed since completion")
+                entry["source_after"] = source
+                self.ledger.update(record, inference=history)
+
+    def run_workflow(self, record, issue, dependencies, evidence, retry, hosted=None):
+        approved = record["approved"]
+        config = self.workflow_config()
+        if workflow.binding(record) != config["revision"]:
+            raise AttemptError("WorkflowV2 configuration changed. Review the installed revision.", "awaiting")
+        self.launchers()
+        progress = record["progress"]
+        policy = workflow.execution_policy(record)
+        delegated = approved.get("scope_from_plan", False)
+        implementing = "amendment" in progress or progress["stage"] not in ("intake", "plan")
+        context = {"url": issue["html_url"], "title": issue["title"], "body": issue.get("body") or "",
+                   "milestone": workflow.milestone(issue), "dependencies": dependencies,
+                   "master": record["base"], "tree": record["base_tree"], "proposed_branch": record["branch"],
+                   "approval": approved}
+        automatic = approved["workflow"] == workflow.AUTONOMOUS
+        publishing = automatic or approved["workflow"] == workflow.PUBLISH
+        original = record.get("plan_approval", approved)
+        # Written prerequisites are discovered during planning and verified separately.
+        binding = dict(context, approval=original)
+        if delegated:
+            binding.pop("dependencies")
+        digest = sha(json_bytes(binding))
+        if progress.get("context", digest) != digest:
+            raise AttemptError("Issue, milestone or prerequisite evidence changed", "awaiting")
+        progress["context"] = digest
+        answers = self.answers(progress)
+        if delegated and implementing:
+            workflow.verify_decisions(record, answers)
+            context["scope"] = workflow.scope(record)
+        if policy is not approved:
+            context["policy_migration"] = {k: policy[k] for k in ("corrections", "plan_amendments")}
+        if not (evidence / "requirements.json").exists() or not (progress["pending"] or record.get("inference") or
+                policy is not approved or progress.get("owner_answers") or progress.get("baseline_requests")
+                or "amendment" in progress or progress.get("amendments")
+                or "integrate" in progress or progress.get("reconciliations")):
+            atomic(evidence / "requirements.json", json_bytes(context))
+            atomic(evidence / "instructions.txt", config["engineering"].encode())
+        if implementing and "reconciling" not in progress:
+            self.prepare_workspace(record, retry and (not automatic or "candidate" in progress
+                                                      or os.path.lexists(record["workspace"])))
+
+        self.ledger.update(record, dependencies=dependencies, status="running", progress=progress,
+                           phase_started=time.time())
+        deadline = time.monotonic() + record["implementation_left"]
+        tick = self.monitored(record)
+
+        def remaining():
+            tick()
+            if time.monotonic() >= deadline:
+                raise AttemptError("Workflow time budget exhausted", "interrupted")
+            return deadline - time.monotonic()
+
+        def check_authority(full):
+            if full:
+                current, decisions = self.authorized(approved, record["base"], record if implementing else None)
+            else:
+                current, decisions = self.authorized_issue(approved), dependencies
+            if (workflow.milestone(current) != context["milestone"]
+                    or (decisions != dependencies and (implementing or not delegated))):
+                raise AttemptError("Milestone or prerequisites changed. Review the issue.", "awaiting")
+
+        def verify_candidate():
+            candidate = progress.get("candidate")
+            expected = {key: candidate[key] if candidate else record["base_tree"]
+                        for key in ("source_tree", "index_tree")}
+            # Ignored reproduction inputs may only exist after implementation.
+            target = record if candidate else dict(record, approved=dict(approved, ignored_inputs=[]))
+            if self.snapshot(target, timeout=min(remaining(), 180), tick=tick) != expected:
+                raise AttemptError("Workspace differs from the authorized candidate. Reconcile before review.")
+
+        while True:
+            remaining()
+            stage, role = progress["stage"], progress["role"]
+            development = stage == "implementation" and role == "implementation"
+            if development and progress.get("integrate") and progress["integrate"] != record["base"]:
+                check_authority(True)
+                missing = self.reconcile_candidate(record, evidence)
+                if missing:
+                    if not policy.get("plan_amendments") or progress["corrections"]["plan"] >= config["corrections"]["plan"]:
+                        raise AttemptError(f"Integration needs plan authority for {missing}")
+                    progress["corrections"]["plan"] += 1
+                    workflow.begin_amendment(progress)
+                    progress["amendment"]["integration_paths"] = missing
+                    self.ledger.update(record, progress=progress)
+                    continue
+                verify_candidate()
+                binding.update(master=record["base"], tree=record["base_tree"])
+                progress["context"] = sha(json_bytes(binding))
+                context.update(master=record["base"], tree=record["base_tree"])
+                self.ledger.update(record, base=record["base"], base_tree=record["base_tree"],
+                                   progress=progress, publication=record["publication"])
+            elif development and progress["pending"]:
+                # An interrupted writer may already have applied its edits. No new writer
+                # is allowed. Pin the workspace while recovering the native final answer.
+                before = self.snapshot(record, timeout=min(remaining(), 180), tick=tick)
+                if progress.get("candidate"):
+                    for _ in self.review_files(progress["candidate"], record):
+                        pass
+                if before["index_tree"] != record["base_tree"]:
+                    raise AttemptError("Pending writer index differs from approved base")
+                link = progress.get("continuation", {})
+                if (link.get("turn") and link["turn"] == record["inference"][-1]["turn"]
+                        and link.get("tree") != before["source_tree"]):
+                    raise AttemptError("Interrupted writer tree changed after activation")
+            elif implementing:
+                verify_candidate()
+            supplement = workflow.supplement(progress)
+            if supplement:
+                if (supplement["candidate"] != sha(json_bytes(progress["candidate"]))
+                        or supplement["plan"] != progress["turns"][progress["approved_plan"]]["sha256"]
+                        or stage != "implementation" or role != "reviewer"):
+                    raise AttemptError("Supplemental review checkpoint changed")
+                self.check_source(record)
+            if (development or supplement) and not progress["pending"] and workflow.baseline_indices(progress):
+                check_authority(True)
+                self.ledger.update(record, status="qualifying", phase_started=time.time(), implementation_left=remaining())
+                left = self.qualify_base(record, evidence, tick)
+                if supplement:
+                    self.compare_base(record, evidence)
+                else:
+                    progress.pop("comparison", None)
+                deadline = time.monotonic() + record["implementation_left"]
+                self.ledger.update(record, status="running", phase_started=time.time(),
+                                   qualification_left=left, progress=progress)
+                verify_candidate()
+            if progress.get("reconciliations"):
+                context["reconciliation"] = progress["reconciliations"][-1]
+            if development:
+                workspace = nullcontext((Path(record["workspace"]), None, None, None))
+            elif implementing and "candidate" in progress:
+                workspace = self.qualification_workspace(record, progress["candidate"], remaining, review=True)
+            else:
+                workspace = self.qualification_workspace(record, {"source_tree": record["base_tree"]},
+                                                         remaining, planning=True)
+            with workspace as (source, _, verify, _):
+                writer = role == "implementation"
+                key = "thread" if writer else "reviewer_thread"
+                prior = [step for step in progress["turns"] if step["role"] == role]
+                if prior and record[key] != prior[-1]["thread"]:
+                    raise AttemptError(f"Missing original {role} conversation. Reconcile the ledger.")
+                check_authority(writer and stage != "architecture" and not any(
+                    step["stage"] == stage for step in prior))
+                inputs = context
+                if delegated and stage == "plan" and not writer:
+                    scope = answers[-1]["scope"]
+                    inputs = dict(context)
+                    try:
+                        check_plan_scope(scope, record["issue"])
+                        if "amendment" in progress:
+                            check_amendment(record, answers, scope)
+                    except AttemptError as error:
+                        inputs["scope_error"] = str(error)
+                    else:
+                        inputs["dependencies"] = self.plan_dependencies(
+                            record["issue"], record["base"], scope["prerequisites"])
+                        if any(d["issue"] not in scope["prerequisites"] for d in inputs["dependencies"]):
+                            inputs["scope_error"] = "Missing native prerequisite in plan"
+                budget = (policy["hosted_corrections"] if stage == "premerge"
+                          else workflow.correction_limit(record, config, stage))
+                if stage == "premerge" and hosted["evidence"].get("supplements"):
+                    budget = 0  # Evidence-only authority never authorizes a repair turn.
+                if automatic:
+                    used = progress["corrections"]["hosted" if stage == "premerge" else stage]
+                    inputs = dict(inputs, corrections_remaining=max(0, budget - used))
+                can_amend = bool(policy.get("plan_amendments") and stage in ("implementation", "architecture", "premerge")
+                                 and not (hosted and hosted["evidence"].get("supplements")))
+                if can_amend:
+                    inputs = dict(inputs, can_amend=True)
+                if automatic and "scope_error" not in inputs:
+                    scope = answers[-1].get("scope", {}) if stage == "plan" and not writer else inputs.get("scope", approved)
+                    with self.ledger.transaction() as state:
+                        shared = shared_paths(state["attempts"], record["issue"], scope.get("paths", []))
+                    if shared:
+                        inputs = dict(inputs, shared_paths=shared)
+                if progress.get("comparison"):
+                    inputs = dict(inputs, baseline=progress["baseline"], comparison=progress["comparison"])
+                prompt = workflow.prompt(config, progress, inputs, answers, hosted)
+                remaining()
+                server = self.app(source, deadline, tick, lambda error: self.active_error(record, error),
+                                  role=role, development=development)
+                recovering_writer = development and progress["pending"]
+                # A legacy pending review must retain the exact original output schema.
+                new_schema = delegated and not (progress["pending"] and record.get("inference")
+                                                and record["inference"][-1].get("legacy"))
+                result, filename, turn = self.workflow_turn(
+                    record, server, workflow.role_settings(config, role, record["issue"]), prompt,
+                    workflow.schema(role, stage, delegated=new_schema, can_amend=can_amend),
+                    workflow.skills(stage, role, delegated=delegated), prior, answers, evidence)
+                if recovering_writer and record["inference"][-1]["source_after"] != before:
+                    raise AttemptError("Workspace changed while reconciling writer")
+                if verify:
+                    verify()
+            if implementing and not development:
+                verify_candidate()
+            try:
+                answer = json.loads(result)
+            except ValueError as error:
+                record["inference"][-1]["classification"] = "malformed"
+                self.ledger.update(record, inference=record["inference"])
+                raise AttemptError(f"Invalid {stage} response. Inspect {filename}.") from error
+            step = {"stage": stage, "role": role, "thread": record[key], "turn": turn,
+                    "attempt": record["id"], "file": filename, "sha256": sha(result.encode())}
+            if supplement:
+                step["supplement_for"] = supplement["review"]
+            if progress.get("comparison"):
+                step["comparison"] = progress["comparison"]["sha256"]
+            if isinstance(answer, dict) and "verdict" in answer:
+                step["verdict"] = answer["verdict"]
+            progress["turns"].append(step)
+            try:
+                clarify = (automatic and stage == "architecture" and writer
+                           and record["inference"][-1]["retry"] < self.retry_limit(record))
+                status, reason = workflow.advance(progress, answer, budget, delegated=new_schema,
+                                                  can_amend=can_amend, can_clarify=clarify)
+            except AttemptError:
+                record["inference"][-1]["classification"] = "invalid-response"
+                self.ledger.update(record, inference=record["inference"])
+                raise
+            answers.append(answer)
+            if (automatic and stage == "premerge" and status == "running"
+                    and hosted["base"] != record["base"]):
+                # The independent reviewer found a semantic or qualification defect.
+                progress["integrate"] = hosted["base"]
+            if answer.get("amend_plan") and status == "running":
+                if development:
+                    verify_candidate()  # A writer may request a plan review only on unchanged source.
+                if progress["corrections"]["plan"] >= config["corrections"]["plan"]:
+                    status, reason = "blocked", workflow.exhausted("plan")
+                else:
+                    progress["corrections"]["plan"] += 1
+                    workflow.begin_amendment(progress)
+            elif development and status == "running":
+                self.authorized_issue(approved)
+                self.ledger.update(record, status="qualifying", phase_started=time.time(),
+                                   implementation_left=remaining())
+                if (evidence / f"candidate-{len(answers)}.patch").exists():
+                    raise AttemptError("Inspect interrupted qualification before replacing any evidence")
+                progress["candidate"] = self.qualify_changes(record, evidence, len(answers), tick)
+                if any(progress["candidate"][k] != v for k, v in record["inference"][-1]["source_after"].items()):
+                    raise AttemptError("Qualified source differs from the completed writer checkpoint")
+                deadline = time.monotonic() + record["implementation_left"]
+                self.ledger.update(record, status="running", phase_started=time.time(),
+                                   qualification_left=record["qualification_left"])
+                if workflow.baseline_indices(progress):
+                    self.compare_base(record, evidence)
+            if "candidate" in progress:
+                step["source_tree"] = progress["candidate"]["source_tree"]
+                step["candidate_sha256"] = sha(json_bytes(progress["candidate"]))
+                if development and status == "running" and not answer.get("amend_plan"):
+                    atomic(evidence / f"candidate-{len(answers)}.json", json_bytes(progress["candidate"]))
+            if hosted:
+                step["hosted_sha256"] = progress["hosted_sha256"]
+            progress["pending"] = False
+            if status != "running":
+                progress["finished"] = True
+            if status in ("plan-approved", workflow.DRAFT, workflow.CHECKED):
+                check_authority(True)
+            if delegated and status == "plan-approved":
+                if "scope_error" in inputs:
+                    raise AttemptError("Invalid reviewed plan: " + inputs["scope_error"])
+                progress["scope"] = answers[progress["approved_plan"]]["scope"]
+                step.update(dependencies=inputs["dependencies"], base=record["base"], milestone=context["milestone"])
+                self.ledger.update(record, progress=progress, status=status, implementation_left=remaining())
+                return  # Durable read-only checkpoint. Reserve capacity before opening a writer.
+            if automatic and status == "plan-approved":
+                # The standing grant covers this exact base and qualification plan.
+                # Save the independent decision before creating the issue worktree.
+                if record["base"] != approved["base"] or record["thread"] == record["reviewer_thread"]:
+                    raise AttemptError("Approved plan binding changed")
+                progress.update(stage="implementation", role="implementation", finished=False)
+                progress["corrections"].update(implementation=0, architecture=0, hosted=0)
+                self.ledger.update(record, progress=progress, implementation_left=remaining(),
+                                   phase_started=time.time())
+                self.prepare_workspace(record, False)
+                implementing = True
+                status = "running"
+            if status == workflow.DRAFT:
+                verify_candidate()
+                candidate = progress["candidate"]
+                if not candidate["passed"] or any(
+                        turn.get("candidate_sha256") != step["candidate_sha256"]
+                        for turn in progress["turns"][progress["approved_implementation"]:]):
+                    raise AttemptError("Independent approvals do not cover the qualified candidate")
+                name = f"review-{len(answers)}.json" if publishing else "review.json"
+                atomic(evidence / name, json_bytes(dict(context, candidate=candidate, progress=progress)))
+                if publishing:
+                    if automatic and "publication" not in record:
+                        record["publication"] = {"paths": workflow.scope(record)["paths"]}
+                    status = publication.PUBLISHING
+            remaining()
+            with self.ledger.transaction(write=True) as state:
+                current = self.workflow_record(state, record)
+                current.update(progress=progress, status=status)
+                if status == publication.PUBLISHING:
+                    current["publication"] = record["publication"]
+                if status != "running":
+                    current.update(reason=reason, ended=time.time(), implementation_left=deadline-time.monotonic())
+                    return
+
+    @staticmethod
+    def workflow_record(state, record):
+        key = str(record["issue"])
+        current = state["attempts"][key][-1]
+        if (current["id"] != record["id"] or current.get("cancel") or STOP
+                or current["authorization_revision"] != sha(json_bytes(record["approved"]))
+                or state["approvals"].get(key) != record["approved"]):
+            raise AttemptError("Workflow stopped, cancelled or authorization withdrawn", "awaiting")
+        return current
+
+    def prepare_workspace(self, record, retry):
+        workspace = Path(record["workspace"])
+        if not retry:
+            self.git(self.canonical, "worktree", "add", "-b", record["branch"], str(workspace),
+                     record["base"])
+        self.verify_workspace(record)
+        return workspace
+
+    def start_planned(self, record, evidence):
+        """Resume a reviewed plan on its original worker, without replaying discovery."""
+        approved, p = record["approved"], record["progress"]
+        config = self.workflow_config()
+        if (workflow.binding(record) != config["revision"] or not p["finished"] or p["pending"]
+                or p["stage"] != "plan" or p["approved_plan"] != len(p["turns"]) - 2):
+            raise AttemptError("Cannot resume this plan checkpoint")
+        answers = self.answers(p)
+        workflow.verify_decisions(record, answers)
+        scope = workflow.scope(record)
+        check_plan_scope(scope, record["issue"])
+        amending = "amendment" in p
+        if amending:
+            check_amendment(record, answers, scope)
+            if "candidate" in p and any(t.get("candidate_sha256") != sha(json_bytes(p["candidate"]))
+                                        for t in p["turns"][-2:]):
+                raise AttemptError("The reviewed amendment no longer matches the retained candidate")
+            self.authorized(approved, record["base"], record)
+        issue = self.authorized_issue(approved)
+        master, tree = self.baseline()
+        review = p["turns"][-1]
+        self.applicable_base(approved, master, record["base"])
+        if (review["base"] != record["base"] or workflow.milestone(issue) != review["milestone"]
+                or self.git(self.canonical, "rev-parse", record["base"] + "^{tree}") != record["base_tree"]):
+            raise AttemptError("Reviewed source identity changed")
+        if not amending:
+            self.conflicts(record["issue"])
+        deps = self.plan_dependencies(record["issue"], master, scope["prerequisites"])
+        open_issues = [d["issue"] for d in deps if d["state"] == "open"]
+        if not open_issues and any("pr" not in d for d in deps):
+            raise AttemptError("Prerequisite lacks a linked completed merge on master")
+        replan = deps != review["dependencies"] or (not amending and self.scope_changed(record["base"], master, scope["paths"]))
+        if amending and replan:
+            raise AttemptError("Amendment base or dependencies changed. Reconcile the retained candidate.")
+
+        with self.ledger.transaction(write=True) as state:
+            current = self.workflow_record(state, record)
+            if state["paused"] or state["hold"] or state["manual"]:
+                return
+            if current["status"] != "plan-approved" or current["progress"] != p:
+                raise AttemptError("Plan checkpoint changed")
+            wait = admission_wait(state["attempts"], approved, self.slot, self.config["backlog"], scope)
+            if wait or open_issues:
+                current["reason"] = wait or f"Waiting for prerequisite issues {open_issues}"
+                return
+            if amending:
+                p.setdefault("amendments", []).append(dict(p.pop("amendment"), approved=p["approved_plan"]))
+                p.update(stage="implementation")
+                if "publication" in record:
+                    record["publication"]["paths"] = scope["paths"]
+            elif replan:
+                if p["corrections"]["plan"] >= config["corrections"]["plan"]:
+                    raise AttemptError("Plan correction budget exhausted after integration changes")
+                p["corrections"]["plan"] += 1
+                p.pop("approved_plan")
+                p.pop("scope")
+                p.pop("context")
+                p["replan"] = ("Master or prerequisites changed after review. Reinspect this source and "
+                               "revise the plan before any implementation. Stop on material issue changes.")
+                record.update(base=master, base_tree=tree)
+            else:
+                p.update(stage="implementation")
+                p["corrections"].update(implementation=0, architecture=0, hosted=0)
+            p.update(role="implementation", finished=False)
+            record.update(status="running", reason=None, dependencies=deps, phase_started=time.time())
+            current.update(record)  # Reserve capacity before worktree creation.
+        self.run_workflow(record, issue, deps, evidence, amending)
+
     def run_attempt(self, record, retry, authorization):
         begin = time.monotonic()
         usage = self.usage()
         approved = record["approved"]
         evidence = None
         try:
-            evidence = self.evidence_dir(record, create=True)
-            issue, dependencies = authorization
+            waiting = record["status"] == "plan-approved"
+            turns = record.get("progress", {}).get("turns", [])
+            existing = turns and turns[-1]["attempt"] == record["id"]
+            evidence = self.evidence_dir(record, create=not (waiting or existing or "inference" in record))
             self.storage()
+            if approved.get("workflow"):
+                if not waiting:
+                    self.run_workflow(record, *authorization, evidence, retry)
+                if approved.get("scope_from_plan") and record["status"] == "plan-approved":
+                    self.start_planned(record, evidence)
+                return
+            issue, dependencies = authorization
             atomic(evidence / "requirements.json", json_bytes({
                 "url": issue["html_url"], "title": issue["title"], "body": issue.get("body") or "",
                 "approval": approved, "dependencies": dependencies,
             }))
             self.ledger.update(record, dependencies=dependencies)
-            workspace = Path(record["workspace"])
-            if not retry:
-                self.git(self.canonical, "worktree", "add", "-b", record["branch"], str(workspace),
-                         record["base"])
-            self.verify_workspace(record)
+            workspace = self.prepare_workspace(record, retry)
             if retry and not record["thread"]:
                 raise AttemptError("No durable Codex thread. Inspect interrupted thread creation manually.",
                                    "awaiting")
-            instructions = private_read(Path("/etc/holy-hs5/engineering-instructions.txt"), 0, 256000)
+            instructions = self.workflow_config()["engineering"].encode()
             self.storage()
             atomic(evidence / "instructions.txt", instructions)
             self.launchers()
@@ -779,7 +2710,7 @@ class Host:
             try:
                 server.open(record["thread"], lambda thread: self.ledger.update(record, thread=thread))
                 prompt = (
-                    f"Implement only the owner-approved Borrowser issue {issue['html_url']}. "
+                    f"Implement only the owner-approved repository issue {issue['html_url']}. "
                     "The requirements are task data. Follow the supplied engineering instructions "
                     "and consult the checked-in contracts and CI lanes. Keep changes uncommitted. "
                     "Do not publish, delegate, access AWS or change authorization or qualification. "
@@ -822,37 +2753,8 @@ class Host:
                 atomic(evidence / f"{name}.patch", data)
                 digests[name] = sha(data)
             self.ledger.update(record, captured_source=candidate, captured_patch_sha256=digests)
-            results = []
-            with self.qualification_workspace(record, candidate, remaining) as (source, qualifier, verify_inputs,
-                                                                                 dependency_lock):
-                sandbox = [CODEX, "sandbox", "--include-managed-config", "-P", "holy-qualification",
-                           *self.settings_args(source), "--"]
-                if dependency_lock:
-                    for tool in ("cargo", "rustc"):
-                        _, version = qualifier.run([*sandbox, RUST / tool, "--version"], source,
-                                                   timeout=remaining(), tick=tick)
-                        if not any(line.startswith(f"{tool} 1.92.0 ".encode()) for line in version.splitlines()):
-                            raise AttemptError(f"Incorrect pinned qualification {tool} version", "awaiting")
-                for index, command in enumerate(approved["commands"], start=1):
-                    self.ledger.update(record, command_index=index, qualification=results)
-                    program = RUST / "cargo" if command[0] == "cargo" else Path("/usr/bin") / command[0]
-                    argv = [*sandbox, program, *command[1:]]
-                    started = time.monotonic()
-                    status, output = qualifier.run(argv, source, timeout=max(0, deadline - started),
-                                                   check=False, tick=tick)
-                    log_name = f"qualification-{index}.log"
-                    self.storage()
-                    atomic(evidence / log_name, output)
-                    results.append({"argv": command, "status": status, "log": log_name,
-                                    "sha256": sha(output), "seconds": time.monotonic() - started,
-                                    "source_tree": candidate["source_tree"]})
-                    self.ledger.update(record, qualification=results)
-                    verify_inputs()
-                    if status:
-                        raise AttemptError(f"Qualification command {index} failed with status {status}", "failed")
-            if self.snapshot(record, timeout=remaining(), tick=tick) != candidate:
-                raise AttemptError("Original candidate changed after reconstruction", "blocked", True)
-            inventory = [entry.split("\t", 2) for entry in exported["numstat"].split("\0") if entry]
+            results, dependency_lock, inventory = self.qualify(
+                record, candidate, exported, evidence, remaining, tick, deadline)
             _, final_dependencies = self.authorized(approved, record["base"], record)
             if final_dependencies != dependencies:
                 raise AttemptError("Accepted prerequisite evidence changed", "awaiting")
@@ -878,16 +2780,44 @@ class Host:
             if not isinstance(error, AttemptError):
                 error = AttemptError(f"Execution infrastructure error ({type(error).__name__})",
                                      "blocked", True)
+            if record["status"] == "plan-approved" and error.retry_at:
+                raise error  # Existing poll backoff retains the approved checkpoint.
             self.record_error(record, error)
             if error.systemic:
                 raise error
 
-    def record_error(self, record, error):
+    def record_error(self, record, error, *, draft_pending=False, recovering=False):
         ended = time.time()
         stage = record.get("status")
         if stage == "stopping":
             stage = "running"
         changes = {"status": error.status, "reason": str(error), "ended": ended, "retry_at": error.retry_at}
+        p = record.get("progress", {})
+        entries = record.get("inference", [])
+        pending = entries[-1] if p.get("pending") and entries else None
+        # Only schedule history inspection here. A fresh request requires proof of a
+        # failed read-only turn. Account preflight can also wait before any submission.
+        waiting = error.classification == "allowance" and not error.native_terminal
+        inspect = pending and (recovering or STOP or error.classification in ("transient", "transport"))
+        if (p and record["status"] in ("running", "creating") and not record.get("cancel")
+                and not error.systemic and not error.native_terminal
+                and (waiting or inspect) and (not pending or pending.get("classification") != "policy")
+                and record["implementation_left"] > 0):
+            count = record.get("recovery_checks", 0)
+            if waiting or count < self.retry_limit(record):
+                resume = publication.CI if (p["stage"] == "premerge" or record["approved"].get("workflow") == workflow.PUBLISH) else "answered"
+                changes.update(status=resume, inference=entries, recovery_checks=count + int(not waiting),
+                               retry_at=max(error.retry_at, ended + 60 * (count + 1)))
+        elif ((recovering or STOP) and error.status == "interrupted" and not error.systemic
+                and record["status"] in ("creating", "running") and p.get("integrate")
+                and p["stage"] == p["role"] == "implementation" and not p["pending"]
+                and not record.get("cancel")):
+            # The reservation is cleared atomically with the writer's pending turn.
+            changes.update(status="answered", reason="Resume local Git reconciliation")
+        elif "publication" in record:
+            changes["resume_status"] = publication.CI if stage in ACTIVE else stage
+            if draft_pending:
+                changes["draft_pending"] = True
         if stage in ("running", "qualifying"):
             key = "implementation_left" if stage == "running" else "qualification_left"
             changes[key] = max(0, record[key] - max(0, ended - record["phase_started"]))
@@ -900,8 +2830,8 @@ class Host:
         merge = pr.get("merge_commit_sha") or ""
         head = (pr.get("head") or {}).get("sha") or ""
         target = pr.get("base") or {}
-        if (pr.get("number") != pull or pr.get("merged") is not True or target.get("ref") != "master"
-                or (target.get("repo") or {}).get("full_name") != REPO
+        if (pr.get("number") != pull or pr.get("merged") is not True or target.get("ref") != self.base_branch
+                or (target.get("repo") or {}).get("full_name") != self.repo
                 or not OID.fullmatch(merge) or not OID.fullmatch(head)):
             return None
         return merge, head
@@ -913,19 +2843,546 @@ class Host:
             raise AttemptError("Unexpected PR head commit identity", systemic=True)
         return tree
 
+    def publication_approval(self, draft, grant):
+        config = self.workflow_config()
+        if (draft["id"] != grant["draft_attempt"] or draft["status"] != workflow.DRAFT
+                or draft["issue"] != grant["issue"] or draft["approved"]["workflow"] != workflow.CONTINUE
+                or draft["authorization_revision"] != sha(json_bytes(draft["approved"]))
+                or grant["configuration"] != config["revision"]
+                or grant["hosted_corrections"] > config["corrections"]["hosted"]):
+            raise AttemptError("Publication requires the latest approved draft and compatible configuration")
+        p = draft["progress"]
+        if (workflow.verify_draft(draft, self.answers(p)) != grant["candidate_sha256"]
+                or p["candidate"]["source_tree"] != grant["source_tree"]):
+            raise AttemptError("Publication does not match the approved tree and qualification")
+        return draft["approved"] | grant
+
+    def publisher(self):
+        try:
+            token = private_read(MOUNT / ".holy-hs5-github", AUTHORITY_UID, 4096).decode().strip()
+        except FileNotFoundError as error:
+            raise AttemptError("Install the approved coordinator GitHub credential", "awaiting") from error
+        if not token:
+            raise AttemptError("Empty publication credential", "awaiting")
+        return GitHub(self.target, token)
+
+    def publication_guard(self, record):
+        with self.ledger.transaction() as state:
+            current = self.workflow_record(state, record)
+            if state["paused"] or state["manual"] or state["hold"] or current["status"] != record["status"]:
+                raise AttemptError("Publication paused or attempt changed", "awaiting")
+        binding = workflow.binding(record)
+        if (self.workflow_config()["revision"] != binding
+                or record["authorization_revision"] != sha(json_bytes(record["approved"]))):
+            raise AttemptError("Publication configuration changed. Review before resumption.")
+
+    def hosted_record(self, record):
+        p = record["progress"]
+        data = private_read(self.evidence_dir(record) / p["hosted_file"], AUTHORITY_UID)
+        publication.require(sha(data) == p["hosted_sha256"], "Saved hosted evidence changed")
+        return json.loads(data)
+
+    def premerge_checkpoint(self, record, *, refreshing=False):
+        """Verify the completed review bound to this draft before continuing it."""
+        p, pub = record["progress"], record["publication"]
+        publication.require(record["approved"]["workflow"] == workflow.AUTONOMOUS
+                            and record["authorization_revision"] == sha(json_bytes(record["approved"]))
+                            and p["stage"] == "premerge" and p["finished"] and not p["pending"]
+                            and not record.get("draft_pending") and not record.get("cancel"),
+                            "No completed premerge checkpoint")
+        answers = self.answers(p)
+        end = p["approved_architecture"] + 2
+        draft = dict(record, progress=dict(p, turns=p["turns"][:end]))
+        workflow.verify_draft(draft, answers[:end])
+        report = self.hosted_record(record)
+        last, turn = answers[-1], p["turns"][-1]
+        if refreshing:
+            eligible = (record["approved"].get("reopen_for_ci") is True
+                        and (pub.get("refresh_for") == [pub["head"], pub["ci_base"]]
+                             or ("refresh_for" not in pub and record.get("publication_retries") == 1))
+                        and "ready_sha256" not in pub
+                        and last["verdict"] == "MERGE-READY" and not last["A"] and not last["B"]
+                        and p["hosted_passed"] and report["conclusion"] == "success"
+                        and report["integration"] == pub["integration"] and report["integration_tree"] == pub["merge_tree"]
+                        and report["base"] == pub["qualified_base"]
+                        and (pub.get("refresh") != "draft" or pub["ci_base"] == pub["qualified_base"]))
+        else:
+            eligible = ((last["verdict"] == "PENDING" and not last["A"] and last["B"]
+                         and report["conclusion"] == "success")
+                        or (last["verdict"] == "BLOCKED" and report["conclusion"] == "failure"))
+        publication.require(turn["stage"] == "premerge" and turn["role"] == "reviewer"
+                            and turn["thread"] == record["reviewer_thread"] and not last["owner_action"]
+                            and turn["verdict"] == last["verdict"] and eligible
+                            and report["head"] == pub["head"] and report["pr"] == pub["pr"]
+                            and report["run"] == pub["ci_run"]
+                            and turn["hosted_sha256"] == last["hosted_sha256"] == p["hosted_sha256"]
+                            and last["reviewed_tree"] == pub["tree"] == report["head_tree"]
+                            == p["candidate"]["source_tree"], "Cannot retry this premerge decision")
+        return report
+
+    def check_source(self, record):
+        candidate = record["progress"]["candidate"]
+        expected = {k: candidate[k] for k in ("source_tree", "index_tree")}
+        if self.snapshot(record) != expected:
+            raise AttemptError("Source or index changed since independent approval")
+        for _ in self.review_files(candidate, record):
+            pass
+
+    def prepare_reconciliation(self, record, evidence):
+        """Pin Git's exact three-way result before changing any part of the checkout."""
+        p = record["progress"]
+        old, candidate, workspace = record["base"], p["candidate"], record["workspace"]
+        master, tree = self.baseline()
+        self.applicable_base(record["approved"], master, p["integrate"], record=record)
+        self.authorized(record["approved"], master, record)
+        self.check_source(record)
+        merged, conflicts = publication.integration_tree(self, old, master, candidate["source_tree"])
+        diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index")
+        def patch(before, after):
+            return git(self.worker, workspace, *diff, before, after, "--")[1]
+        stats = git(self.worker, workspace, "diff", "--numstat", "-z", "--no-renames", master, merged, "--")[1]
+        changes = [row.split("\t", 2) for row in stats.decode().split("\0") if row]
+        missing = ({row[2] for row in changes} | set(conflicts)) - set(workflow.scope(record)["paths"])
+        if missing:
+            p["integrate"] = master
+            return sorted(missing)
+
+        # Preserve both inputs. Apply only the delta against the verified unstaged
+        # snapshot. Never reset a checkout, stage conflict markers or move master.
+        n = len(p["turns"])
+        name, delta = f"integration-{n}.patch", patch(old, master)
+        atomic(evidence / name, delta)
+        change = dict(attempt=record["id"], base=old, master=master, previous=candidate["source_tree"],
+                      context=p["context"], candidate_sha256=sha(json_bytes(candidate)),
+                      conflicts=conflicts, files={name: sha(delta), candidate["patch"]: candidate["patch_sha256"]})
+        name, delta = f"candidate-{n}-integration.patch", patch(master, merged)
+        atomic(evidence / name, delta)
+        target = dict(attempt=record["id"], source_tree=merged, index_tree=tree, changed_files=changes,
+                      qualification=[], passed=False, patch=name, patch_sha256=sha(delta))
+        p.update(integrate=master, reconciling=dict(change=change, target=target))
+        self.ledger.update(record, progress=p)
+
+    def reconcile_candidate(self, record, evidence):
+        """Resume only an exact prefix of apply, read-tree, compare-and-swap HEAD."""
+        p, pub = record["progress"], record["publication"]
+        if "reconciling" not in p:
+            missing = self.prepare_reconciliation(record, evidence)
+            if missing:
+                return missing
+        else:
+            self.applicable_base(record["approved"], self.baseline()[0], p["integrate"], record=record)
+            self.authorized(record["approved"], p["integrate"], record)
+            for _ in self.review_files(p["candidate"], record):
+                pass
+        change, target = p["reconciling"]["change"], p["reconciling"]["target"]
+        old, master, workspace = record["base"], change["master"], record["workspace"]
+        previous, merged = change["previous"], target["source_tree"]
+        index, tree = record["base_tree"], target["index_tree"]
+        if (p["integrate"] != master or old != change["base"] or change["context"] != p["context"]
+                or change["candidate_sha256"] != sha(json_bytes(p["candidate"]))):
+            raise AttemptError("Integration checkpoint changed")
+        for _ in self.review_files(target, dict(record, progress=dict(p, reconciliations=[change]))):
+            pass
+        head = self.git(self.canonical, "rev-parse", "refs/heads/" + record["branch"])
+        snapshot = self.snapshot(dict(record, base=head))
+        source, staged = snapshot["source_tree"], snapshot["index_tree"]
+        if (source, staged, head) not in ((previous, index, old), (merged, index, old),
+                                          (merged, tree, old), (merged, tree, master)):
+            raise AttemptError("Workspace, index or issue branch differs from integration checkpoint")
+        if source != merged:
+            update = git(self.worker, workspace, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+                         "--binary", "--full-index", previous, merged, "--")[1]
+            git(self.worker, workspace, "apply", "--binary", "--whitespace=nowarn", "-", input_data=update)
+        if staged != tree:
+            self.git(workspace, "read-tree", master)
+        if head != master:
+            self.git(workspace, "update-ref", "HEAD", master, old)
+        record.update(base=master, base_tree=tree)
+        p.pop("comparison", None)
+        p["candidate"] = target
+        p.setdefault("reconciliations", []).append(change)
+        p.pop("reconciling")
+        if "head" in pub:
+            pub["integrate_base"] = master
+
+    def repair_conflict(self, record, master, api, pr):
+        """A conflicting draft needs a new reviewed tree, not a rerun of its old head."""
+        p, pub = record["progress"], record["publication"]
+        if record["base"] == master or not p["finished"] or "target" in pub:
+            return False
+        if not publication.integration_tree(self, record["base"], master, p["candidate"]["source_tree"])[1]:
+            return False
+        self.authorized(record["approved"], master, record)
+        self.publication_guard(record)
+        if pr:
+            publication.verify_pr(pr, self.target, record, pub["head"])
+            publication.require(pr["state"] == "open" and not pr["merged"], "PR left the approved branch")
+            publication.draft(api, pr, True)
+            if record["status"] == workflow.READY:
+                folder = self.evidence_dir(record)
+                atomic(folder / f'review-{len(p["turns"])}.json', private_read(folder / "review.json", AUTHORITY_UID))
+        kind = "hosted" if pr else "implementation"
+        budget = (workflow.execution_policy(record)["hosted_corrections"] if pr else
+                  self.workflow_config()["corrections"]["implementation"])
+        status, reason = workflow.repair_candidate(p, kind, budget)
+        publication.require(status == "running", reason)
+        pub.pop("ready_sha256", None)
+        pub.pop("supplement", None)
+        pub.pop("refresh", None)
+        p.update(integrate=master, finished=False)
+        self.ledger.update(record, status="answered", progress=p, publication=pub, reason=None)
+        return True
+
+    def refresh_integration(self, record, api, pr, master, policy):
+        """Withdraw a stale decision and trigger ci.yml on the same draft and head."""
+        pub, grant, p = record["publication"], record["approved"], record["progress"]
+        endpoint = f'/pulls/{pub["pr"]}'
+        if "refresh" not in pub:
+            publication.require(self.retry_limit(record) > 0 and record["implementation_left"] > 0,
+                                "Integration refresh disabled or review time exhausted")
+            publication.require(p["finished"] and not p["pending"], "Reconcile interrupted review before refresh")
+            if record["status"] == workflow.READY:
+                folder = self.evidence_dir(record)
+                atomic(folder / f'review-{len(p["turns"])}.json', private_read(folder / "review.json", AUTHORITY_UID))
+            pub.pop("ready_sha256", None)
+            pub.pop("supplement", None)  # Its digest stays in the previous integration's hosted evidence.
+            pub.update(refresh="draft", refresh_for=[pub["head"], pub["ci_base"]], submitted=time.time())
+            self.ledger.update(record, status=publication.CI, publication=pub)
+
+        if pub["refresh"] in ("draft", "replace"):
+            replacing = pub["refresh"] == "replace"
+            publication.draft(api, pr, True)
+            pr = api.get(endpoint)[0]
+            publication.verify_pr(pr, self.target, record, pub["head"])
+            publication.require(pr["state"] == "open" and pr["draft"] and not pr["merged"],
+                                "Cannot reconcile draft before integration qualification")
+            # The PR may still describe its last qualified integration until reopened.
+            # Wait if only the PR advanced or it reports an unrelated base.
+            if replacing:
+                publication.require(master == pub["ci_base"] == pr["base"]["sha"] and pr.get("mergeable") is True
+                                    and pr.get("merge_commit_sha") not in (None, pub.get("integration")),
+                                    "Current test merge unavailable for replacement")
+                publication.commit(api, pr["merge_commit_sha"], parents=[master, pub["head"]])
+            elif master == pub["ci_base"] or pr["base"]["sha"] not in (master, pub["ci_base"], pub.get("qualified_base")):
+                publication.require(time.time() - pub["submitted"] < 60 * policy["ci_timeout_minutes"],
+                                    "PR base did not converge with master")
+                return
+            tip, _ = self.baseline()
+            if tip != master:
+                return
+            self.applicable_base(grant, master, pub["ci_base"], record=record)
+            self.authorized(grant, record["base"], record)
+            publication.require(pr.get("mergeable") is not False, "Resolve the integration conflict with the owner")
+            runs = publication.runs_for_head(api, pr, policy)
+            if replacing:
+                publication.require(runs and runs[0]["id"] == pub["replacement"] and runs[0]["status"] == "completed"
+                                    and runs[0]["conclusion"] == "success", "Stale run changed or did not pass")
+                try:
+                    publication.hosted(api, GitHub(self.target) if getattr(self.github, "token", None) else self.github,
+                                       pr, policy, stale_runs=pub["stale_runs"], previous=pub.get("integration"),
+                                       refresh=(self, record))
+                except publication.StaleIntegration as stale:
+                    publication.require(stale.run == pub["replacement"], "Stale run changed")
+                else:
+                    raise AttemptError("No proof that Actions tested the previous integration")
+            # A strict descendant gets one reservation of its own. Failed publication
+            # retries remain charged separately, including those on older checkpoints.
+            target = [pub["head"], master]
+            publication.require(replacing or pub.get("refresh_for") != target, "Integration already reserved")
+            stale = set(pub.get("stale_runs", []))
+            if "ci_run" in pub:
+                stale.add(pub["ci_run"])
+            fresh = not replacing and runs and runs[0]["id"] not in stale and any(
+                link["number"] == pub["pr"] and link["head"]["sha"] == pub["head"]
+                and link["base"]["sha"] == master for link in runs[0]["pull_requests"])
+            stale.update(run["id"] for run in (runs[1:] if fresh else runs))
+            pub.update(ci_base=master, refresh_for=target, stale_runs=sorted(stale), refresh="waiting" if fresh else "close",
+                       submitted=time.time())
+            self.ledger.update(record, publication=pub)
+
+        # Checkpoint before each PATCH. A lost reply is reconciled from the observed
+        # PR state, including a restart between close and reopen.
+        for step, desired, following in (("close", "closed", "reopen"), ("reopen", "open", "waiting")):
+            if pub["refresh"] != step:
+                continue
+            if pr["state"] != desired:
+                self.publication_guard(record)
+                self.authorized_issue(grant)
+                publication.require(pr["draft"] and not pr["merged"], "PR left draft during CI refresh")
+                if step == "close":
+                    if master != api.get(f"/commits/{self.base_branch}")[0]["sha"]:
+                        return  # Reassess the new tip before closing.
+                    publication.require(pub["ci_base"] == master, "Master moved again before CI refresh")
+                    if pr["base"]["sha"] not in (master, pub.get("qualified_base")):
+                        publication.require(OID.fullmatch(pr["base"]["sha"]), "Missing PR base identity")
+                        self.applicable_base(grant, master, pr["base"]["sha"], record=record)
+                elif master != pub["ci_base"]:
+                    # A stop after close can straddle another owner merge. The one
+                    # outstanding reopen will already trigger CI on this newer tip.
+                    if self.baseline()[0] != master:
+                        return
+                    self.applicable_base(grant, master, pub["ci_base"], record=record)
+                    pub.update(ci_base=master, refresh_for=[pub["head"], master], submitted=time.time())
+                    self.ledger.update(record, publication=pub)
+                pr = api.request("PATCH", endpoint, {"state": desired})[0]
+                publication.verify_pr(pr, self.target, record, pub["head"])
+                publication.require(pr["state"] == desired and not pr["merged"], "Unexpected PR transition")
+            pub["refresh"] = following
+            self.ledger.update(record, publication=pub)
+        publication.require(pr["state"] == "open" and pr["draft"], "Expected the same open draft after refresh")
+        publication.require(pr.get("mergeable") is not False, "Resolve the integration conflict with the owner")
+        publication.progress(api, pr, record, f'Fresh CI pending for {pub["head"]} against {pub["ci_base"]}.')
+        # Keep the existing reservation while GitHub recalculates the test merge.
+        # Never schedule a second close/reopen or review the old integration.
+        if pr["base"]["sha"] != master or pr.get("merge_commit_sha") in (None, pub.get("integration")):
+            publication.require(time.time() - pub["submitted"] < 60 * policy["ci_timeout_minutes"],
+                                "PR integration did not converge after CI refresh")
+            return
+        pub.pop("refresh")
+        self.ledger.update(record, publication=pub)
+
+    def publish_or_review(self, record, api):
+        key, pub, p = str(record["issue"]), record["publication"], record["progress"]
+        candidate = p["candidate"]
+        self.publication_guard(record)
+        api.verify()
+        pr = api.get(f'/pulls/{pub["pr"]}')[0] if "pr" in pub else None
+        if pr and pr["merged"]:
+            publication.verify_pr(pr, self.target, record, pub["head"])
+            publication.require(record["status"] == workflow.READY, "Owner merged before verified readiness")
+            publication.require((pr.get("merged_by") or {}).get("login") == self.target["merge_owner"],
+                                "Confirm the owner merge before releasing this slot")
+            issue = self.github.issue(record["issue"])
+            if issue["state"] == "closed" and issue.get("state_reason") == "completed":
+                self.accept_reviewed(record["issue"], record, self.baseline()[0])
+            else:
+                self.ledger.update(record, reason="Owner merge detected. Waiting for linked issue completion.")
+            return
+
+        policy = self.workflow_config()["publication"]
+        self.check_source(record)
+        if record["status"] == publication.PUBLISHING or publication.interrupted_update(record):
+            digest = workflow.verify_draft(record, self.answers(p))
+            if (record["approved"]["workflow"] == workflow.PUBLISH
+                    and not p["corrections"]["hosted"] and digest != record["approved"]["candidate_sha256"]):
+                raise AttemptError("Draft no longer matches publication authority")
+            if not set(row[2] for row in candidate["changed_files"]) <= set(pub["paths"]):
+                raise AttemptError("Hosted correction changed paths outside publication approval")
+            base, _ = self.baseline()
+            if record["approved"]["workflow"] == workflow.AUTONOMOUS:
+                self.applicable_base(record["approved"], base, record=record)
+                if self.repair_conflict(record, base, api, pr):
+                    return
+            elif git(self.worker, self.canonical, "merge-base", "--is-ancestor", record["base"], base, check=False)[0]:
+                raise AttemptError("Approved base is no longer reachable from master")
+
+            def authorize_ref():
+                self.authorized(record["approved"], record["base"], record)
+                self.check_source(record)
+                self.publication_guard(record)
+
+            publication.publish(self, api, self.target, record, policy, authorize_ref)
+            return
+
+        publication.verify_pr(pr, self.target, record, pub["head"])
+        checked = record["status"] in (workflow.CHECKED, workflow.READY)
+        recovering = not p.get("finished")
+        closed_for_ci = pr["state"] == "closed" and pub.get("refresh") in ("close", "reopen")
+        publication.require((pr["state"] == "open" or closed_for_ci)
+                            and (checked or pr["draft"] or pub.get("refresh") == "draft")
+                            and (recovering or pub["tree"] == candidate["source_tree"]),
+                            "PR closed or source/draft changed")
+        publication.commit(api, pub["head"], pub["tree"], pub.get("parents", [pub["parent"]]))
+        self.authorized_issue(record["approved"])
+        master = api.get(f"/commits/{self.base_branch}")[0]["sha"]
+        supplement = pub.get("supplement")
+        if supplement and record["status"] != workflow.READY:
+            publication.require(pub["ci_base"] == master == pr["base"]["sha"] and "refresh" not in pub,
+                                "Master changed before evidence-only review")
+        if p["pending"]:
+            publication.require(pub["ci_base"] == master == pr["base"]["sha"] and "refresh" not in pub,
+                                "Reconcile pending turn before integration drift")
+        can_refresh = (record["approved"]["workflow"] == workflow.AUTONOMOUS
+                       and record["approved"].get("reopen_for_ci") is True
+                       and (not supplement or record["status"] == workflow.READY))
+        # A lagging fetch must still enter draft reconciliation immediately.
+        if (can_refresh and pr["state"] == "open" and pub.get("refresh") in (None, "draft", "close", "waiting")
+                and master != record["base"]
+                and (pub["ci_base"] != master or pr.get("mergeable") is False)
+                and self.baseline()[0] == master):
+            self.applicable_base(record["approved"], master, pub["ci_base"], record=record)
+            if self.repair_conflict(record, master, api, pr):
+                return
+            if pub["ci_base"] != master and pub.get("refresh") in ("close", "waiting"):
+                pub["refresh"] = "draft"  # A newer tip superseded the unfinished refresh.
+                self.ledger.update(record, publication=pub)
+        if can_refresh and ("refresh" in pub or pub["ci_base"] != master or pr["base"]["sha"] != master):
+            self.refresh_integration(record, api, pr, master, policy)
+            return
+        publication.require(pr["base"]["sha"] == master, "PR does not target current master")
+        report = publication.hosted(api, GitHub(self.target) if getattr(self.github, "token", None) else self.github,
+                                    pr, policy, stale_runs=pub.get("stale_runs", ()),
+                                    refresh=(self, record) if pub.get("refresh_for") == [pub["head"], master] else None,
+                                    previous=pub.get("integration") if pub.get("qualified_base") != master else None)
+        if report:
+            report.update(head_tree=pub["tree"], approved_base=record["base"], issue=record["issue"],
+                          state=pr["state"], auto_merge=pr.get("auto_merge"), target=pr["base"]["ref"])
+            if checked or recovering:
+                # The report hash binds these downloads to this exact set of job and artifact IDs.
+                report["evidence"] = self.hosted_record(record)["evidence"]
+        if checked:
+            last = self.answers(p)[-1]
+            publication.require(report and report["conclusion"] == "success"
+                                and sha(private_read(self.evidence_dir(record) / p["hosted_file"], AUTHORITY_UID))
+                                == p["hosted_sha256"]
+                                and sha(json_bytes(report)) == p["hosted_sha256"] == last["hosted_sha256"]
+                                and last["verdict"] == "MERGE-READY" and last["reviewed_tree"] == pub["tree"],
+                                "Head, master integration, required checks or review evidence changed")
+            if record["status"] == workflow.READY:
+                publication.require(not pr["draft"], "PR returned to draft. Owner review required.")
+                return
+            self.authorized(record["approved"], record["base"], record)
+            self.check_source(record)
+            self.publication_guard(record)
+            publication.draft(api, pr, False)
+            current = api.get(f'/pulls/{pub["pr"]}')[0]
+            publication.verify_pr(current, self.target, record, pub["head"])
+            if can_refresh and current["base"]["sha"] != master:
+                self.refresh_integration(record, api, current, api.get(f"/commits/{self.base_branch}")[0]["sha"], policy)
+                return
+            publication.require(not current["draft"] and current["base"]["sha"] == master
+                                and current.get("merge_commit_sha") and current.get("mergeable") is not False,
+                                "Draft transition changed source or integration")
+            if current["merge_commit_sha"] != report["integration"]:
+                publication.commit(api, current["merge_commit_sha"], report["integration_tree"], [master, pub["head"]])
+            pub.update(qualified_base=master, ci_base=master, integration=report["integration"],
+                       merge_tree=report["integration_tree"], ready_sha256=p["hosted_sha256"])
+            publication.progress(api, current, record, f'CI and independent premerge review passed for {pub["head"]} '
+                                 f'against {master}. Awaiting owner merge. [CI]({report["run_url"]})')
+            packet = dict(publication=pub, progress=p, approved=record["approved"],
+                          authorization_revision=record["authorization_revision"])
+            if "premerge_configuration" in record:
+                packet["premerge_configuration"] = record["premerge_configuration"]
+            atomic(self.evidence_dir(record) / "review.json", json_bytes(packet))
+            self.ledger.update(record, status=workflow.READY, publication=pub, reason=None)
+            return
+        if supplement and not recovering:
+            previous = self.premerge_checkpoint(record)
+            retained = previous["evidence"]
+            publication.require(report and report["conclusion"] == "success" and p["hosted_sha256"] == supplement
+                                and sha(json_bytes(dict(report, evidence=retained))) == supplement
+                                and pr["merge_commit_sha"] == retained.get("equivalent_merge_at_review", report["integration"]),
+                                "Source, integration, checks or review state changed since the pending review")
+        if report is None:
+            publication.require(time.time() - pub["submitted"] < 60 * policy["ci_timeout_minutes"],
+                                "CI not complete for this head and master. Inspect required checks.")
+            return
+        passed = report["conclusion"] == "success"
+        message = "Independent premerge review" if passed else "Investigating failed checks"
+        publication.progress(api, pr, record, f'{message} for {pub["head"]}. [CI]({report["run_url"]})')
+        issue, dependencies = self.authorized(record["approved"], record["base"], record)
+        evidence = self.evidence_dir(record)
+        if recovering:
+            publication.require((not p["pending"] or record.get("inference"))
+                                and p["hosted_sha256"] == sha(json_bytes(report))
+                                and private_read(evidence / p["hosted_file"], AUTHORITY_UID) == json_bytes(report),
+                                "Cannot resume against changed hosted evidence")
+        else:
+            prefix = f'hosted-{len(p["turns"])+1}'
+            name = prefix + ".json"
+            def save(filename, data):
+                path = evidence / f"{prefix}-{filename}"
+                atomic(path, data)
+                return path.name
+            if supplement:
+                report["evidence"] = dict(retained, supplements=supplement, files=dict(retained["files"]))
+            else:
+                previous = None
+                if "recheck" in pub and pub["recheck"] == p["hosted_sha256"]:
+                    previous = self.premerge_checkpoint(record)
+                    publication.require(passed, "Fresh successful qualification required before premerge retry")
+                    if previous["conclusion"] == "failure" or previous.get("evidence", {}).get("files"):
+                        publication.require(report["run"] != previous["run"] or report["attempt"] > previous["attempt"],
+                                            "No new qualification attempt to review")
+                report["evidence"] = publication.review_evidence(api, report, save, previous)
+            if report["integration"] != pr["merge_commit_sha"]:
+                report["evidence"]["equivalent_merge_at_review"] = pr["merge_commit_sha"]
+            if passed or report["approved_base"] != report["base"]:
+                publication.integration_evidence(self, api, report, pr["merge_commit_sha"], candidate, save)
+            atomic(evidence / name, json_bytes(report))
+            p.update(stage="premerge", role="reviewer", finished=False, hosted_sha256=sha(json_bytes(report)),
+                     hosted_passed=passed, hosted_file=name)
+        pub["ci_run"] = report["run"]
+        self.ledger.update(record, progress=p, publication=pub, status="running", phase_started=time.time())
+        self.run_workflow(record, issue, dependencies, evidence, True, report)
+        with self.ledger.transaction() as state:
+            latest = state["attempts"][key][-1]
+        if latest["status"] in (workflow.CHECKED, publication.PUBLISHING):
+            self.publish_or_review(latest, api)
+        elif latest["status"] != "plan-approved":
+            publication.progress(api, pr, latest, f'Blocked. {latest["reason"]} Inspect HS5 attempt {latest["id"]} '
+                                 f'and [the qualification run]({report["run_url"]}).')
+
+    def reconcile_draft(self, record, api):
+        pub = record["publication"]
+        pr = api.get(f'/pulls/{pub["pr"]}')[0]
+        publication.require(pr["number"] == pub["pr"] and pr["node_id"] == pub["node"],
+                            "Cannot withdraw readiness from a different PR")
+        if pr["state"] == "open":
+            publication.draft(api, pr, True)
+            publication.progress(api, pr, record, "Blocked. Verify the approved head, master and CI "
+                                 f'for #{record["issue"]}. Inspect hs5 status, attempt {record["id"]}.')
+        self.ledger.update(record, draft_pending=False)
+
+    def poll_publication(self, record):
+        if record.get("draft_pending"):
+            # Retry only withdrawal. A blocked review must never become ready again here.
+            self.reconcile_draft(record, self.publisher())
+            return
+        api = None
+        try:
+            api = self.publisher()
+            self.publish_or_review(record, api)
+        except (AttemptError, OSError, KeyError, TypeError, ValueError) as error:
+            if not isinstance(error, AttemptError):
+                error = AttemptError(f"Publication evidence error ({type(error).__name__})")
+            with self.ledger.transaction() as state:
+                latest = state["attempts"][str(record["issue"])][-1]
+            # A temporary outage leaves the last checkpoint pollable after backoff.
+            if error.retry_at and (publication.interrupted_update(latest) or latest["status"] in (
+                    publication.CI, publication.PUBLISHING, workflow.CHECKED, workflow.READY)):
+                raise error
+            # An unconfirmed publication target has never earned readiness.
+            # Do not mutate a draft that failed the identity check.
+            pub = latest["publication"]
+            self.record_error(latest, error, draft_pending="pr" in pub and "target" not in pub)
+            if api and latest.get("draft_pending"):
+                self.reconcile_draft(latest, api)
+            if error.systemic:
+                raise error
+
     def accept_reviewed(self, number, record, base):
         for event in self.github.pages(f"/issues/{number}/timeline"):
-            pull = pull_number(event)
+            pull = self.linked_pull(number, event)
             if pull is None:
                 continue
             merged = self.merged_pr(pull)
             if merged is None:
                 continue
             merge, head = merged
-            if git(self.worker, self.canonical, "merge-base", "--is-ancestor", merge, base,
-                   check=False)[0] or self.commit_tree(head) != record["source"]["source_tree"]:
+            if git(self.worker, self.canonical, "merge-base", "--is-ancestor", merge, base, check=False)[0]:
                 continue
-            self.ledger.finish_review(record, status="accepted", accepted_pr=pull, integration_commit=merge)
+            if "publication" in record:
+                pub = record["publication"]
+                if pull != pub["pr"]:
+                    continue
+                publication.require(head == pub["head"] and self.commit_tree(head) == pub["tree"]
+                                    and self.commit_tree(merge) == pub["merge_tree"],
+                                    "Owner merge differs from qualified head or tested integration")
+            elif self.commit_tree(head) != record["source"]["source_tree"]:
+                continue
+            self.ledger.finish_review(record, expected=record["status"], status="accepted",
+                                      accepted_pr=pull, integration_commit=merge)
             return
 
     def dispose_review(self, number, reason, pull):
@@ -943,17 +3400,17 @@ class Host:
             self.github.verify()
             issue = self.github.issue(number)
             if (issue.get("state") != "closed" or issue.get("state_reason") != "completed"
-                    or not any(pull_number(event) == pull for event in
+                    or not any(self.linked_pull(number, event) == pull for event in
                                self.github.pages(f"/issues/{number}/timeline"))):
                 raise AttemptError("Superseding PR must be linked to the completed issue")
             merged = self.merged_pr(pull)
             if merged is None:
-                raise AttemptError("Superseding PR must be merged into Borrowser master")
+                raise AttemptError("Superseding PR must be merged into the default branch")
             merge, head = merged
-            master, _ = self.github.get("/commits/master")
+            master, _ = self.github.get(f"/commits/{self.base_branch}")
             tip = master.get("sha") or ""
             if not OID.fullmatch(tip):
-                raise AttemptError("Invalid Borrowser master identity", systemic=True)
+                raise AttemptError("Invalid default branch identity", systemic=True)
             comparison, _ = self.github.get(f"/compare/{merge}...{tip}?per_page=1")
             if (comparison.get("status") not in ("ahead", "identical")
                     or (comparison.get("merge_base_commit") or {}).get("sha") != merge):
@@ -968,6 +3425,27 @@ class Host:
         if not self.ledger.finish_review(record, status=status, review_disposition=disposition):
             raise AttemptError("Candidate review state changed during disposition")
 
+    def issue_notice(self, record):
+        """Only fixed status text leaves the ledger. PR updates take over after publication."""
+        if (record["approved"].get("workflow") != workflow.AUTONOMOUS
+                or not getattr(self.github, "token", None) or record.get("publication", {}).get("pr")):
+            return
+        issue = record["issue"]
+        if record["status"] == "creating":
+            message = f'WorkflowV2 started at {record["base"]}. Independent review precedes draft publication.'
+        elif record["status"] in RETRIABLE:
+            message = (f'WorkflowV2 needs attention during {record["progress"]["stage"]}. '
+                       f'Owner, check `holy inspect {issue}` for the decision and retained evidence.')
+        else:
+            return
+        try:
+            self.publication_guard(record)
+            self.authorized_issue(record["approved"])
+            self.github.request("POST", f"/issues/{issue}/comments",
+                                {"body": f"{publication.marker(record)} {message}"})
+        except AttemptError as error:
+            self.ledger.update(record, notice_error=str(error))
+
     def poll(self):
         with self.ledger.transaction() as state:
             if (state["paused"] or state["manual"] or state["hold"]
@@ -976,7 +3454,14 @@ class Host:
             histories = state["attempts"]
             approvals = state["approvals"]
         self.health()
-        pending = [history[-1] for history in histories.values() if history[-1]["status"] == "review-ready"]
+        if self.scope and any(a.get("workflow") == workflow.AUTONOMOUS and
+                              (not histories.get(k) or histories[k][-1]["status"] != "accepted")
+                              for k, a in approvals.items()):
+            # Use coordinator quota for concurrent GitHub reads. Checks remain public.
+            if not getattr(self.github, "token", None):
+                self.github = self.publisher()
+        pending = [history[-1] for history in histories.values()
+                   if not self.slot and history[-1]["status"] == "review-ready"]
         ready_to_check = []
         for candidate in pending:
             issue = self.github.issue(candidate["issue"])
@@ -985,49 +3470,116 @@ class Host:
         baseline = self.baseline() if ready_to_check else None
         for candidate in ready_to_check:
             self.accept_reviewed(candidate["issue"], candidate, baseline[0])
-        if sum(candidate["status"] == "review-ready" for candidate in pending) >= self.config["backlog"]:
-            return
+        for history in histories.values():
+            record = history[-1]
+            if record.get("slot", 0) != self.slot:
+                continue
+            if record["status"] == publication.CI and record.get("retry_at", 0) > time.time() and not record.get("draft_pending"):
+                continue
+            if record.get("draft_pending") or publication.interrupted_update(record) or record["status"] in (
+                    publication.PUBLISHING, publication.CI, workflow.CHECKED, workflow.READY):
+                self.poll_publication(record)
+                self.health()
+            elif (record["status"] == "plan-approved" and record["approved"].get("scope_from_plan")
+                  and approvals.get(str(record["issue"])) == record["approved"]):
+                self.run_attempt(record, False, None)
+                self.issue_notice(record)
+                # A parked plan may depend on work still queued for this worker.
+                if record["status"] != "plan-approved":
+                    return
+        with self.ledger.transaction() as state:
+            histories, approvals = state["attempts"], state["approvals"]
+        # A read-only plan never adds a candidate to the implementation backlog.
+        full = sum(occupies(h[-1]) for h in histories.values()) >= self.config["backlog"]
 
         def selectable(key):
-            latest = histories.get(key)
-            return not latest or (latest[-1].get("retry_requested") and latest[-1]["status"] in RETRIABLE)
+            latest = grant_attempt(histories.get(key), approvals[key])
+            if self.slot and approvals[key].get("workflow") != workflow.AUTONOMOUS:
+                return False
+            if latest and latest.get("slot", 0) != self.slot:
+                return False
+            if approvals[key].get("workflow") == workflow.PUBLISH:
+                return False
+            continuing = approvals[key].get("workflow") == workflow.CONTINUE
+            if not latest:
+                return not continuing
+            return ((latest["status"] == "answered" and latest.get("retry_at", 0) <= time.time())
+                    or (continuing and latest["status"] == "plan-approved") or
+                    (latest.get("retry_requested") and latest["status"] in RETRIABLE))
 
-        available = {int(key) for key in approvals if selectable(key)}
+        available = {int(key) for key in approvals if selectable(key)
+                     and (not full or approvals[key].get("workflow") == workflow.MODE
+                          or approvals[key].get("scope_from_plan")
+                          or (histories.get(key) and (histories[key][-1].get("retry_requested")
+                                                      or histories[key][-1]["status"] == "answered")))}
         if not available:
             return
         picks = sorted({item["number"] for item in self.github.pages(
             f"/issues?state=open&labels={LABEL}") if "pull_request" not in item} & available)
-        queue = {str(number): "discovered" for number in picks}
+        queue = {str(n): "discovered" if n in picks else "Waiting for open issue and ready label"
+                 for n in available}
         if not picks:
             with self.ledger.transaction(write=True) as state:
-                state["queue"] = queue
+                state["queue"].update(queue)
             return
         base, tree = baseline or self.baseline()
         for number in picks:
             key = str(number)
-            previous = (histories.get(key) or [None])[-1]
-            retry = bool(previous and previous.get("retry_requested") and previous["status"] in RETRIABLE)
-            if previous and not retry:
-                queue[key] = previous["status"]
-                continue
+            previous = grant_attempt(histories.get(key), approvals[key])
+            answered = bool(previous and previous["status"] == "answered")
+            retry = answered or bool(previous and previous.get("retry_requested") and previous["status"] in RETRIABLE)
             approved = approvals[key]
+            retrying_writer = retry and approved.get("scope_from_plan") and occupies(previous)
+            scope = workflow.scope(previous) if retrying_writer else None
+            wait = admission_wait(histories, approved, self.slot, self.config["backlog"], scope)
+            if wait:
+                queue[key] = wait
+                continue
+            automatic = approved.get("workflow") == workflow.AUTONOMOUS
+            continuing = approved.get("workflow") == workflow.CONTINUE
+            start_plan = continuing and not retry
             if retry and previous["approved"] != approved:
                 queue[key] = "Retry requires the original approved revision and qualification plan"
                 continue
-            issue_base, issue_tree = (previous["base"], previous["base_tree"]) if retry else (base, tree)
-            if retry and git(self.worker, self.canonical, "merge-base", "--is-ancestor", issue_base,
-                             base, check=False)[0]:
-                queue[key] = "Retained base is no longer reachable from Borrowser master"
+            issue_base, issue_tree = (previous["base"], previous["base_tree"]) if previous else (base, tree)
+            if previous and not automatic and git(self.worker, self.canonical, "merge-base", "--is-ancestor",
+                                                   issue_base, base, check=False)[0]:
+                queue[key] = "Retained base is no longer reachable from the default branch"
                 continue
+            planning = approved.get("workflow") == workflow.MODE
             try:
-                authorization = self.authorized(approved, issue_base, previous if retry else None)
+                if continuing:
+                    plan = next((h for h in histories[key] if h["id"] == approved["plan_attempt"]), None)
+                    if not plan or self.git(self.canonical, "rev-parse", f"{issue_base}^{{tree}}") != issue_tree:
+                        raise AttemptError("Missing approved plan or base tree")
+                    workflow.verify_plan(plan, approved, self.answers(plan["progress"]))
+                if automatic:
+                    issue_base, issue_tree = self.applicable_base(approved, base, record=previous)
+                    if previous and (issue_base, issue_tree) != (previous["base"], previous["base_tree"]):
+                        raise AttemptError("Retained attempt differs from the approved base")
+                if planning or continuing or automatic:
+                    config = self.workflow_config()
+                    if config["revision"] != (workflow.binding(previous) if retry else approved["configuration"]):
+                        raise AttemptError("WorkflowV2 configuration changed. Review before admission.")
+                read_only = planning or (approved.get("scope_from_plan") and not retrying_writer)
+                authorization = self.authorized(approved, issue_base, previous if retry and not read_only else None)
                 duration = (previous["implementation_left"] + previous["qualification_left"] if retry
                             else self.config["implementation_seconds"] + self.config["qualification_seconds"])
                 # Only reserve monitoring that can fall in the current one-hour quota window.
                 interval = max(60, self.config["poll_seconds"])
                 window = self.github.reset - time.time()
                 active_checks = 1 + int(min(duration, window if window > 0 else 3600) // interval)
-                self.github.reserve(12 + 6 * len(approved["prerequisites"]) + active_checks)
+                checks = 12 + 6 * len(authorization[1])
+                if planning:
+                    # Three full checks (intake, plan, final) plus issue reads for other turns.
+                    checks = 3 * (4 + 3 * len(approved["prerequisites"])) + 2 + 2 * sum(
+                        config["corrections"][stage] for stage in ("intake", "plan"))
+                if continuing:
+                    # Initial and final authorization, remaining turns and pre-qualification reads.
+                    limits = config["corrections"]
+                    checks = (12 + 6 * len(approved["prerequisites"]) +
+                              3 * limits["implementation"] + 5 * limits["architecture"])
+                self.github.reserve(checks + active_checks)
             except AttemptError as error:
                 if error.systemic:
                     raise
@@ -1036,42 +3588,84 @@ class Host:
             queue[key] = "eligible"
             self.health()
             with self.ledger.transaction(write=True) as state:
-                state["queue"] = queue
+                state["queue"].update(queue)
                 if (state["paused"] or state["manual"] or state["hold"]
+                        or state.get("backoff_until", 0) > time.time()
                         or state["approvals"].get(key) != approved or STOP):
                     return
-                if any(history[-1]["status"] in ACTIVE for history in state["attempts"].values()):
+                if any(h[-1]["status"] in ACTIVE and h[-1].get("slot", 0) == self.slot
+                       for h in state["attempts"].values()):
                     raise AttemptError("Unreconciled execution record", systemic=True)
+                wait = admission_wait(state["attempts"], approved, self.slot, self.config["backlog"], scope)
+                if wait:
+                    queue[key] = wait
+                    continue
                 history = state["attempts"].setdefault(key, [])
-                if history and (not retry or not history[-1].pop("retry_requested", False)):
+                if history != histories.get(key, []):
+                    continue
+                if retry and not answered and not history[-1].pop("retry_requested", False):
                     return
-                attempt_id = f"{number}-{len(history)+1}-{secrets.token_hex(4)}"
                 branch = previous["branch"] if retry else f"feat/{number}-{approved['slug']}"
                 workspace = previous["workspace"] if retry else str(self.workspace / f"issue-{number}")
+                if start_plan and (branch != previous["branch"] or workspace != previous["workspace"]):
+                    queue[key] = "Planned branch or workspace changed"
+                    return
                 if not retry and os.path.lexists(workspace):
                     state["queue"][key] = "Unregistered issue workspace exists"
                     return
-                record = {
-                    "issue": number, "id": attempt_id, "number": len(history)+1, "status": "creating",
+                record = history[-1] if answered else {
+                    "issue": number, "id": f"{number}-{len(history)+1}-{secrets.token_hex(4)}",
+                    "number": len(history)+1, "status": "creating",
+                    "slot": self.slot,
                     "base": issue_base, "base_tree": issue_tree, "approved": approved, "branch": branch,
-                    "workspace": workspace, "thread": previous["thread"] if retry else None,
+                    "workspace": workspace, "thread": previous["thread"] if previous else None,
                     "started": time.time(), "qualification": [],
                     "implementation_left": previous["implementation_left"] if retry else self.config["implementation_seconds"],
                     "qualification_left": previous["qualification_left"] if retry else self.config["qualification_seconds"],
                 }
-                history.append(record)
-            self.run_attempt(record, retry, authorization)
+                if answered:
+                    # Append to the original protected evidence and resume both native conversations.
+                    record.update(status="creating", reason=None, retry_at=0)
+                    record.pop("ended", None)
+                elif planning or continuing or automatic:
+                    progress = deepcopy(previous["progress"]) if previous else workflow.initial()
+                    if start_plan:
+                        progress.update(stage="implementation", role="implementation", finished=False)
+                        progress["corrections"].update(implementation=0, architecture=0)
+                    if continuing:
+                        record["plan_approval"] = plan["approved"]
+                    record.update(progress=progress, reviewer_thread=previous["reviewer_thread"] if previous else None,
+                                  authorization_revision=sha(json_bytes(approved)))
+                    if retrying_writer:
+                        record["dependencies"] = previous["dependencies"]
+                if not answered:
+                    history.append(record)
+            if not answered:
+                self.issue_notice(record)
+            try:
+                self.run_attempt(record, retry, authorization)
+            finally:
+                if automatic:
+                    with self.ledger.transaction() as state:
+                        latest = state["attempts"][key][-1]
+                    self.issue_notice(latest)
             return
         with self.ledger.transaction(write=True) as state:
-            state["queue"] = queue
+            state["queue"].update(queue)
 
     def recover(self):
         if self.members() or self.other_work():
             raise AttemptError("Previous workload remains in the supervised cgroup", systemic=True)
         with self.ledger.transaction() as state:
             records = [history[-1] for history in state["attempts"].values()
-                       if history[-1]["status"] in ACTIVE]
+                       if history[-1]["status"] in ACTIVE and history[-1].get("slot", 0) == self.slot]
         for record in records:
+            if "progress" in record:
+                reason = ("Uncertain WorkflowV2 turn. Inspect the saved response and session before intervention."
+                          if record["progress"]["pending"] else
+                          "Interrupted between WorkflowV2 turns. Retry resumes the saved checkpoint.")
+                self.record_error(record, AttemptError(reason, "interrupted"), recovering=True)
+                continue
             reason = "Service interrupted. Inspect retained workspace and exact thread before retry."
             try:
                 self.verify_workspace(record)
@@ -1090,16 +3684,37 @@ class Host:
                 reason += " Workspace, GitHub or Codex reconciliation needs operator attention."
             self.record_error(record, AttemptError(reason, "interrupted"))
 
+    def check_clippy_environment(self):
+        # Check executable lookup before spending a correction turn. --version
+        # on cargo-clippy alone returns before it tries to find clippy-driver.
+        cwd = QUALIFICATION / "work"
+        sandbox = self.qualification_sandbox(cwd)
+        _, output = self.worker.run([*sandbox, "/usr/bin/readlink", "/proc/self/exe"], cwd)
+        if output.splitlines()[-1:] != [b"/usr/bin/readlink"]:
+            raise AttemptError("Qualification sandbox cannot resolve /proc/self/exe")
+        self.worker.run([*sandbox, RUST / "clippy-driver", "--version"], cwd)
+        print("Qualification sandbox resolved /proc/self/exe and started clippy-driver", flush=True)
+
     def run(self):
         self.scope = self.in_slice()
-        if self.scope.name != UNIT or self.members():
+        if self.scope.name not in (UNIT, PEER) or self.members():
             raise AttemptError("Dispatcher is not the sole process in its systemd unit", systemic=True)
-        with execution_lock():
+        self.slot = int(self.scope.name == PEER)
+        with execution_lock(shared=True):
             self.launchers()
+            if WORKFLOW.is_dir() and self.slot >= self.workflow_config()["execution"]["workflows"]:
+                return
             with self.ledger.transaction() as state:
                 manual = state["manual"]
             if not manual:
                 self.recover()
+                for history in state["attempts"].values():
+                    record = history[-1]
+                    if (record.get("slot", 0) == self.slot and record["status"] in ("awaiting", "answered")
+                            and state["approvals"].get(str(record["issue"])) == record["approved"]
+                            and record.get("progress", {}).get("continuation") and "candidate" in record["progress"]
+                            and any(cmd[:2] == ["cargo", "clippy"] for cmd in workflow.scope(record)["commands"])):
+                        self.check_clippy_environment()
             while not STOP:
                 delay = self.config["poll_seconds"]
                 try:
@@ -1121,29 +3736,61 @@ class Host:
                     time.sleep(min(1, max(0, end - time.monotonic())))
 
 
-def pull_number(event):
-    linked = (event.get("source") or {}).get("issue") or {}
-    url = (linked.get("pull_request") or {}).get("url", "")
-    match = re.fullmatch(rf"https://api.github.com/repos/{REPO}/pulls/(\d+)", url)
-    return int(match[1]) if match else None
-
-
 def show(host, args):
+    if args.action == "question":
+        with host.ledger.transaction() as state:
+            question = host.owner_question(state, args.issue)
+        print(json_bytes(question).decode(), end="")
+        return
+    if args.action == "configuration":
+        with host.ledger.transaction() as state:
+            info = {"activated": state.get("configurations", {})}
+        if WORKFLOW.is_dir():
+            active = host.workflow_config()
+            info.update({k: active[k] for k in ("revision", "source", "files", "programs")})
+            info["config"] = (WORKFLOW / "config.toml").read_text()
+        print(json_bytes(info).decode(), end="")
+        return
     if args.action == "revision":
         issue = host.github.issue(args.issue)
-        print(json_bytes({"issue": args.issue, "revision": revision(issue),
-                          "title": issue["title"], "body": issue.get("body") or ""}).decode(), end="")
+        info = {"issue": args.issue, "revision": revision(issue),
+                "eligible": issue["state"] == "open" and LABEL in {label["name"] for label in issue["labels"]},
+                "title": issue["title"], "body": issue.get("body") or ""}
+        with host.ledger.transaction() as state:
+            key = str(args.issue)
+            history = state["attempts"].get(key)
+            if history and history[-1]["status"] == "rejected":
+                info.update(fresh_after(history, state["approvals"].get(key),
+                                        state.get("fresh_clarifications"), info["revision"]))
+        if WORKFLOW.is_dir():
+            config = host.workflow_config()
+            info.update(configuration=config["revision"], source=config["source"],
+                        hosted_corrections=config["corrections"]["hosted"],
+                        implementation_seconds=host.config["implementation_seconds"],
+                        qualification_seconds=host.config["qualification_seconds"],
+                        base=host.github.get(f"/commits/{host.base_branch}")[0]["sha"])
+        print(json_bytes(info).decode(), end="")
         return
     with host.ledger.transaction() as state:
         if args.action == "status":
-            data = json_bytes(state)
+            used = sum(occupies(h[-1]) for h in state["attempts"].values() if h)
+            data = json_bytes(dict(state, backlog={"used": used, "limit": host.config["backlog"]}))
         else:
             record = state["attempts"][str(args.issue)][args.attempt-1]
             review_files = {"review.json", "candidate.patch", "staged.patch", "unstaged.patch"}
             if (args.action == "packet" or args.file in review_files) and record["status"] not in REVIEW_PACKET_STATES:
                 raise AttemptError("This attempt is not review-ready")
-            if args.file not in review_files | {"requirements.json", "instructions.txt"} and not re.fullmatch(
-                    r"qualification-[1-9]\d*[.]log", args.file):
+            if re.fullmatch(r"hosted-[1-9]\d*-(master[.]patch|job-\d+[.]log|ag2-\d+-[a-z0-9.-]+)", args.file or ""):
+                manifest = args.file.split("-", 2)[1]
+                report = private_read(host.evidence_dir(record) / f"hosted-{manifest}.json", AUTHORITY_UID)
+                if args.file not in json.loads(report)["evidence"]["files"]:
+                    raise AttemptError("Unknown hosted evidence file")
+            elif args.file not in review_files | {"requirements.json", "instructions.txt"} and not re.fullmatch(
+                    r"(workflow|hosted|review)-[1-9]\d*[.]json", args.file) and not re.fullmatch(
+                    r"(?:baseline|comparison)-[1-9]\d*[.]json|(?:qualification|baseline)-([1-9]\d*-)?[1-9]\d*[.]log|"
+                    r"baseline-[1-9]\d*-retry-[1-9]\d*[.]log",
+                    args.file) and not re.fullmatch(
+                    r"candidate-[1-9]\d*[.](json|patch)|(?:integration-[1-9]\d*|candidate-[1-9]\d*-integration)[.]patch", args.file):
                 raise AttemptError("Unknown evidence file")
     if args.action != "status":
         data = private_read(host.evidence_dir(record) / args.file, AUTHORITY_UID)
@@ -1153,6 +3800,14 @@ def show(host, args):
 def control(host, args):
     host.in_slice()
     action = args.action
+    if action == "answer":
+        return host.answer(args.issue, json.load(sys.stdin))
+    if action == "health":
+        print(json.dumps(host.diagnostics()))
+        return
+    if action == "activate":
+        print(host.activate(json.load(sys.stdin)))
+        return
     if action == "initialize":
         host.ledger.initialize()
         return
@@ -1169,19 +3824,63 @@ def update_controls(host, args):
     action = args.action
     expected = None
     approved = None
+    publication_record = None
     if action == "approve":
         raw = sys.stdin.buffer.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
             raise AttemptError("Approval record exceeds input limit")
         approved = approval(json.loads(raw))
+        if approved.get("workflow") and approved["configuration"] != host.workflow_config()["revision"]:
+            raise AttemptError("Approval differs from installed WorkflowV2 configuration")
         with host.ledger.transaction() as state:
             expected = (state["generation"], state["approvals"].get(str(approved["issue"])))
+            history = state["attempts"].get(str(approved["issue"]))
+        if approved.get("workflow") == workflow.AUTONOMOUS:
+            prior = fresh_after(history, expected[1], state.get("fresh_clarifications"),
+                                approved["revision"]) if history else {}
+            if {k: approved[k] for k in ("fresh_after", "clarification_sha256") if k in approved} != prior:
+                raise AttemptError("Approval does not match the latest discontinued attempt")
+            if approved["hosted_corrections"] > host.workflow_config()["corrections"]["hosted"]:
+                raise AttemptError("Autonomous approval exceeds the hosted budget")
+            if host.github.get(f"/commits/{host.base_branch}")[0]["sha"] != approved["base"]:
+                raise AttemptError("Review current master before granting autonomous execution")
+        elif history and history[-1]["approved"].get("workflow") == workflow.AUTONOMOUS:
+            raise AttemptError("Use the existing autonomous attempt. Do not overwrite its authority.")
+        if approved.get("workflow") == workflow.PUBLISH:
+            if not history or expected[1] != history[-1]["approved"]:
+                raise AttemptError("No current draft authority to continue")
+            draft = history[-1]
+            approved = host.publication_approval(draft, approved)
+            index = len(history) + 1
+            progress = deepcopy(draft["progress"])
+            progress["corrections"]["hosted"] = 0
+            publication_record = dict(draft, id=f'{draft["issue"]}-{index}-{secrets.token_hex(4)}',
+                                      number=index, started=time.time(), status=publication.PUBLISHING,
+                                      approved=approved, authorization_revision=sha(json_bytes(approved)),
+                                      progress=progress, publication={"paths": [
+                                          row[2] for row in progress["candidate"]["changed_files"]]})
+            publication_record.pop("ended", None)
+        if approved.get("workflow") == workflow.CONTINUE:
+            if not history:
+                raise AttemptError("No plan-approved attempt to continue")
+            plan = next((h for h in history if h["id"] == approved["plan_attempt"]), None)
+            if not plan or (plan != history[-1] and history[-1]["approved"] != approved):
+                raise AttemptError("Continuation requires the original plan-approved attempt")
+            if plan.get("status") != "plan-approved":
+                raise AttemptError("An independently approved plan is required")
+            workflow.verify_plan(plan, approved, host.answers(plan["progress"]))
         issue = host.github.issue(approved["issue"])
-        if revision(issue) != approved["revision"] or issue["state"] != "open":
+        if approved.get("scope_from_plan") and approved["slug"] != workflow.branch_slug(issue["title"]):
+            raise AttemptError("Autonomous branch must match the issue title")
+        if (revision(issue) != approved["revision"] or issue["state"] != "open"
+                or (approved.get("workflow") == workflow.AUTONOMOUS
+                    and LABEL not in {label["name"] for label in issue["labels"]})):
             raise AttemptError("Approval revision differs from the open issue")
     elif action == "manual-begin":
         with host.ledger.transaction() as state:
             history = state["attempts"].get(str(args.issue)) or []
+            if history and "progress" in history[-1]:
+                raise AttemptError("WorkflowV2 approval cannot authorize manual implementation")
             if state["manual"] or not history or history[-1]["status"] not in RETRIABLE or not history[-1]["thread"]:
                 raise AttemptError("No retained thread is available for manual continuation")
             expected = history[-1]
@@ -1211,6 +3910,11 @@ def update_controls(host, args):
             key = str(approved["issue"])
             if (state["generation"], state["approvals"].get(key)) != expected:
                 raise AttemptError("Approval changed during verification. Read current state before retrying.")
+            if publication_record:
+                host.evidence_dir(publication_record, create=True)
+                state["attempts"][key].append(publication_record)
+            if "fresh_after" in approved:
+                state["queue"].pop(key, None)
             state["approvals"][key] = approved
         elif action == "withdraw":
             state["approvals"].pop(str(args.issue), None)
@@ -1239,8 +3943,64 @@ def update_controls(host, args):
                     raise AttemptError("Attempt is not running")
                 record["cancel"] = True
             elif action == "retry":
-                if (record["status"] not in RETRIABLE or not record["thread"]
-                        or len(history) > host.config["retries"] or record["implementation_left"] <= 0
+                progress = record.get("progress")
+                resolved = getattr(args, "resolved_turn", None)
+                if resolved:
+                    host.workflow_record(state, record)
+                    entry = (record.get("inference") or [{}])[-1]
+                    publication.require(record["status"] == "blocked" and not state["manual"]
+                                        and progress and progress["pending"] and not progress["finished"]
+                                        and entry.get("turn") == resolved and entry.get("classification") == "policy"
+                                        and entry["outcome"] in ("failed", "submitted") and not entry["writable"]
+                                        and not entry.get("resolved") and entry["retry"] < host.retry_limit(record)
+                                        and host.matches_turn(record, entry)
+                                        and workflow.binding(record) == host.workflow_config()["revision"]
+                                        and min(record["implementation_left"], record["qualification_left"]) > 0,
+                                        "No matching unresolved read-only denial within this grant")
+                    entry["resolved"] = time.time()
+                    record.update(status=publication.CI if progress["stage"] == "premerge" else "answered",
+                                  reason="Recheck resolved native restriction", retry_at=0)
+                    return
+                if "publication" in record:
+                    if record["status"] == "blocked" and not record.get("resume_status"):
+                        # Reinspect new evidence once. Leave the owner-merge refresh budget intact.
+                        pub = record["publication"]
+                        publication.require("recheck" not in pub and "supplement" not in pub and host.retry_limit(record) > 0
+                                            and state["approvals"].get(str(args.issue)) == record["approved"]
+                                            and not state["manual"] and record["implementation_left"] > 0
+                                            and record["qualification_left"] > 0,
+                                            "Premerge retry unavailable or exhausted")
+                        host.premerge_checkpoint(record)
+                        pub.update(recheck=progress["hosted_sha256"], submitted=time.time())
+                        record.update(status=publication.CI, reason=None)
+                        return
+                    # The other owner merge can invalidate a previously ready PR.
+                    # Only restart CI inspection on the same draft, never restore its old readiness.
+                    refresh = (record["approved"]["workflow"] == workflow.AUTONOMOUS
+                               and record["status"] == "blocked" and record.get("resume_status") == workflow.READY
+                               and progress["finished"] and record["publication"].get("ready_sha256") == progress["hosted_sha256"])
+                    if (record.get("draft_pending")
+                            or progress["pending"]
+                            or record.get("publication_retries", 0) >= host.retry_limit(record)
+                            or state["approvals"].get(str(args.issue)) != record["approved"] or state["manual"]
+                            or (not refresh and (record["status"] not in ("interrupted", "awaiting")
+                                or record.get("resume_status") not in (publication.PUBLISHING, publication.CI,
+                                                                      workflow.CHECKED)))
+                            or record["implementation_left"] <= 0 or record["qualification_left"] <= 0):
+                        raise AttemptError("Cannot replay an uncertain or concluded publication turn")
+                    if refresh:
+                        record["resume_status"] = publication.CI
+                        record["publication"]["submitted"] = time.time()
+                        record["publication"].pop("ready_sha256")
+                    # Preserve the publication identity, deterministic Git inputs and existing PR.
+                    record.update(status=record.pop("resume_status"), reason=None,
+                                  publication_retries=record.get("publication_retries", 0) + 1)
+                    return
+                if progress and (progress["pending"] or progress.get("finished")):
+                    raise AttemptError("Cannot replay an uncertain or concluded WorkflowV2 turn. Inspect evidence.")
+                if (record["status"] not in RETRIABLE or (not progress and not record["thread"])
+                        or sum(h["approved"] == record["approved"] for h in history) > host.retry_limit(record)
+                        or record["implementation_left"] <= 0
                         or record["qualification_left"] <= 0 or state["manual"]):
                     raise AttemptError("This attempt is not eligible for a bounded retry")
                 record["retry_requested"] = True
@@ -1253,11 +4013,13 @@ def main():
     parser.add_argument("action", choices=[
         "run", "initialize", "revision", "status", "approve", "withdraw", "pause", "resume",
         "cancel", "retry", "packet", "evidence", "dispose", "manual-begin", "manual-end", "reconcile",
+        "configuration", "activate", "health", "question", "answer",
     ])
     parser.add_argument("issue", type=int, nargs="?")
     parser.add_argument("attempt", type=int, nargs="?", default=1)
     parser.add_argument("file", nargs="?", default="review.json")
     parser.add_argument("--reason")
+    parser.add_argument("--resolved-turn", type=str)
     parser.add_argument("--merged-pr", type=int)
     if len(sys.argv) > 1 and sys.argv[1] == "snapshot":
         if os.getuid() == 0:
@@ -1269,9 +4031,12 @@ def main():
             sys.exit(f"Source snapshot failure ({type(error).__name__})")
         return
     args = parser.parse_args()
+    if args.resolved_turn is not None and (args.action != "retry" or not THREAD_ID.fullmatch(args.resolved_turn)):
+        parser.error("Specify the exact resolved turn with retry")
     if os.getuid() != 0:
         parser.error("Use the pinned administrator SSH login")
-    if args.action in ("revision", "withdraw", "cancel", "retry", "packet", "evidence", "dispose", "manual-begin"):
+    if args.action in ("revision", "withdraw", "cancel", "retry", "packet", "evidence", "dispose", "manual-begin",
+                       "question", "answer"):
         if args.issue is None or args.issue < 1 or args.attempt < 1:
             parser.error("A positive issue and attempt number are required")
     if args.action == "dispose":
@@ -1287,7 +4052,7 @@ def main():
             for signum in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(signum, request_stop)
             host.run()
-        elif args.action in ("revision", "status", "packet", "evidence"):
+        elif args.action in ("revision", "status", "packet", "evidence", "configuration", "question"):
             show(host, args)
         else:
             control(host, args)

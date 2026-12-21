@@ -1,0 +1,8 @@
+[Unit]
+Description=Shared HS5 engineering budget
+
+[Slice]
+CPUQuota={{ holy_hs5_cpu | default('150%') }}
+MemoryHigh={{ holy_hs5_memory_high | default('2304M') }}
+MemoryMax={{ holy_hs5_memory_max | default('2816M') }}
+MemorySwapMax=0
