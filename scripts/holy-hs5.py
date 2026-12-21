@@ -1223,8 +1223,15 @@ class Host:
                 if migration is not None:
                     for name in ("implementation", "qualification"):
                         settings[name + "_seconds"] = migration["times"][name]["original"]
-                prior = workflow.load(WORKFLOW if migration is not None else directory, settings,
-                                      previous_programs=request["previous_programs"])
+                if replace and request.get("legacy_source"):
+                    files = workflow.legacy_ci_files((WORKFLOW / "config.toml").read_text(), proposed)
+                    settings.pop("target")
+                    prior = workflow.identity(files, request["previous_programs"], settings)
+                    publication.require(prior["source"] == request["legacy_source"] == WORKFLOW.resolve().name,
+                                        "Legacy CI source changed")
+                else:
+                    prior = workflow.load(WORKFLOW if migration is not None else directory, settings,
+                                          previous_programs=request["previous_programs"])
                 publication.require(not request["rollback"]
                                     and state["configurations"].get(prior["source"]) == prior["revision"],
                                     "Recovery cannot change engineering definitions or settings")
@@ -1293,11 +1300,25 @@ class Host:
                     elif replace:
                         publication.require(latest["status"] == "blocked" and latest.get("resume_status") == publication.CI
                                             and latest.get("reason") in ("Required check belongs to a different Actions suite, job or attempt",
-                                                                         "Actions tested the previous integration")
+                                                                         "Actions tested the previous integration",
+                                                                         publication.COMMIT_CHANGED)
                                             and "replacement" not in pub and "refresh" not in pub
-                                            and pub["qualified_base"] != pub["ci_base"] and pub["ci_run"] in pub["stale_runs"]
                                             and replace not in pub["stale_runs"], "Not eligible for stale run replacement")
-                        self.premerge_checkpoint(latest, refreshing=True)
+                        p = latest["progress"]
+                        if p["stage"] == "architecture":
+                            workflow.verify_draft(latest, self.answers(p))
+                            publication.require(grant["workflow"] == workflow.AUTONOMOUS and grant.get("reopen_for_ci") is True
+                                                and not latest.get("cancel") and not latest.get("draft_pending")
+                                                and pub.get("refresh_for") == [pub["head"], pub["ci_base"]]
+                                                and pub["tree"] == p["candidate"]["source_tree"]
+                                                and not {"qualified_base", "integration", "ci_run", "ready_sha256", "target"} & pub.keys()
+                                                and "hosted_sha256" not in p and latest["implementation_left"] > 0
+                                                and min(self.config["retries"], proposed["execution"]["retries"]) > 0,
+                                                "Not a reserved first CI refresh")
+                        else:
+                            publication.require(pub["qualified_base"] != pub["ci_base"] and pub["ci_run"] in pub["stale_runs"],
+                                                "No stale prior qualification")
+                            self.premerge_checkpoint(latest, refreshing=True)
                         pub.update(refresh="replace", replacement=replace)
                         latest.update(status=latest.pop("resume_status"), reason=None)
                     elif latest.get("reason") == "Missing integration evidence for this Actions run and attempt":
@@ -3039,7 +3060,7 @@ class Host:
             # Wait if only the PR advanced or it reports an unrelated base.
             if replacing:
                 publication.require(master == pub["ci_base"] == pr["base"]["sha"] and pr.get("mergeable") is True
-                                    and pr.get("merge_commit_sha") not in (None, pub["integration"]),
+                                    and pr.get("merge_commit_sha") not in (None, pub.get("integration")),
                                     "Current test merge unavailable for replacement")
                 publication.commit(api, pr["merge_commit_sha"], parents=[master, pub["head"]])
             elif master == pub["ci_base"] or pr["base"]["sha"] not in (master, pub["ci_base"], pub.get("qualified_base")):
@@ -3058,7 +3079,8 @@ class Host:
                                     and runs[0]["conclusion"] == "success", "Stale run changed or did not pass")
                 try:
                     publication.hosted(api, GitHub(self.target) if getattr(self.github, "token", None) else self.github,
-                                       pr, policy, stale_runs=pub["stale_runs"], previous=pub["integration"])
+                                       pr, policy, stale_runs=pub["stale_runs"], previous=pub.get("integration"),
+                                       refresh=(self, record))
                 except publication.StaleIntegration as stale:
                     publication.require(stale.run == pub["replacement"], "Stale run changed")
                 else:
@@ -3200,6 +3222,7 @@ class Host:
         publication.require(pr["base"]["sha"] == master, "PR does not target current master")
         report = publication.hosted(api, GitHub(self.target) if getattr(self.github, "token", None) else self.github,
                                     pr, policy, stale_runs=pub.get("stale_runs", ()),
+                                    refresh=(self, record) if pub.get("refresh_for") == [pub["head"], master] else None,
                                     previous=pub.get("integration") if pub.get("qualified_base") != master else None)
         if report:
             report.update(head_tree=pub["tree"], approved_base=record["base"], issue=record["issue"],

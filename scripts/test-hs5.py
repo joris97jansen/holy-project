@@ -3568,6 +3568,79 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual(self.current()["publication_retries"], 1)
         self.assertEqual(self.transitions, ["closed", "open"] * 3)
 
+    def test_first_ci_refresh_tested_an_ancestor_before_any_premerge_review(self):
+        host = self.host
+        host.config["implementation_seconds"] = 90
+        current = host.workflow_config()
+        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        # Original installations stored the action IDs and model override in TOML.
+        original = (hs.WORKFLOW / "config.toml").read_text().replace(
+            'qualification = """\n' + current["policy"]["qualification"] + '"""\n', '')
+        original += '\n[daybreak_blue]\nissue = 73\nmodel = "gpt-6-sol"\n'
+        fields = "".join(f"{key} = {json.dumps(TEST_TARGET[key])}\n"
+                         for key in ("actions_app", "required_check", "workflow_id"))
+        original = original.replace("[publication]\n", "[publication]\n" + fields)
+        with self.assertRaises(rt.AttemptError):
+            hs.workflow.legacy_ci_files(original.replace("workflows = 2", "workflows = 1"), current)
+        files = hs.workflow.legacy_ci_files(original, current)
+        prior = current | hs.workflow.identity(files, programs, {k: v for k, v in host.config.items() if k != "target"})
+        with patch.object(host, "workflow_config", return_value=prior):
+            self.publication(self.review("MERGE-READY"), delegated=True, capacity=host.config["backlog"])
+            host.poll()
+            self.hosted()["pull_requests"] = []
+            old = self.pr["merge_commit_sha"]
+            self.land("peer.md", "owner merge\n")
+            host.poll()
+            self.hosted(run_id=21)
+            new = self.pr["merge_commit_sha"]
+            artifacts = host.github.details["/actions/runs/21/artifacts?per_page=100"]["artifacts"]
+            for item in artifacts:
+                item["name"] = item["name"].replace(new, old)
+            host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], "Actions tested the previous integration")
+        self.assertNotIn("ci_run", blocked["publication"])
+        self.assertEqual(self.transitions, ["closed", "open"])
+        root = self.root / "revisions"
+        shutil.copytree(hs.WORKFLOW, root / current["source"])
+        shutil.copytree(hs.WORKFLOW, root / prior["source"])
+        (root / prior["source"] / "config.toml").write_text(original)
+        (self.root / "active").symlink_to(root / prior["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+            state["attempts"]["42"][-1]["reason"] = hs.publication.COMMIT_CHANGED
+        request = dict(source=current["source"], rollback=False, previous_programs=programs, premerge=[blocked["id"]])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        with self.assertRaises(rt.AttemptError):
+            host.activate(dict(request, replace_stale_run=21, legacy_source="b"*64))
+        request["legacy_source"] = prior["source"]
+        host.activate(dict(request, replace_stale_run=21))
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        obj = host.github.details["/git/commits/"+old]
+        unrelated = host.git(host.canonical, "commit-tree", host.tree, "-m", "unrelated")
+        for change in (dict(tree={"sha": "a"*40}), dict(parents=obj["parents"][::-1]),
+                       dict(parents=[dict(sha=unrelated), dict(sha=self.ref)])):
+            with patch.dict(obj, change), self.assertRaises(rt.AttemptError):
+                host.publish_or_review(self.current(), host.github)
+        self.assertEqual(self.transitions, ["closed", "open"])
+        host.poll()
+        host.poll()
+        self.assertEqual(self.transitions, ["closed", "open"] * 2)
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(self.current()["publication"]["stale_runs"], [19, 21])
+        self.hosted(run_id=22)
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "merge-ready", after.get("reason"))
+        self.assertEqual(after["publication"]["ci_run"], 22)
+        self.assertEqual(len(self.calls), 9)
+        for key in ("id", "approved", "authorization_revision", "thread", "reviewer_thread"):
+            self.assertEqual(after[key], blocked[key])
+        for key in ("candidate", "corrections"):
+            self.assertEqual(after["progress"][key], blocked["progress"][key])
+
     def test_premerge_reopened_run_checked_out_previous_integration(self):
         host = self.host
         host.config["implementation_seconds"] = 90

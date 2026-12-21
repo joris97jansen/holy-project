@@ -132,7 +132,11 @@ def configuration(args):
                         raise AttemptError("Active policy changed before continuation")
                     request["source"] = workflow.sha(workflow.json_bytes(
                         dict(files=active["files"], programs=local["programs"])))
-                if (not retain and not migration and active["files"] != local["files"] or
+                expected_files = local["files"]
+                if replace and "target.json" not in active["files"]:
+                    expected_files = workflow.legacy_ci_files(active["config"], local)
+                    request["legacy_source"] = active["source"]
+                if (not retain and not migration and active["files"] != expected_files or
                         not all(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{8}", a) for a in attempts)):
                     raise AttemptError("Recovery requires unchanged definitions and exact attempt IDs")
                 request.update(previous_programs=active["programs"])

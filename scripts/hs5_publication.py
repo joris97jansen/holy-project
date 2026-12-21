@@ -12,6 +12,7 @@ from hs5_runtime import AttemptError, EVIDENCE_LIMIT, git, sha
 PUBLISHING = "publishing"
 CI = "hosted-ci"
 PR_CHANGED = "PR identity, issue link, target, head or auto-merge setting changed"
+COMMIT_CHANGED = "GitHub commit, parents or tree differ from the approved source"
 OID = re.compile(r"[0-9a-f]{40}")
 
 
@@ -26,7 +27,7 @@ def commit(api, oid, tree=None, parents=None):
     actual = obj["tree"]["sha"]
     require(obj["sha"] == oid and OID.fullmatch(actual) and (tree is None or tree == actual)
             and (parents is None or [p["sha"] for p in obj["parents"]] == parents),
-            "GitHub commit, parents or tree differ from the approved source")
+            COMMIT_CHANGED)
     return actual
 
 
@@ -364,7 +365,7 @@ class StaleIntegration(AttemptError):
         self.run = run
 
 
-def hosted(api, public, pr, policy, *, stale_runs=(), previous=None):
+def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=None):
     """Return None while pending. Verify the configured workflow and its required checks."""
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     reference = policy["qualification"] == "borrowser"
@@ -430,7 +431,6 @@ def hosted(api, public, pr, policy, *, stale_runs=(), previous=None):
             tested = guards[0].removeprefix(guard_prefix).removesuffix(f"-{attempt}")
             require(OID.fullmatch(tested), "Invalid tested integration identity")
             if tested != integration:
-                commit(api, tested, tree, [base, head])
                 report["integration"] = integration = tested
         report["artifacts"] = [row for row in artifacts if row[0].endswith(f"-{integration}-{attempt}")
                                or (reference and row[0] == f"css-instrumented-{rid}-{attempt}-{integration}")]
@@ -439,6 +439,26 @@ def hosted(api, public, pr, policy, *, stale_runs=(), previous=None):
                          or (reference and row[0].startswith(f"css-instrumented-{rid}-{attempt}-")))
                         and row not in report["artifacts"] for row in artifacts),
                 "Conflicting integration evidence for this Actions attempt")
+        if integration != pr["merge_commit_sha"]:
+            # A reopen can race master before the first hosted report exists.
+            # Only classify an older, independently reproducible merge as stale.
+            if refresh and not previous:
+                host, record = refresh
+                obj, _ = api.get("/git/commits/" + integration)
+                parents = [p["sha"] for p in obj["parents"]]
+                require(obj["sha"] == integration and len(parents) == 2 and parents[1] == head
+                        and OID.fullmatch(parents[0]), COMMIT_CHANGED)
+                old = parents[0]
+                if old != base:
+                    host.applicable_base(record["approved"], old, record=record)
+                    host.applicable_base(record["approved"], base, old, record=record)
+                    for tip, expected in ((old, obj["tree"]["sha"]), (base, tree)):
+                        merged, conflicts = integration_tree(host, record["base"], tip, record["publication"]["tree"])
+                        require(not conflicts and merged == expected, COMMIT_CHANGED)
+                    raise StaleIntegration(rid)
+                require(obj["tree"]["sha"] == tree, COMMIT_CHANGED)
+            else:
+                commit(api, integration, tree, [base, head])
     if run["conclusion"] != "success":
         return report
     passed = {j["name"]: j["id"] for j in jobs if j["conclusion"] == "success"}

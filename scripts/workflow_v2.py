@@ -137,6 +137,44 @@ def apply_target(config, target):
     config["target"] = target
 
 
+def legacy_ci_files(text, proposed):
+    """Reconstruct the original single-project manifest only for a compatible CI replacement."""
+    old = tomllib.loads(text)
+    target = proposed["target"]
+    if (target["base_branch"] != "master" or target["workflow"] != "ci.yml"
+            or target["qualification"] != "borrowser" or target["merge_owner"] != target["repository"].split("/")[0]
+            or old.get("daybreak_blue") != target.get("daybreak_blue")
+            or any(old["publication"].get(k) != target[k] for k in ("required_check", "actions_app", "workflow_id"))):
+        raise AttemptError("Legacy CI target changed")
+    # These two prompt references became project-neutral. Package qualification
+    # moved from the legacy prompt function to the policy table.
+    old["policy"]["instructions"] = old["policy"]["instructions"].replace("selected master tree", "selected base tree")
+    old["publication"]["instructions"] = old["publication"]["instructions"].replace(
+        "draft against master,", "draft against the target branch,")
+    qualification = proposed["policy"]["qualification"]
+    if "qualification" in old["policy"] or sha(qualification.encode()) != (
+            "7d09e6068fd76614dc9adb0d0d5227494d87037645b4dd0f82a478ae5173fed4"):
+        raise AttemptError("Legacy inline qualification instructions changed")
+    old["policy"]["qualification"] = qualification
+    old.pop("daybreak_blue", None)
+    apply_target(old, target)
+    if json_bytes(old) != json_bytes({k: v for k, v in proposed.items()
+                                      if k not in ("revision", "source", "files", "programs", "prompts", "premerge", "engineering")}):
+        raise AttemptError("Legacy CI execution policy changed")
+    files = proposed["files"].copy()
+    del files["target.json"]
+    files["config.toml"] = sha(text.encode())
+    return files
+
+
+def identity(manifest, programs, settings):
+    source = sha(json_bytes({"files": manifest, "programs": programs}))
+    digest = sha(json_bytes({"files": manifest, "programs": programs,
+                             "instructions": manifest["ENGINEERING.md"], "settings": settings,
+                             "runtime": "codex-cli 0.175.0"}))
+    return dict(revision=digest, source=source)
+
+
 def load(directory, settings, *, previous_programs=None):
     """Fingerprint exactly the installed engineering inputs and HS5 runtime policy."""
     target = validate_target(settings.get("target"))
@@ -201,11 +239,7 @@ def load(directory, settings, *, previous_programs=None):
                                      for name in ("holy-hs5.py", "hs5_runtime.py", "workflow_v2.py", "hs5_publication.py")}
     manifest = {name: sha(data) for name, data in files.items()}
     manifest["target.json"] = sha(json_bytes(target))
-    source = sha(json_bytes({"files": manifest, "programs": programs}))
-    digest = sha(json_bytes({"files": manifest, "programs": programs,
-                             "instructions": sha(instructions), "settings": settings,
-                             "runtime": "codex-cli 0.175.0"}))
-    return dict(config, revision=digest, source=source, files=manifest, programs=programs,
+    return dict(config, **identity(manifest, programs, settings), files=manifest, programs=programs,
                 prompts=prompts[:5], premerge=prompts[7],
                 engineering=instructions.decode())
 

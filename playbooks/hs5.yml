@@ -284,16 +284,22 @@
                                    or (record['status'] == 'blocked' and record.get('resume_status') == 'hosted-ci'
                                        and record.get('reason') == 'PR base did not converge with master')))
                 pub = record.get('publication', {})
+                first_ci = (replace and p.get('stage') == 'architecture' and verdict == 'APPROVE FOR DRAFT PUBLICATION'
+                            and pub.get('refresh_for') == [pub.get('head'), pub.get('ci_base')]
+                            and pub.get('tree') == p.get('candidate', {}).get('source_tree')
+                            and 'hosted_sha256' not in p and 'stale_runs' in pub
+                            and not {'qualified_base', 'integration', 'ci_run', 'ready_sha256', 'target'}.intersection(pub))
                 stopped_ci = (record['status'] == 'blocked'
-                              and record.get('resume_status') == 'hosted-ci' and verdict == 'MERGE-READY'
+                              and record.get('resume_status') == 'hosted-ci' and (verdict == 'MERGE-READY' or first_ci)
                               and record['approved'].get('reopen_for_ci') is True
                               and (pub.get('refresh_for') == [pub['head'], pub['ci_base']]
                                    or ('refresh_for' not in pub and record.get('publication_retries') == 1))
                               and pub.get('qualified_base') != pub.get('ci_base') and 'refresh' not in pub
-                              and pub.get('ci_run') in pub.get('stale_runs', []))
+                              and (first_ci or pub.get('ci_run') in pub.get('stale_runs', [])))
                 replacing = (stopped_ci and 'replacement' not in pub and replace not in pub['stale_runs']
                              and record.get('reason') in ('Required check belongs to a different Actions suite, job or attempt',
-                                                          'Actions tested the previous integration'))
+                                                          'Actions tested the previous integration',
+                                                          'GitHub commit, parents or tree differ from the approved source'))
                 evidence = (stopped_ci and pub.get('replacement') in pub['stale_runs']
                             and record.get('reason') == 'Missing integration evidence for this Actions run and attempt')
                 eligible = replacing if replace else (blocked and 'premerge_configuration' not in record) or refreshing or evidence
@@ -304,7 +310,7 @@
                 if (record['id'] in premerge and eligible
                         and record['approved'] == state['approvals'].get(key)
                         and record['approved'].get('workflow') == 'autonomous'
-                        and p.get('stage') == 'premerge' and p.get('finished') and not p['pending']
+                        and (p.get('stage') == 'premerge' or first_ci) and p.get('finished') and not p['pending']
                         and not record.get('draft_pending') and not record.get('cancel')):
                     premerge.remove(record['id'])
                     continue
