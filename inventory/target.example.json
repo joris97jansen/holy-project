@@ -1,0 +1,11 @@
+{
+  "repository": "example/project",
+  "repository_id": 101,
+  "base_branch": "main",
+  "merge_owner": "example",
+  "workflow": "ci.yml",
+  "workflow_id": 202,
+  "actions_app": 15368,
+  "required_check": "Qualification",
+  "qualification": "actions"
+}

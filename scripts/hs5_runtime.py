@@ -16,6 +16,9 @@ import time
 GIT = "/usr/bin/git"
 LINE_LIMIT = 4 * 1024 * 1024
 EVIDENCE_LIMIT = 64 * 1024 * 1024
+REFERENCE_DOMAINS = ("www.w3.org", "drafts.csswg.org", "whatwg.org", "rfc-editor.org",
+                     "datatracker.ietf.org", "tc39.es", "ecma-international.org",
+                     "doc.rust-lang.org", "docs.rs", "unicode.org")
 INTERVENTIONS = {
     "item/commandExecution/requestApproval": "Command approval",
     "item/fileChange/requestApproval": "File change approval",
@@ -36,6 +39,9 @@ class AttemptError(Exception):
         self.systemic = systemic
         self.retry_at = retry_at
         self.request_context = None
+        self.native_terminal = False
+        self.classification = None
+        self.native_error = None
 
 
 def sha(data):
@@ -139,7 +145,10 @@ class AppServer:
         self.requests = 0
         self.thread = None
         self.turn = None
+        self.on_started = None
+        self.outcome = None
         self.reset = 0
+        self.role = None
         self.process = runner.start(argv, workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, bufsize=0)
 
@@ -159,8 +168,7 @@ class AppServer:
                     except BlockingIOError:
                         continue
                     except BrokenPipeError as error:
-                        raise AttemptError("Codex stdin closed unexpectedly",
-                                           "interrupted", True) from error
+                        raise self.disconnect("stdin") from error
 
     def check_time(self):
         if time.monotonic() >= self.deadline:
@@ -178,7 +186,7 @@ class AppServer:
                 if selector.select(0.1):
                     chunk = os.read(self.process.stdout.fileno(), 65536)
                     if not chunk:
-                        raise AttemptError("Codex stdout closed unexpectedly", "interrupted", True)
+                        raise self.disconnect("stdout")
                     self.buffer.extend(chunk)
                     if len(self.buffer) > LINE_LIMIT:
                         raise AttemptError("Codex protocol message exceeds limit", "blocked", True)
@@ -191,19 +199,41 @@ class AppServer:
             raise AttemptError("Malformed Codex protocol message", "blocked", True) from error
         return message
 
+    def disconnect(self, channel):
+        error = AttemptError(f"Codex {channel} closed unexpectedly", "interrupted", not self.role)
+        error.classification = "transport"
+        return error
+
     def error(self, data):
         data = data if isinstance(data, dict) else {}
         kind = data.get("codexErrorInfo")
-        codes = kind.values() if isinstance(kind, dict) else ()
-        status_codes = {item.get("httpStatusCode") for item in codes if isinstance(item, dict)}
-        if kind == "unauthorized" or status_codes & {401, 403}:
-            return AttemptError("ChatGPT sign-in needs operator attention", "awaiting", True)
-        if kind in ("usageLimitExceeded", "rateLimitExceeded") or 429 in status_codes:
-            return AttemptError("ChatGPT allowance or rate limit reached", "awaiting", True,
-                                self.reset or int(time.time()) + 1800)
-        if kind == "sandboxError":
-            return AttemptError("Codex sandbox failed", "blocked", True)
-        return AttemptError("Codex returned a failed turn or protocol response", "blocked")
+        code = next(iter(kind), None) if isinstance(kind, dict) and len(kind) == 1 else kind
+        details = kind.get(code) if isinstance(code, str) and isinstance(kind, dict) else None
+        http = details.get("httpStatusCode") if isinstance(details, dict) else None
+        category = "unknown"
+        if code in ("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "tooManyDenials",
+                    "inferenceHookDenied", "policyCapacityUnavailable"):
+            category = "policy"
+            error = AttemptError(f"Codex policy denial ({code}). Resolve the restriction before any further request.")
+        elif code == "unauthorized" or http in (401, 403):
+            category = "authentication"
+            error = AttemptError("ChatGPT sign-in needs operator attention", "awaiting", True)
+        elif code in ("usageLimitExceeded", "rateLimitExceeded") or http == 429:
+            category = "allowance"
+            error = AttemptError("ChatGPT allowance or rate limit reached", "awaiting", not self.role,
+                                 max(self.reset, int(time.time()) + 300))
+        elif code == "sandboxError":
+            category = "sandbox"
+            error = AttemptError("Codex sandbox failed", "blocked", True)
+        elif code in ("serverOverloaded", "internalServerError", "httpConnectionFailed",
+                      "responseStreamConnectionFailed", "responseStreamDisconnected",
+                      "responseTooManyFailedAttempts") and http in (None, 408, 500, 502, 503, 504):
+            category = "transient"
+            error = AttemptError(f"Temporary Codex failure ({code})")
+        else:
+            error = AttemptError("Codex returned a failed turn or protocol response")
+        error.classification, error.native_error = category, data
+        return error
 
     def event(self, message, interrupting=False):
         method = message.get("method")
@@ -248,10 +278,29 @@ class AppServer:
                               and isinstance(w.get("resetsAt"), int)
                               and isinstance(w.get("usedPercent"), (int, float))
                               and w["usedPercent"] >= 100), default=0)
-        elif method == "error" and not params.get("willRetry") and not interrupting:
-            raise self.error(params.get("error"))
+            credits = rate.get("credits") or {}
+            if self.role and (rate.get("spendControlReached") or credits.get("hasCredits")
+                              or credits.get("unlimited") or credits.get("balance") not in (None, "0")):
+                raise AttemptError("Subscription allowance or credit balance changed", "awaiting", True)
+            if self.role and self.reset:
+                raise self.error({"codexErrorInfo": "usageLimitExceeded"})
+        elif method == "model/rerouted" and self.role:
+            raise AttemptError("Codex rerouted the configured model. Inspect access.", "awaiting", True)
+        elif method == "error" and not interrupting:
+            error = self.error(params.get("error"))
+            if params.get("willRetry") and error.classification != "policy":
+                return None
+            if self.role and (params.get("threadId", self.thread) != self.thread or
+                              params.get("turnId", self.turn) != self.turn):
+                # Preserve specialist failures. Never use one to authorize a parent retry.
+                if error.classification != "policy":
+                    error.classification = "specialist"
+            raise error
         elif method == "turn/completed":
             turn = params.get("turn")
+            if self.role and params.get("threadId") and params["threadId"] != self.thread:
+                # Specialist completion never completes the primary turn.
+                return None
             if (not self.turn or params.get("threadId") != self.thread or
                     not isinstance(turn, dict) or turn.get("id") != self.turn):
                 raise AttemptError("Unexpected Codex turn completion", "blocked", True)
@@ -279,8 +328,49 @@ class AppServer:
                 raise AttemptError("Missing Codex protocol result", "blocked", True)
             return message["result"]
 
-    def open(self, previous, save_thread):
-        self.call("initialize", {"clientInfo": {"name": "holy-hs5", "version": "1"}})
+    def check_subscription(self, role):
+        limits = self.call("account/rateLimits/read", {})
+        rate = limits.get("rateLimits") or {}
+        credits = rate.get("credits") or {}
+        windows = [window for window in (rate.get("primary"), rate.get("secondary")) if window]
+        if (windows and any(w.get("usedPercent") == 100 for w in windows)
+                and not rate.get("spendControlReached") and credits.get("hasCredits") is False
+                and credits.get("unlimited") is False and credits.get("balance") == "0"):
+            self.reset = max((w.get("resetsAt") or 0) for w in windows if w.get("usedPercent") == 100)
+            raise self.error({"codexErrorInfo": "usageLimitExceeded"})
+        if (limits.get("ordinaryUsageAllowed") is not True or rate.get("spendControlReached")
+                or rate.get("rateLimitReachedType") or credits.get("hasCredits") is not False
+                or credits.get("unlimited") is not False or credits.get("balance") != "0"
+                or not windows or any(not 0 <= window["usedPercent"] < 100 for window in windows)):
+            raise AttemptError("Verify included usage and zero spendable credits before retry", "awaiting", True)
+        models = self.call("model/list", {"limit": 100, "includeHidden": False})
+        for model in models["data"]:
+            if model["model"] == role["model"] and any(
+                    choice["reasoningEffort"] == role["effort"] for choice in model["supportedReasoningEfforts"]):
+                programs = (model.get("availableAccessPrograms") or {}).get("cyber")
+                if not isinstance(programs, list) or role["cyber_access_program"] not in programs:
+                    raise AttemptError("Configured Codex access program unavailable for this model", "awaiting")
+                return
+        raise AttemptError("Configured model or effort unavailable on this subscription", "awaiting", True)
+
+    def skills(self, directory, names):
+        rows = self.call("skills/list", {"cwds": [str(self.workspace)], "forceReload": True})["data"]
+        available = {item["path"]: item["name"] for row in rows if row["cwd"] == str(self.workspace)
+                     for item in row["skills"] if item["enabled"]}
+        inputs = []
+        for name in names:
+            path = str(directory / name / "SKILL.md")
+            if available.get(path) != name:
+                raise AttemptError(f"Managed skill {name} is unavailable", "awaiting", True)
+            inputs.append({"type": "skill", "name": name, "path": path})
+        return inputs
+
+    def open(self, previous, save_thread, *, role=None, last_turn=None, development=False, pending=None):
+        self.role = role
+        init = {"clientInfo": {"name": "holy-hs5", "version": "1"}}
+        if role:
+            init["capabilities"] = {"experimentalApi": True}
+        self.call("initialize", init)
         self.send({"method": "initialized"})
         if self.account:
             result = self.call("account/read", {"refreshToken": False})
@@ -289,44 +379,137 @@ class AppServer:
                 raise AttemptError("ChatGPT sign-in is unavailable", "awaiting", True)
         settings = {"cwd": str(self.workspace), "approvalPolicy": "on-request",
                     "approvalsReviewer": "user"}
+        permission = "holy-development"
+        if role:
+            if not development:
+                permission = "holy-qualification"
+            self.check_subscription(role)
+            settings.update(model=role["model"], serviceTier=role["service_tier"],
+                            config={"default_permissions": permission,
+                                    "model_reasoning_effort": role["effort"]})
+            if previous:
+                settings["excludeTurns"] = True
+            else:
+                settings["ephemeral"] = False
         if previous:
             settings["threadId"] = previous
         result = self.call("thread/resume" if previous else "thread/start", settings)
         self.thread = result.get("thread", {}).get("id")
         profile = result.get("activePermissionProfile") or {}
         if (not isinstance(self.thread, str) or not THREAD_ID.fullmatch(self.thread)
-                or (previous and self.thread != previous) or profile.get("id") != "holy-development"
+                or (previous and self.thread != previous) or profile.get("id") != permission
                 or result.get("approvalPolicy") != "on-request"
                 or result.get("approvalsReviewer") != "user"
                 or result.get("cwd") != str(self.workspace)):
             raise AttemptError("Unexpected Codex thread or effective permission policy", "blocked", True)
+        if role:
+            thread = result["thread"]
+            if (result.get("model") != role["model"] or result.get("modelProvider") != "openai"
+                    or result.get("reasoningEffort") != role["effort"]
+                    or result.get("serviceTier") != "default" or thread.get("ephemeral") is not False
+                    or thread.get("forkedFromId") or thread.get("parentThreadId")
+                    or (not previous and thread.get("turns"))
+                    or (result.get("sandbox") or {}).get("networkAccess") is not False):
+                raise AttemptError("Unexpected Codex role, speed or thread settings", "awaiting", True)
+            if pending:
+                if not previous or previous != pending["thread"]:
+                    raise AttemptError("Missing original pending conversation")
+                save_thread(self.thread)
+                return self.history(pending)
+            if previous:
+                recent = self.call("thread/turns/list", {"threadId": previous, "limit": 1,
+                                   "sortDirection": "desc", "itemsView": "notLoaded"})["data"]
+                if (not recent or recent[0]["id"] != last_turn or recent[0]["status"] != "completed"):
+                    raise AttemptError("Saved conversation differs from the last completed turn", "awaiting")
         save_thread(self.thread)
 
-    def implement(self, prompt):
-        started = self.call("turn/start", {"threadId": self.thread,
-                            "input": [{"type": "text", "text": prompt, "text_elements": []}]})
+    def history(self, pending):
+        """Read the exact successor of the saved cursor. Never infer completion from commentary."""
+        params = {"threadId": self.thread, "sortDirection": "desc"}
+        page = self.call("thread/turns/list", dict(params, limit=2, itemsView="notLoaded"))
+        recent, prior = page["data"], pending["previous"]
+        if (not recent or (pending["turn"] and recent[0]["id"] != pending["turn"])
+                or (prior and (len(recent) != 2 or recent[1]["id"] != prior
+                               or recent[1]["status"] != pending["previous_status"]))
+                or (not prior and (len(recent) != 1 or page.get("nextCursor")))):
+            raise AttemptError("Native conversation cursor differs from the pending checkpoint")
+        turn = recent[0]
+        if not THREAD_ID.fullmatch(turn["id"]):
+            raise AttemptError("Invalid native turn identity")
+        if (turn["status"] == "completed" or not pending.get("prompt_sha256")
+                or not pending["turn"] or pending.get("resolved")):
+            full = self.call("thread/turns/list", dict(params, limit=1, itemsView="full"))["data"]
+            if (len(full) != 1 or full[0].get("itemsView", "full") != "full"
+                    or any(full[0].get(k) != turn.get(k) for k in ("id", "status", "error"))):
+                raise AttemptError("Native history changed during reconciliation")
+            turn = full[0]
+            messages = [i["content"] for i in turn["items"] if i["type"] == "userMessage"]
+            texts = [i["text"] for i in messages[0] if i["type"] == "text"] if len(messages) == 1 else []
+            if len(texts) != 1 or (pending.get("prompt_sha256") and sha(texts[0].encode()) != pending["prompt_sha256"]):
+                raise AttemptError("Native input differs from submitted prompt")
+            turn["prompt"] = texts[0]
+        return turn
+
+    def implement(self, prompt, *, skills=(), schema=None):
+        params = {"threadId": self.thread,
+                  "input": [{"type": "text", "text": prompt, "text_elements": []}, *skills]}
+        if self.role:
+            params.update(model=self.role["model"], effort=self.role["effort"],
+                          cyberAccessProgram=self.role["cyber_access_program"],
+                          serviceTierForTurn=self.role["service_tier"], outputSchema=schema)
+        started = self.call("turn/start", params)
         self.turn = started.get("turn", {}).get("id")
         if not isinstance(self.turn, str) or not self.turn:
             raise AttemptError("Codex did not return a turn ID", "blocked", True)
+        if self.on_started:
+            self.on_started(self.turn)
         summary = ""
         while True:
             self.check_time()
             message = self.read()
-            turn = self.event(message)
+            try:
+                turn = self.event(message)
+            except AttemptError as error:
+                if (self.role and error.native_error is not None and message.get("method") == "error"
+                        and not error.systemic and error.classification != "specialist"):
+                    # The error notification can precede the authoritative terminal event.
+                    self.deadline = min(self.deadline, time.monotonic() + 5)
+                    try:
+                        while True:
+                            terminal = self.event(self.read())
+                            if terminal is not None:
+                                self.outcome = terminal.get("status")
+                                if terminal.get("error") and error.classification != "policy":
+                                    error = self.error(terminal["error"])
+                                break
+                    except AttemptError as later:
+                        if (later.classification != "transport" and str(later) != "Implementation deadline expired"
+                                and error.classification != "policy"):
+                            raise
+                    raise error
+                raise
             if turn is not None:
-                if turn.get("status") != "completed" or turn.get("error"):
+                self.outcome = turn.get("status")
+                if self.outcome != "completed" or turn.get("error"):
                     raise self.error(turn.get("error"))
+                if self.role and not summary:
+                    error = AttemptError("Codex returned no final WorkflowV2 artifact")
+                    error.classification = "transport"
+                    raise error
                 return summary
             if message.get("method") == "item/completed":
                 params = message["params"]
                 item = params.get("item") or {}
                 if (params.get("threadId") == self.thread and params.get("turnId") == self.turn
                         and item.get("type") == "agentMessage" and isinstance(item.get("text"), str)):
-                    summary = item["text"][:16000]
+                    if not self.role:
+                        summary = item["text"][:16000]
+                    elif item.get("phase") in (None, "final_answer"):
+                        summary = item["text"]
 
     def interrupt(self, pending_turn=None):
         target = self.turn or pending_turn
-        if self.thread and isinstance(target, str):
+        if self.thread and isinstance(target, str) and not self.process.stdin.closed:
             # Termination is enforced by close even if the request cannot be delivered.
             old_deadline, old_tick = self.deadline, self.tick
             self.deadline, self.tick = time.monotonic() + 2, lambda: None

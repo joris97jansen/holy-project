@@ -35,3 +35,17 @@ __pycache__/
 # Keep only the public inventory example in Git.
 inventory/*
 !inventory/example.yml
+
+# Private deployment files and recovery material
+/vars/
+/group_vars/
+!inventory/target.example.json
+target.json
+known_hosts
+ssh_config
+*.luks2-header
+*.restic
+*.tfstate*
+*.tar.gz
+*.age
+*.vault

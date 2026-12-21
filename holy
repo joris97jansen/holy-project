@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Operate the commissioned HS5 dispatcher through the pinned administrator login."""
+import argparse
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parent
+DEFINITIONS = ROOT / "workflow"
+ADMIN = Path.home() / ".config/holy-server"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "scripts"))
+import workflow_v2 as workflow
+from hs5_runtime import AttemptError, THREAD_ID
+
+
+def ssh(command, data=None):
+    return subprocess.run(["ssh", "-F", str(ADMIN / "ssh_config"), "-o", "BatchMode=yes",
+                           "holy-admin", command], check=True, text=True, stdout=subprocess.PIPE,
+                          input=json.dumps(data) if data is not None else "").stdout.strip()
+
+
+def operator(action, *args, data=None):
+    read = action in ("configuration", "revision", "status", "question")
+    prefix = "sudo -n " if read else (
+        'sudo -n systemd-run --pipe --wait --collect --quiet --slice="user-$(id -u holy-engineer).slice" ')
+    output = ssh(prefix + "/usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "
+                 + shlex.join([action, *map(str, args)]), data)
+    return json.loads(output) if read or action == "health" else output
+
+
+def display(value):
+    print(json.dumps(value, indent=2, sort_keys=True))
+
+
+def local_config():
+    path = Path(os.environ.get("INVENTORY", ADMIN / "inventory.yml")).expanduser().with_name("target.json")
+    return workflow.load(DEFINITIONS, {"target": json.loads(path.read_bytes())})
+
+
+def confirm_migration(active, local, args):
+    attempt, review, implementation, qualification = args
+    issue = int(attempt.split("-")[0])
+    state = operator("status")
+    history = state["attempts"].get(str(issue))
+    if not history or not state["paused"] or state["manual"] or state["hold"]:
+        raise AttemptError("Pause idle workers and verify the pending attempt before migration")
+    record = history[-1]
+    info = operator("revision", issue)
+    if (record["id"] != attempt or record["progress"]["turns"][-1]["sha256"] != review
+            or record["approved"] != state["approvals"].get(str(issue))
+            or not info["eligible"] or info["revision"] != record["approved"]["revision"]
+            or info["configuration"] != active["revision"]
+            or active["activated"].get(active["source"]) != active["revision"]):
+        raise AttemptError("Attempt, review, issue or registered policy changed")
+    prior = dict(tomllib.loads(active["config"]), files=active["files"], revision=active["revision"])
+    if active["files"].get("target.json") != local["files"]["target.json"]:
+        raise AttemptError("A policy migration cannot change the deployment target")
+    workflow.apply_target(prior, local["target"])
+    decision = workflow.migration(record, prior, local,
+                                  {k: info[k+"_seconds"] for k in ("implementation", "qualification")},
+                                  dict(implementation=int(implementation), qualification=int(qualification)))
+    display(decision)
+    print("Replace cumulative limits, retain consumption and reserve the next implementation correction. "
+          "Authorize independently reviewed in-scope amendments. Preserve all checks, subscription-only usage, "
+          "isolation and owner-only merge. No extra spend, permissions or external operations.")
+    confirm = f"migrate {attempt}"
+    if input(f"Type {confirm} to authorize > ") != confirm:
+        raise AttemptError("No deployment or migration submitted")
+    return decision
+
+
+def configuration(args):
+    action = args.operation
+    if action == "show":
+        active = operator("configuration")
+        settings = active.pop("config", "No active configuration")
+        display(active)
+        print(settings)
+        return
+    if action in ("apply", "rollback"):
+        if not re.fullmatch("[0-9a-f]{64}", args.revision):
+            raise AttemptError("Specify the reviewed source SHA-256")
+        request = {"source": args.revision, "rollback": action == "rollback"}
+        if action == "apply":
+            local = local_config()
+            if local["source"] != args.revision:
+                raise AttemptError("Local configuration or dispatcher differs from the reviewed source")
+            env = dict(os.environ, INVENTORY=os.environ.get("INVENTORY", str(ADMIN / "inventory.yml")))
+            attempts = getattr(args, "continue_premerge", None)
+            question = getattr(args, "continue_question", None)
+            turns = getattr(args, "continue_turn", None) or []
+            baselines = getattr(args, "continue_baseline", None) or []
+            retain = getattr(args, "retain_policy", None)
+            migration = getattr(args, "migrate_policy", None)
+            if migration:
+                if question or retain:
+                    raise AttemptError("Specify only one policy continuation")
+                question = migration[:2]
+            if retain and (not question or not re.fullmatch("[0-9a-f]{64}", retain)):
+                raise AttemptError("Retain only the exact active policy for a compatible owner question")
+            replace = getattr(args, "replace_stale_run", None)
+            supplement = getattr(args, "supplement_evidence", None)
+            if turns or baselines or question:
+                attempt_ids = [entry[0] for entry in turns + baselines + ([question] if question else [])]
+                if (attempts or replace is not None or supplement is not None
+                        or (question and (baselines or not re.fullmatch("[0-9a-f]{64}", question[1])))
+                        or (migration and turns)
+                        or len(set(attempt_ids)) != len(attempt_ids)
+                        or any(not THREAD_ID.fullmatch(t[1]) for t in turns)
+                        or any(not re.fullmatch("[a-f0-9]{64}", b[1]) for b in baselines)
+                        or any(not re.fullmatch("[a-f0-9]{40}", t[2]) for t in turns + baselines)):
+                    raise AttemptError("Specify distinct blocked attempts and exact review or turn and tree identities")
+                for entry in baselines:
+                    workflow.expected_guards(entry[3])
+                attempts = attempt_ids
+            if replace is not None and (replace <= 0 or len(attempts or []) != 1):
+                raise AttemptError("Specify one premerge attempt and the stale Actions run ID")
+            if supplement is not None and (replace is not None or len(attempts or []) != 1
+                                           or not re.fullmatch("[0-9a-f]{64}", supplement)):
+                raise AttemptError("Specify one premerge attempt and its pending hosted report SHA-256")
+            if attempts:
+                active = operator("configuration")
+                if retain:
+                    if active["source"] != retain or active["activated"].get(retain) != active["revision"]:
+                        raise AttemptError("Active policy changed before continuation")
+                    request["source"] = workflow.sha(workflow.json_bytes(
+                        dict(files=active["files"], programs=local["programs"])))
+                if (not retain and not migration and active["files"] != local["files"] or
+                        not all(re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{8}", a) for a in attempts)):
+                    raise AttemptError("Recovery requires unchanged definitions and exact attempt IDs")
+                request.update(previous_programs=active["programs"])
+                options = "ARGS="
+                if turns or baselines:
+                    request.update(turns=turns, baselines=baselines)
+                    for kind, entries in (("turn", turns), ("baseline", baselines)):
+                        if entries:
+                            options += f" -e holy_hs5_{kind}=" + "+".join(":".join(t) for t in entries)
+                if question:
+                    request.update(question=question)
+                    options += " -e holy_hs5_question=" + ":".join(question)
+                    if migration:
+                        request["migration"] = confirm_migration(active, local, migration)
+                        times = request["migration"]["times"]
+                        options += " -e holy_hs5_migration=" + ":".join(str(t["new_limit"]) for t in times.values())
+                elif not (turns or baselines):
+                    request.update(premerge=attempts)
+                    options = "ARGS=-e holy_hs5_premerge=" + ",".join(attempts)
+                if replace:
+                    request.update(replace_stale_run=replace)
+                    options += f" -e holy_hs5_stale_run={replace}"
+                if supplement:
+                    request.update(supplement_evidence=supplement)
+                    options += f" -e holy_hs5_supplement={supplement}"
+                if retain:
+                    options += " -e holy_hs5_retain_policy=" + retain
+                subprocess.run(["make", "hs5", options],
+                               cwd=ROOT, check=True, env=env)
+            options = "ARGS=--tags workflow -e holy_hs5_source=" + request["source"]
+            if retain:
+                options += " -e holy_hs5_retain_policy=" + retain
+            subprocess.run(["make", "hs5", options],
+                           cwd=ROOT, check=True, env=env)
+        revision = operator("activate", data=request)
+        return display({"source": request["source"], "active_revision": revision})
+    local = local_config()
+    display({key: local[key] for key in ("source", "execution", "corrections", "daybreak_blue") if key in local})
+    if action == "diff":
+        active = operator("configuration")
+        for group in ("files", "programs"):
+            old = active.get(group, {})
+            for name in sorted(set(old) | set(local[group])):
+                if old.get(name) != local[group].get(name):
+                    print(name, old.get(name, "absent"), "->", local[group].get(name, "absent"))
+        print("".join(difflib.unified_diff(active.get("config", "").splitlines(True),
+                                          (DEFINITIONS / "config.toml").read_text().splitlines(True),
+                                          "active", "proposed")), end="")
+
+
+def approve(issue, file=None):
+    info = operator("revision", issue)
+    config = local_config()
+    if info.get("source") != config["source"]:
+        raise AttemptError("Review holy config diff before approving the installed workflow")
+    if info.get("eligible") is False:
+        raise AttemptError("The issue must be open and labelled holy-server-ready")
+    if file:  # Existing explicitly scoped grants keep their original restrictions.
+        scope = json.loads(file.read_text())
+        if not isinstance(scope, dict) or set(scope) - {"slug", "paths", "prerequisites", "commands",
+                                                       "remaining", "ignored_inputs"}:
+            raise AttemptError("Supply only the existing reviewed scope fields")
+    else:
+        scope = dict(slug=workflow.branch_slug(info["title"]), scope_from_plan=True, plan_amendments=True)
+    grant = {key: info[key] for key in ("issue", "revision", "base", "configuration", "hosted_corrections")}
+    grant.update(scope, workflow=workflow.AUTONOMOUS, automatic_reload_disabled=True, reopen_for_ci=True)
+    print(f"#{issue} {info['title']}\nhttps://github.com/{config['target']['repository']}/issues/{issue}\n")
+    if "fresh_after" in info:
+        grant["fresh_after"] = info["fresh_after"]
+        print(f"Fresh attempt after {grant['fresh_after']}. New intake, plan and conversations.")
+        if "clarification_sha256" in info:
+            grant["clarification_sha256"] = info["clarification_sha256"]
+            print(f"Fresh-only Support clarification {grant['clarification_sha256']}. Prior turn stays denied.")
+    print(info.get("body", ""))
+    print(f"\nBranch  feat/{issue}-{grant['slug']}\nBase  {config['target']['base_branch']} {info['base']}\nWorkflowV2  {info['configuration']}")
+    for role in ("implementation", "reviewer"):
+        settings = workflow.role_settings(config, role, issue)
+        print(f"{role}  {settings['model']} / {settings['effort']} / standard / {settings['cyber_access_program']}")
+    print("Correction limits  " + ", ".join(f"{k}={v}" for k, v in config["corrections"].items()))
+    print(f"Cumulative seconds  implementation and review={info['implementation_seconds']}, "
+          f"local qualification={info['qualification_seconds']}")
+    print("Execution limits  " + ", ".join(f"{k}={v}" for k, v in config["execution"].items()))
+    if file:
+        display(scope)
+    else:
+        print("Read-only intake and planning. Authorize independently reviewed amendments to exact paths "
+              "and additional local checks for the same requirements after dependency checks. "
+              "Replan on affected base branch changes "
+              "within budget. No AWS, extra spend or changes of authority.")
+    print("Authorize the complete WorkflowV2 cycle, bounded repairs, GitHub updates, draft and readiness. "
+          "Shared paths may proceed in isolated worktrees. Requalify reviewed integration repairs on the "
+          "same branch without force-pushing. Allow one close/reopen of the unchanged draft for fresh CI "
+          "per descendant base within the review budget. Owner merges. Included usage only. "
+          "Confirm automatic credit reload is disabled throughout.")
+    if input(f"Type approve {issue} to proceed > ") != f"approve {issue}":
+        raise AttemptError("No approval submitted")
+    operator("approve", data=grant)
+    print(f"Approved #{issue}")
+
+
+def decision(args):
+    question = operator("question", args.issue)
+    display(question)
+    if args.action == "question":
+        return
+    binding = question["binding"]
+    increases = {k: v for k, v in vars(args).items() if k.startswith("extend_") and v is not None}
+    path = getattr(args, "amend_path", None)
+    if path == "":
+        raise AttemptError("Specify the exact additional file")
+    budgets = binding.get("budgets")
+    command = getattr(args, "amend_command", None)
+    if "hosted_sha256" in binding:
+        if not path or not command or increases != {"extend_corrections": 1}:
+            raise AttemptError("Specify --amend-path, --amend-command and --extend-corrections 1")
+        display(dict(append_path=path, append_command=shlex.split(command)))
+    elif command:
+        raise AttemptError("Only a hosted amendment allows one additional test")
+    elif path:
+        if "amendment" not in binding or "extend_corrections" in increases:
+            raise AttemptError("This decision cannot authorize that amendment")
+        budgets = binding["amendment"]["budgets"]
+        print("Authorize one read-only plan amendment and independent review for this additional path only.")
+        confirm = f"amend {args.issue} {path}"
+        if input(f"Type {confirm} to authorize > ") != confirm:
+            raise AttemptError("No amendment or answer submitted")
+    if budgets:
+        if not path and binding["stage"] != "implementation" and increases.keys() - {"extend_corrections"}:
+            raise AttemptError("Only implementation corrections can also extend time limits")
+        allocation = workflow.correction_extension(budgets, increases)
+        print(f"Proposed totals for {binding['stage']} in corrections and seconds, before reserving the correction")
+        display(allocation)
+        for name, row in allocation.items():
+            if row["additional"]:
+                confirm = f"extend {args.issue} {name} {row['additional']}"
+                if input(f"Type {confirm} to authorize > ") != confirm:
+                    raise AttemptError("No extension or answer submitted")
+    elif increases.keys() - {"extend_qualification"}:
+        raise AttemptError("Only an exhausted correction review permits this extension")
+    response = input("Response within existing authority (no credentials) > ").strip()
+    if not response:
+        raise AttemptError("No answer submitted")
+    request = dict(binding=binding, response=response, **increases)
+    if path:
+        request["amend_path"] = path
+    if command:
+        request["amend_command"] = shlex.split(command)
+    extra = args.extend_qualification
+    if extra is not None and not budgets:
+        limit = question["qualification"]["original_seconds"]
+        if not 0 < extra <= limit:
+            raise AttemptError(f"Specify 1 to {limit} additional qualification seconds")
+        print(f"One-time qualification extension from {limit} to {limit + extra} seconds total.")
+        if input(f"Type extend {args.issue} {extra} to authorize > ") != f"extend {args.issue} {extra}":
+            raise AttemptError("No extension or answer submitted")
+    print("Queue the next bounded correction under the existing grant. All review gates remain required.")
+    if input(f"Type answer {args.issue} to confirm > ") != f"answer {args.issue}":
+        raise AttemptError("No answer submitted")
+    operator("answer", args.issue, data=request)
+    print(f"Answer recorded for {binding['attempt']}")
+
+
+def inspect_state(action, issue):
+    state = operator("status")
+    latest = {n: h[-1] for n, h in state["attempts"].items() if h}
+    queue = {n: state["queue"].get(n, "awaiting eligibility check") for n in state["approvals"]}
+    queue.update({n: r["status"] for n, r in latest.items()
+                  if r["status"] != "rejected" or state["approvals"].get(n, {}).get("fresh_after") != r["id"]})
+    if action == "queue":
+        return display(queue)
+    if action == "status":
+        report = {k: state.get(k) for k in ("paused", "hold", "manual", "backoff_until", "generation", "backlog")}
+        report.update(issues=queue, workers=ssh("systemctl show holy-hs5.service holy-hs5-peer.service "
+                                                "-p Id -p ActiveState -p SubState").splitlines())
+        return display(report)
+    if str(issue) not in queue:
+        raise AttemptError("Issue has no grant or history")
+    # Allowlist ledger metadata. Never print raw transcripts, journal lines or command output.
+    rows = []
+    for r in state["attempts"].get(str(issue), []):
+        p = r.get("progress", {})
+        row = {k: r[k] for k in ("id", "status", "started", "ended", "slot", "retry_at",
+                                 "command_index", "draft_pending", "notice_error") if k in r}
+        row.update(stage=p.get("stage"), corrections=p.get("corrections"), pending=p.get("pending"),
+                   turns=[{k: t[k] for k in ("stage", "role", "verdict", "file", "sha256") if k in t}
+                          for t in p.get("turns", [])])
+        if r.get("reason") and r["status"] != "plan-approved":
+            row["action"] = ("Reconcile the uncertain turn before retry" if p.get("pending") else
+                             "Inspect the last protected evidence and authorization before resuming")
+        if p.get("pending") and r.get("inference"):
+            entry = r["inference"][-1]
+            row["native"] = {k: entry[k] for k in ("thread", "turn", "role", "writable", "tree", "manifest",
+                                                    "outcome", "classification", "retry", "resolved") if k in entry}
+            if entry.get("classification") == "policy":
+                row["action"] = ("Policy denied this request. Resolve externally. No automatic replay. "
+                                 "Inspect protected evidence before any explicitly authorized retry.")
+            elif r["status"] in ("answered", "hosted-ci"):
+                row["action"] = "Automatic native history check after backoff"
+        if action == "inspect":
+            if "scope" in p:
+                row["scope"] = p["scope"]
+            if "baseline" in p or "baseline_requests" in p:
+                row.update(baseline=p.get("baseline"), comparison=p.get("comparison"),
+                           qualification_left=r["qualification_left"], implementation_left=r["implementation_left"])
+            if "amendment" in p or "amendments" in p or "migration" in p.get("continuation", {}):
+                row.update(amendment=p.get("amendment"), amendments=p.get("amendments", []),
+                           implementation_left=r["implementation_left"], qualification_left=r["qualification_left"],
+                           amendment_allocation=next((a["allocation"] for a in p.get("owner_answers", [])
+                                                      if "amend_path" in a), None))
+            row.update({k: r[k] for k in ("base", "branch", "thread", "reviewer_thread", "authorization_revision",
+                                          "integration_commit", "accepted_pr", "publication", "reason") if k in r})
+            row.update(configuration=r["approved"].get("configuration"),
+                       continuation=p.get("continuation"), continuation_history=p.get("continuation_history"),
+                       qualification_extension=p.get("qualification_extension"), budget_extension=p.get("budget_extension"),
+                       intake_extension=p.get("intake_extension"), plan_extension=p.get("plan_extension"),
+                       architecture_extension=p.get("architecture_extension"),
+                       premerge_configuration=r.get("premerge_configuration"),
+                       source_tree=p.get("candidate", r.get("source", {})).get("source_tree"))
+        rows.append(row)
+    display({"issue": issue, "authorized": str(issue) in state["approvals"],
+             "status": queue[str(issue)], "attempts": rows})
+
+
+def local_codex(role):
+    config = local_config()
+    home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    for name in config["files"]:
+        if name.startswith(("skills/", "agents/")):
+            target = home / name
+            if not target.is_file() or not target.samefile(DEFINITIONS / name):
+                raise AttemptError(f"Link {target} to the authoritative definition first. See README.")
+    options = config[role]
+    instructions = "\n".join([config["engineering"], (DEFINITIONS / "WORKFLOW_V2.md").read_text(),
+                              options["instructions"]])
+    argv = ["codex", "--model", options["model"], "-c", "service_tier=default", "-c",
+            "model_reasoning_effort=" + options["effort"], "-c",
+            "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)]
+    if role == "reviewer":
+        argv += ["--sandbox", "read-only"]
+    os.execvp("codex", argv)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name in ("status", "health", "queue", "resume"):
+        commands.add_parser(name)
+    commands.add_parser("pause").add_argument("--stop", action="store_true", help="Also stop both workers")
+    for name in ("inspect", "logs", "approve", "retry", "withdraw", "cancel", "question", "answer"):
+        sub = commands.add_parser(name)
+        sub.add_argument("issue", type=int)
+        if name == "approve":
+            sub.add_argument("--file", type=Path, help="Reviewed issue scope JSON")
+        if name == "retry":
+            sub.add_argument("--resolved-turn", metavar="UUID", help="Confirm an externally resolved read-only denial")
+        if name == "answer":
+            sub.add_argument("--amend-path", help="Authorize one exact additional file for independent plan review")
+            sub.add_argument("--amend-command", help="One additional Cargo test for an exhausted hosted amendment")
+            sub.add_argument("--extend-corrections", type=int, choices=range(1, 6),
+                             help="Authorize one correction, or up to five when offered by an exhausted draft architecture review")
+            sub.add_argument("--extend-implementation", type=int, metavar="SECONDS",
+                             help="Separately confirm more implementation time with that correction")
+            sub.add_argument("--extend-qualification", type=int, metavar="SECONDS",
+                             help="Separately confirm additional local qualification time")
+    config = commands.add_parser("config").add_subparsers(dest="operation", required=True)
+    for name in ("show", "validate", "diff", "apply", "rollback"):
+        sub = config.add_parser(name)
+        if name in ("apply", "rollback"):
+            sub.add_argument("--revision", required=True, help="Approved source SHA-256")
+        if name == "apply":
+            sub.add_argument("--migrate-policy", nargs=4,
+                             metavar=("ATTEMPT", "REVIEW_SHA256", "IMPLEMENTATION_SECONDS", "QUALIFICATION_SECONDS"),
+                             help="Confirm cumulative policy limits and continue an exhausted independent review")
+            sub.add_argument("--retain-policy", metavar="ACTIVE_SOURCE_SHA256",
+                             help="Keep the active definitions and host limits for --continue-question")
+            sub.add_argument("--continue-turn", nargs=3, action="append", metavar=("ATTEMPT", "TURN", "TREE"),
+                             help="Reconcile a pending native turn or retain an unresolved review denial")
+            sub.add_argument("--continue-baseline", nargs=4, action="append",
+                             metavar=("ATTEMPT", "REVIEW_SHA256", "TREE", "INDEX=COUNT,..."),
+                             help="Supplement a blocked implementation review with approved base test executions")
+            sub.add_argument("--continue-question", nargs=2, metavar=("ATTEMPT", "QUESTION_SHA256"),
+                             help="Bind a reviewed compatible runtime to a waiting owner decision")
+            sub.add_argument("--continue-premerge", nargs="+", metavar="ATTEMPT",
+                             help="Deploy a reviewed runtime correction for these blocked premerge attempts")
+            sub.add_argument("--replace-stale-run", type=int, metavar="RUN_ID",
+                             help="Authorize one extra close/reopen if this run tested the previous integration")
+            sub.add_argument("--supplement-evidence", metavar="HOSTED_SHA256",
+                             help="Authorize one evidence-only review of the unchanged successful run")
+    commands.add_parser("codex").add_argument("--role", choices=("implementation", "reviewer"),
+                                              default="implementation")
+    args = parser.parse_args()
+    action = args.action
+    if action == "config":
+        configuration(args)
+    elif action == "codex":
+        local_codex(args.role)
+    elif action in ("status", "queue", "inspect", "logs"):
+        inspect_state(action, getattr(args, "issue", None))
+    elif action == "health":
+        display(operator("health"))
+    elif action == "approve":
+        approve(args.issue, args.file)
+    elif action in ("question", "answer"):
+        decision(args)
+    elif action == "retry" and args.resolved_turn:
+        turn = args.resolved_turn
+        if not THREAD_ID.fullmatch(turn):
+            raise AttemptError("Supply the exact native turn UUID")
+        inspect_state("inspect", args.issue)
+        print("Confirm the restriction has been legitimately resolved for this unchanged read-only request.")
+        if input(f"Enter 'resolved {turn}' to authorize one retry: ") != f"resolved {turn}":
+            raise AttemptError("Cancelled")
+        operator("retry", args.issue, "--resolved-turn", turn)
+    elif action in ("pause", "resume"):
+        operator(action)
+        if action == "resume":
+            ssh("sudo -n systemctl start holy-hs5.service")
+        elif args.stop:
+            ssh("sudo -n systemctl stop holy-hs5.service holy-hs5-peer.service")
+    else:
+        operator(action, args.issue)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (AttemptError, OSError, ValueError, TypeError, KeyError, EOFError, KeyboardInterrupt,
+            subprocess.CalledProcessError) as error:
+        sys.exit(str(error) or "Cancelled")

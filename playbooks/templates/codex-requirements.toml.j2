@@ -14,12 +14,15 @@ enabled = false
 ":minimal" = "read"
 {% if holy_hs5_policy | default(false) %}
 "/usr/local/lib/holy-hs5/codex" = "read"
+{% if not holy_hs5_legacy | default(false) %}
+"/etc/codex/skills" = "read"
+{% endif %}
 {% endif %}
 {% if profile == 'holy-qualification' %}
 "{{ holy_engineer_home }}" = "deny"
 "/usr/local/lib/holy-hs5/rust-1.92.0" = "read"
 "{{ holy_mountpoint }}/.holy-hs5-qualification/vendor" = "read"
-"{{ holy_mountpoint }}/.holy-hs5-qualification/output" = "write"
+"{{ holy_mountpoint }}/.holy-hs5-qualification/{{ '' if holy_hs5_legacy | default(false) else 'work/' }}output" = "write"
 "/tmp/tmux-{{ holy_dev_home.stat.uid }}" = "deny"
 {% else %}
 {% if holy_hs5_policy | default(false) %}

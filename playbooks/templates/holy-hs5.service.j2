@@ -1,12 +1,18 @@
 [Unit]
-Description=Holy-server approved Borrowser issue execution
+Description=Holy-server approved issue execution
 After=network-online.target srv-engineering.mount
 Wants=network-online.target
 ConditionPathIsMountPoint=/srv/engineering
+{% if item == 'holy-hs5' %}
+Wants=holy-hs5-peer.service
+{% else %}
+PartOf=holy-hs5.service
+After=holy-hs5.service
+{% endif %}
 
 [Service]
 Type=exec
-Slice=user-{{ holy_dev_home.stat.uid }}.slice
+Slice=user-{{ holy_dev_home.stat.uid }}-hs5.slice
 # The system manager defaults to root. Explicit User=root strips CAP_SETUID
 # with ProtectKernelTunables and NoNewPrivileges on Ubuntu 24.04.
 Group=root
@@ -23,10 +29,18 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectControlGroups=yes
 ProtectKernelTunables=yes
+# Codex needs a procfs without locked child mounts to mount a fresh /proc
+# in its own PID namespace. Keep the non-recursive bind behind root:0700,
+# outside both managed profiles. The worker's normal /proc stays protected.
+BindPaths=/proc:/var/lib/holy-hs5/proc:norbind
 PrivateTmp=yes
 BindPaths={{ holy_mountpoint }}
+BindPaths={{ holy_mountpoint }}/.holy-hs5-qualification/{{ item }}:{{ holy_mountpoint }}/.holy-hs5-qualification/work
 ReadWritePaths={{ holy_mountpoint }} /var/lib/holy-hs5
 BindReadOnlyPaths=/etc/holy-hs5/codex.toml:{{ holy_engineer_home }}/.codex/config.toml
+BindReadOnlyPaths=/etc/holy-hs5/active/skills:/etc/codex/skills
+BindReadOnlyPaths=/etc/holy-hs5/active/agents:{{ holy_engineer_home }}/.codex/agents
+InaccessiblePaths=-{{ holy_engineer_home }}/.agents/skills -{{ holy_engineer_home }}/.codex/skills
 InaccessiblePaths=-{{ holy_engineer_home }}/.config/gh -{{ holy_engineer_home }}/.ssh -{{ holy_engineer_home }}/.codex/rules -{{ holy_mountpoint }}/.holy-backup-credentials
 CPUAccounting=yes
 MemoryAccounting=yes
