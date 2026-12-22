@@ -36,6 +36,10 @@ BindPaths=/proc:/var/lib/holy-hs5/proc:norbind
 PrivateTmp=yes
 BindPaths={{ holy_mountpoint }}
 BindPaths={{ holy_mountpoint }}/.holy-hs5-qualification/{{ item }}:{{ holy_mountpoint }}/.holy-hs5-qualification/work
+{% if holy_hs5_short_tmp | default(false) %}
+BindPaths={{ holy_mountpoint }}/.holy-hs5-qualification/{{ item }}:/hq
+ReadWritePaths=/hq
+{% endif %}
 ReadWritePaths={{ holy_mountpoint }} /var/lib/holy-hs5
 BindReadOnlyPaths=/etc/holy-hs5/codex.toml:{{ holy_engineer_home }}/.codex/config.toml
 BindReadOnlyPaths=/etc/holy-hs5/requirements.toml:/etc/codex/requirements.toml

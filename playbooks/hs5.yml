@@ -16,7 +16,12 @@
     holy_hs5_archive: /var/cache/holy-hs5-codex-0.175.0.tar.gz
     holy_hs5_continuing: >-
       {{ holy_hs5_premerge is defined or holy_hs5_question is defined
-         or holy_hs5_turn is defined or holy_hs5_baseline is defined }}
+         or holy_hs5_turn is defined or holy_hs5_baseline is defined
+         or holy_hs5_qualification_recovery is defined }}
+    holy_hs5_short_tmp: >-
+      {{ not holy_hs5_continuing or holy_hs5_qualification_recovery is defined or
+         '"/hq/runtime" = "write"' in
+         (holy_hs5_existing_worker_policy.content | default('') | b64decode).splitlines() }}
     # Continuations keep the policy digests that belong to their installed revision.
     holy_hs5_standard_policy: >-
       {{ not holy_hs5_continuing or
@@ -38,7 +43,15 @@
         that:
           - groups['holy_server'] == ['holy-server']
           - ansible_user == 'holy-admin'
-          - holy_hs5_retain_policy is not defined or (holy_hs5_question is defined and holy_hs5_retain_policy is match('^[a-f0-9]{64}$'))
+          - >-
+            holy_hs5_retain_policy is not defined or
+            ((holy_hs5_question is defined or holy_hs5_qualification_recovery is defined) and
+             holy_hs5_retain_policy is match('^[a-f0-9]{64}$'))
+          - >-
+            holy_hs5_qualification_recovery is not defined or
+            (holy_hs5_retain_policy is defined and
+             holy_hs5_source | default('') is match('^[a-f0-9]{64}$') and
+             holy_hs5_qualification_recovery is match('^[1-9][0-9]*-[1-9][0-9]*-[a-f0-9]{8}:[a-f0-9]{64}$'))
           - >-
             holy_hs5_migration is not defined or
             (holy_hs5_question is defined and holy_hs5_retain_policy is not defined and
@@ -100,6 +113,29 @@
         that:
           - holy_hs5_service_state.stdout_lines | difference(['inactive', 'failed', '']) | length == 0
 
+    - name: Read both installed units before qualification recovery
+      when: holy_hs5_qualification_recovery is defined
+      ansible.builtin.slurp:
+        src: "/etc/systemd/system/{{ item }}.service"
+      loop: [holy-hs5, holy-hs5-peer]
+      register: holy_hs5_recovery_units
+
+    - name: Require the existing worker controls apart from the private bind
+      when: holy_hs5_qualification_recovery is defined
+      ansible.builtin.assert:
+        that:
+          - (item.content | b64decode) in [rendered, rendered | replace(runtime_bind, '')]
+      vars:
+        rendered: >-
+          {{ lookup('ansible.builtin.template', 'templates/holy-hs5.service.j2',
+                    template_vars={'item': item.item, 'holy_hs5_short_tmp': true}) }}
+        runtime_bind: |
+          BindPaths={{ holy_mountpoint }}/.holy-hs5-qualification/{{ item.item }}:/hq
+          ReadWritePaths=/hq
+      loop: "{{ holy_hs5_recovery_units.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item }}"
+
     - name: Check for an existing HS5 ledger
       ansible.builtin.stat:
         path: "{{ holy_mountpoint }}/.holy-hs5/ledger.json"
@@ -115,7 +151,8 @@
             import hashlib, json, subprocess, sys, runpy
             from pathlib import Path
             proposed = json.load(sys.stdin)
-            installed = json.loads(Path('/etc/holy-hs5/settings.json').read_bytes()).get('target')
+            settings = json.loads(Path('/etc/holy-hs5/settings.json').read_bytes())
+            installed = settings.get('target')
             if installed is None:
                 # The original single-project installation held these in the program.
                 prior = runpy.run_path('/usr/local/lib/holy-hs5/holy-hs5.py')
@@ -131,7 +168,12 @@
             migrating = bool(sys.argv[5]) if len(sys.argv) > 5 else False
             pending = [entry.split(':') for entry in sys.argv[6].split('+') if entry]
             baselines = [entry.split(':') for entry in sys.argv[7].split('+') if entry]
+            recovery = sys.argv[8].split(':') if sys.argv[8] else []
+            retained = sys.argv[9]
+            source = sys.argv[10]
             checkpoints = {entry[0]: entry for entry in pending + baselines}
+            if recovery and (premerge or replace or supplement or question or migrating or checkpoints or proposed != installed):
+                raise SystemExit('Qualification recovery must retain this target and be the only continuation')
             retaining_denial = bool(question and checkpoints)
             if checkpoints and (premerge or replace or supplement or migrating
                                 or (question and (baselines or question.partition(':')[0] in checkpoints))
@@ -157,6 +199,26 @@
                     continue
                 p = record.get('progress', {})
                 verdict = p['turns'][-1].get('verdict') if p.get('turns') else None
+                if recovery and record['id'] == recovery[0]:
+                    digest = hashlib.sha256((json.dumps(record, sort_keys=True, ensure_ascii=True) + '\n').encode()).hexdigest()
+                    policy = Path('/etc/holy-hs5/requirements.toml').read_bytes()
+                    prior = policy.removesuffix(b'\n[permissions.holy-checks.filesystem]\n'
+                                                b'"/hq/runtime" = "write"\n"/hq/runtime/.git" = "write"\n')
+                    old_digest = hashlib.sha256(prior).hexdigest()
+                    active = Path('/etc/holy-hs5/active').resolve().name
+                    bound = p.get('continuation', {}).get('revision', record['approved']['configuration'])
+                    if (digest != recovery[1] or record['status'] != 'blocked' or not p.get('finished')
+                            or p.get('pending') or (p.get('stage'), p.get('role'), verdict) != ('implementation', 'reviewer', 'BLOCKED')
+                            or record['approved'] != state['approvals'].get(key) or 'publication' in record
+                            or 'qualification_recovery' in p or record.get('cancel') or record.get('draft_pending')
+                            or state['hold'] or state['configurations'].get(retained) != bound
+                            or active not in (retained, source) or source in state['configurations']
+                            or (active != retained and prior == policy)
+                            or p['candidate']['environment']['policy'] != old_digest
+                            or settings.get('checks_policy_digest') not in (old_digest, hashlib.sha256(policy).hexdigest())):
+                        raise SystemExit('Qualification recovery does not match the retained checkpoint and worker policy')
+                    recovery = []
+                    continue
                 if record['id'] in checkpoints:
                     entry = checkpoints.pop(record['id'])
                     native = (record.get('inference') or [{}])[-1]
@@ -325,7 +387,7 @@
                         record['status'] in ('creating', 'running', 'qualifying', 'stopping',
                                              'premerge-approved', 'merge-ready')):
                     raise SystemExit('Finish or explicitly withdraw the bound issue #' + key)
-            if premerge or question or checkpoints:
+            if premerge or question or checkpoints or recovery:
                 raise SystemExit('Recovery does not match the retained attempts')
           - "{{ holy_hs5_premerge | default('') }}"
           - "{{ holy_hs5_stale_run | default(0) | string }}"
@@ -334,6 +396,9 @@
           - "{{ holy_hs5_migration | default('') }}"
           - "{{ holy_hs5_turn | default('') }}"
           - "{{ holy_hs5_baseline | default('') }}"
+          - "{{ holy_hs5_qualification_recovery | default('') }}"
+          - "{{ holy_hs5_retain_policy | default('') }}"
+          - "{{ holy_hs5_source | default('') }}"
         stdin: "{{ holy_target | to_json }}"
       when: holy_existing_ledger.stat.exists
       changed_when: false
@@ -422,6 +487,25 @@
         src: /etc/codex/requirements.toml
       register: holy_hs5_existing_policy
 
+    - name: Find the installed worker policy for compatible continuation
+      ansible.builtin.stat:
+        path: /etc/holy-hs5/requirements.toml
+      register: holy_hs5_previous_worker_policy
+      when: holy_hs5_continuing
+
+    - name: Read the installed worker policy for compatible continuation
+      ansible.builtin.slurp:
+        src: /etc/holy-hs5/requirements.toml
+      register: holy_hs5_existing_worker_policy
+      when: holy_hs5_continuing and holy_hs5_previous_worker_policy.stat.exists
+
+    - name: Read unchanged settings for qualification recovery
+      ansible.builtin.slurp:
+        src: /etc/holy-hs5/settings.json
+      register: holy_hs5_recovery_settings
+      when: holy_hs5_qualification_recovery is defined
+      no_log: true
+
     - name: Require an exact known policy before adding the read-only qualification profile
       ansible.builtin.assert:
         that:
@@ -439,6 +523,7 @@
           {{ known.policies }}
 
     - name: Install the pinned development policy and additive qualification profile
+      when: holy_hs5_qualification_recovery is not defined
       ansible.builtin.template:
         src: codex-requirements.toml.j2
         dest: /etc/codex/requirements.toml
@@ -496,7 +581,20 @@
           policy_digest: "{{ holy_hs5_policy_stat.stat.checksum }}"
           checks_policy_digest: "{{ holy_hs5_checks_stat.stat.checksum }}"
 
+    - name: Bind only the new checks policy during qualification recovery
+      when: holy_hs5_qualification_recovery is defined
+      no_log: true
+      ansible.builtin.copy:
+        content: |
+          {{ (holy_hs5_recovery_settings.content | b64decode | from_json)
+             | combine({'checks_policy_digest': holy_hs5_checks_stat.stat.checksum}) | to_nice_json }}
+        dest: /etc/holy-hs5/settings.json
+        owner: root
+        group: root
+        mode: '0600'
+
     - name: Install protected Codex automation configuration
+      when: holy_hs5_qualification_recovery is not defined
       ansible.builtin.template:
         src: hs5-codex.toml.j2
         dest: /etc/holy-hs5/codex.toml
@@ -514,6 +612,7 @@
       loop: [holy-hs5.py, hs5_runtime.py, workflow_v2.py, hs5_publication.py]
 
     - name: Install the shared engineering limits inside the HS4 user slice
+      when: holy_hs5_qualification_recovery is not defined
       ansible.builtin.template:
         src: holy-hs5.slice.j2
         dest: "/etc/systemd/system/user-{{ holy_dev_home.stat.uid }}-hs5.slice"

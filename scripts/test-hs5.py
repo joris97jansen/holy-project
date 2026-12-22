@@ -1709,6 +1709,35 @@ class HS5Tests(unittest.TestCase):
         with self.assertRaisesRegex(rt.AttemptError, "Worker Codex policy"):
             host.launchers()
 
+    def test_runtime_temporary_directory_probe(self):
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="hq") as directory:
+            root = Path(directory).resolve()
+            scratch = root / "temp"
+            scratch.mkdir(mode=0o700)
+
+            def probe(target):
+                return subprocess.run([sys.executable, "-I", "-c", hs.RUNTIME_TMP_PROBE, str(target)],
+                                      capture_output=True).returncode
+
+            self.assertEqual(probe(scratch), 0)
+            chromium_socket = hs.RUNTIME_TMP / ("x" * 60) / "DevToolsActivePort"
+            self.assertLessEqual(len(os.fsencode(chromium_socket)), 107)
+            long = scratch / ("é" * 20)
+            long.mkdir(mode=0o700)
+            self.assertNotEqual(probe(long), 0)
+            alias = root / "alias"
+            alias.symlink_to(scratch)
+            self.assertNotEqual(probe(alias), 0)
+            dotgit = root / ".git"
+            dotgit.write_text("gitdir: /elsewhere\n")
+            self.assertNotEqual(probe(scratch), 0)
+            dotgit.unlink()
+            dotgit.mkdir()
+            self.assertNotEqual(probe(scratch), 0)
+            dotgit.rmdir()
+            scratch.chmod(0o755)
+            self.assertNotEqual(probe(scratch), 0)
+
     def test_read_only_requalification_preserves_evidence_and_reviews(self):
         commands = [["cargo", "fmt", "--check"], ["cargo", "test", "--lib", "-p", "browser"],
                     ["cargo", "clippy", "--offline"]] + self.proposal()["scope"]["commands"]
@@ -1782,6 +1811,295 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual([q["status"] for q in after["qualification"]], [101, 0])
         self.assertEqual(after["status"], "blocked")
         self.assertIn("Mandatory qualification failed", after["reason"])
+
+    @staticmethod
+    def worker_state(unit, active="inactive", load="loaded"):
+        return f"Id={unit}\nLoadState={load}\nActiveState={active}\n".encode()
+
+    def test_recovery_worker_states_require_both_expected_loaded_stopped_units(self):
+        primary = self.worker_state(hs.UNIT)
+        peer = self.worker_state(hs.PEER)
+        platform = self.host.platform = Mock()
+        for separator in (b"", b"\n"):
+            platform.run.return_value = (0, primary + separator + peer)
+            self.assertTrue(self.host.workers_stopped())
+        platform.run.return_value = (0, peer + b"\n" + self.worker_state(hs.UNIT, "failed"))
+        self.assertTrue(self.host.workers_stopped())
+        for bad in (b"", primary, primary + primary, primary + peer + b"malformed\n",
+                    primary + self.worker_state("unexpected.service"),
+                    primary + self.worker_state(hs.PEER, load="not-found"),
+                    *(primary + self.worker_state(hs.PEER, state)
+                      for state in ("active", "activating", "deactivating", "reloading", "unknown", " inactive", ""))):
+            with self.subTest(output=bad):
+                platform.run.return_value = (0, bad)
+                self.assertFalse(self.host.workers_stopped())
+
+    def qualification_recovery_checkpoint(self, *answers):
+        host = self.host
+        host.platform = Mock()
+        host.platform.run.return_value = (0, self.worker_state(hs.UNIT) + b"\n" + self.worker_state(hs.PEER))
+        worker = self.root / "worker-policy"
+        worker.mkdir()
+        self.enterContext(patch.object(hs, "SETTINGS", worker / "settings.json"))
+        worker_policy = worker / "requirements.toml"
+        worker_policy.write_bytes(hs.POLICY.read_bytes())
+        host.config.update(checks_policy_digest=rt.sha(hs.POLICY.read_bytes()),
+                           implementation_seconds=120, qualification_seconds=120)
+        definitions = self.root / "definitions"
+        shutil.copytree(hs.WORKFLOW, definitions)
+        config = definitions / "config.toml"
+        config.write_text(re.sub(r'^model = ".*"$', 'model = "gpt-6.3-astra"', config.read_text(), flags=re.M))
+        old_programs = dict(host.workflow_config()["programs"], **{"holy-hs5.py": "a"*64})
+        old = hs.workflow.load(definitions, host.config, previous_programs=old_programs)
+        commands = [["cargo", "fmt", "--check"], ["cargo", "clippy", "--offline"]] + self.proposal()["scope"]["commands"]
+        report = dict(artifact="Read-only qualification report", owner_action="")
+        with patch.object(host, "workflow_config", return_value=old):
+            self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate,
+                           self.review("BLOCKED", B=["first infrastructure failure"], owner_action="Repair"),
+                           report, self.review("BLOCKED", B=["remaining infrastructure failure"]), *answers)
+            host.poll()
+            info = host.owner_question(host.state(), 42)
+            host.answer(42, dict(binding=info["binding"], response="One unchanged rerun",
+                                 requalify=info["reviewed_tree"]))
+            with host.ledger.transaction(write=True) as state:
+                state["attempts"]["42"][-1]["progress"]["continuation"] = dict(
+                    previous="0"*64, revision=old["revision"], at=0)
+            host.poll()
+        before = self.current()
+        progress = before["progress"]
+        self.assertEqual(before["status"], "blocked", before.get("reason"))
+        self.assertEqual([q["status"] for q in progress["candidate"]["qualification"]], [0, 101, 0])
+        self.assertEqual(len(progress["owner_answers"]), 1)
+        review = progress["turns"][-1]["sha256"]
+        grant = hs.workflow.qualification_recovery(before, review, 1)
+        for bad_review, bad_index in ((review, 2), ("0"*64, 1)):
+            with self.assertRaises(rt.AttemptError):
+                hs.workflow.qualification_recovery(before, bad_review, bad_index)
+        worker_policy.write_bytes(hs.POLICY.read_bytes() + hs.RUNTIME_TMP_RULE)
+        host.config["checks_policy_digest"] = rt.sha(worker_policy.read_bytes())
+        new = host.workflow_config(definitions)
+        root = self.root / "revisions"
+        shutil.copytree(definitions, root / new["source"])
+        shutil.copytree(definitions, root / old["source"])
+        active = self.root / "active"
+        active.symlink_to(root / old["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=active, REVISIONS=root))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={old["source"]: old["revision"]})
+        return before, dict(source=new["source"], rollback=False, previous_programs=old_programs,
+                            qualification_recovery=grant)
+
+    def request_qualification_recovery(self, attempt, action):
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=self.number,
+                                                     qualification_recovery=(attempt, action)))
+
+    def run_recovery_preflight(self, attempt):
+        host = self.host
+        with host.ledger.transaction(write=True) as state:
+            state["paused"] = False
+        self.request_qualification_recovery(attempt, "preflight")
+        host.poll()
+        ready = self.current()
+        self.assertEqual(ready["status"], "blocked", ready["reason"])
+        self.assertEqual(ready["progress"]["qualification_recovery"]["state"], "ready", ready["reason"])
+        return ready
+
+    def test_infrastructure_recovery_preserves_full_run_and_independent_review(self):
+        before, request = self.qualification_recovery_checkpoint(
+            dict(artifact="Reviewed rerun evidence", owner_action=""), self.review(),
+            self.architecture(), self.review(hs.workflow.FINAL))
+        host = self.host
+        old = before["progress"]
+        folder = host.evidence_dir(before)
+        saved = {file: file.read_bytes() for file in folder.iterdir()}
+        for key, value in (("base", "a"*40), ("index", "b"*40), ("manifest", "c"*64),
+                           ("patch", "d"*64), ("authorization", "e"*64), ("failed_index", 0),
+                           ("implementation_left", 1), ("corrections", {})):
+            with self.subTest(key=key), self.assertRaises(rt.AttemptError):
+                host.activate(dict(request, qualification_recovery=request["qualification_recovery"] | {key: value}))
+        with patch.dict(host.config, poll_seconds=600), self.assertRaisesRegex(rt.AttemptError, "registered"):
+            host.activate(request)
+        worker_policy = hs.SETTINGS.with_name("requirements.toml")
+        policy_data = worker_policy.read_bytes()
+        worker_policy.write_bytes(b"# unrelated policy change\n" + policy_data)
+        with patch.dict(host.config, checks_policy_digest=rt.sha(worker_policy.read_bytes())):
+            with self.assertRaisesRegex(rt.AttemptError, "Only the private runtime"):
+                host.activate(request)
+        worker_policy.write_bytes(policy_data)
+        inactive = host.platform.run.return_value
+        host.platform.run.return_value = (0, self.worker_state(hs.UNIT, "active") + b"\n" + self.worker_state(hs.PEER))
+        with self.assertRaisesRegex(rt.AttemptError, "Stop both workers"):
+            host.activate(request)
+        host.platform.run.return_value = inactive
+        with host.ledger.transaction(write=True) as state:
+            state["approvals"]["43"] = before["approved"]
+        with self.assertRaisesRegex(rt.AttemptError, "Configuration pinned"):
+            host.activate(request)
+        with host.ledger.transaction(write=True) as state:
+            state["approvals"].pop("43")
+        source = Path(before["workspace"]) / self.candidate_path
+        data = source.read_bytes()
+        source.write_bytes(b"drift")
+        with self.assertRaisesRegex(rt.AttemptError, "Source or index"):
+            host.activate(request)
+        source.write_bytes(data)
+        rev = host.activate(request)
+        authorized = self.current()
+        self.assertEqual(authorized["status"], "blocked")
+        for key in ("qualification_left", "implementation_left", "authorization_revision", "thread", "reviewer_thread"):
+            self.assertEqual(before[key], authorized[key], key)
+        self.assertEqual(authorized["progress"]["continuation_history"][-1], old["continuation"])
+        self.assertEqual(authorized["progress"]["corrections"], old["corrections"])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(request)
+        with self.assertRaises(rt.AttemptError):
+            self.request_qualification_recovery(before["id"], "execute")
+        ready = self.run_recovery_preflight(before["id"])
+        self.assertEqual(ready["qualification"], before["qualification"])
+        self.assertEqual(ready["inference"], before["inference"])
+        self.assertEqual(saved, {file: file.read_bytes() for file in folder.iterdir()})
+        with patch.object(host, "qualify_changes") as qualify:
+            host.poll()
+            qualify.assert_not_called()
+        self.request_qualification_recovery(before["id"], "execute")
+        with self.assertRaises(rt.AttemptError):
+            self.request_qualification_recovery(before["id"], "execute")
+        run = rt.Runner.run
+
+        def restored(runner, argv, cwd, **kwargs):
+            if argv[-2:] == ["clippy", "--offline"]:
+                return 0, b"restored"
+            return run(runner, argv, cwd, **kwargs)
+
+        with patch.object(rt.Runner, "run", restored):
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        self.assertEqual(after["progress"]["qualification_recovery"]["state"], "passed")
+        self.assertEqual(after["progress"]["corrections"], old["corrections"])
+        self.assertLess(after["implementation_left"], before["implementation_left"])
+        self.assertLess(after["qualification_left"], before["qualification_left"])
+        self.assertEqual(saved, {file: file.read_bytes() for file in saved})
+        new = after["progress"]["candidate"]
+        self.assertNotEqual(new["environment"]["policy"], old["candidate"]["environment"]["policy"])
+        self.assertEqual([q["status"] for q in new["qualification"]], [0, 0, 0])
+        self.assertEqual(new["source_tree"], old["candidate"]["source_tree"])
+        for i, role in enumerate(("implementation", "reviewer"), len(before["inference"])):
+            entry = after["inference"][i]
+            self.assertEqual((entry["configuration"], entry["role"], entry["writable"]), (rev, role, False))
+            self.assertEqual(entry["role_settings"]["model"], "gpt-6.3-astra")
+            self.assertIn("Verify actual execution", self.calls[i].implement.call_args.args[0])
+
+    def test_failed_infrastructure_recovery_remains_blocked(self):
+        before, request = self.qualification_recovery_checkpoint()
+        host = self.host
+        host.activate(request)
+        self.run_recovery_preflight(before["id"])
+        self.request_qualification_recovery(before["id"], "execute")
+        host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "blocked")
+        self.assertEqual(after["inference"], before["inference"])
+        self.assertEqual(after["progress"]["qualification_recovery"]["state"], "failed")
+        self.assertEqual([q["status"] for q in after["progress"]["candidate"]["qualification"]], [0, 101, 0])
+        with patch.object(host, "qualify_changes") as qualify:
+            host.poll()
+            qualify.assert_not_called()
+        for action in ("preflight", "execute"):
+            with self.assertRaises(rt.AttemptError):
+                self.request_qualification_recovery(before["id"], action)
+
+    def test_interrupted_infrastructure_recovery_cannot_reexecute_after_restart(self):
+        before, request = self.qualification_recovery_checkpoint()
+        host = self.host
+        host.activate(request)
+        self.run_recovery_preflight(before["id"])
+        self.request_qualification_recovery(before["id"], "execute")
+        run = rt.Runner.run
+
+        def interrupt(runner, argv, cwd, **kwargs):
+            if argv[-2:] == ["fmt", "--check"]:
+                raise KeyboardInterrupt
+            return run(runner, argv, cwd, **kwargs)
+
+        with patch.object(rt.Runner, "run", interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                host.poll()
+        interrupted = self.current()
+        self.assertEqual(interrupted["status"], "qualifying")
+        self.assertEqual(interrupted["progress"]["qualification_recovery"]["state"], "executing")
+        host.recover()
+        after = self.current()
+        self.assertEqual(after["status"], "blocked")
+        self.assertEqual(after["inference"], before["inference"])
+        self.assertEqual(after["progress"]["qualification_recovery"]["state"], "failed")
+        self.assertLessEqual(after["qualification_left"], before["qualification_left"])
+        with patch.object(host, "qualify_changes") as qualify:
+            host.poll()
+            qualify.assert_not_called()
+
+    def test_recovery_preflight_failure_and_interruption_preserve_unused_authorization(self):
+        before, request = self.qualification_recovery_checkpoint()
+        host = self.host
+        host.activate(request)
+        with host.ledger.transaction(write=True) as state:
+            state["paused"] = False
+        run = rt.Runner.run
+        for interrupted in (False, True):
+            def unavailable(runner, argv, cwd, **kwargs):
+                if hs.RUNTIME_TMP_PROBE in argv:
+                    if interrupted:
+                        raise KeyboardInterrupt
+                    return 1, b"runtime unavailable"
+                return run(runner, argv, cwd, **kwargs)
+
+            self.request_qualification_recovery(before["id"], "preflight")
+            with patch.object(rt.Runner, "run", unavailable):
+                if interrupted:
+                    with self.assertRaises(KeyboardInterrupt):
+                        host.poll()
+                    host.recover()
+                else:
+                    host.poll()
+            after = self.current()
+            self.assertEqual(after["status"], "blocked")
+            self.assertEqual(after["progress"]["qualification_recovery"]["state"], "authorized")
+            self.assertEqual(after["qualification"], before["qualification"])
+            self.assertEqual(after["inference"], before["inference"])
+            self.assertLess(after["qualification_left"], before["qualification_left"])
+            self.assertEqual(after["progress"]["corrections"], before["progress"]["corrections"])
+            with patch.object(host, "qualify_changes") as qualify:
+                host.poll()
+                qualify.assert_not_called()
+            with self.assertRaises(rt.AttemptError):
+                hs.update_controls(host, SimpleNamespace(action="retry", issue=self.number))
+        self.run_recovery_preflight(before["id"])
+
+    def test_recovery_rechecks_configuration_and_evidence_after_preflight(self):
+        before, request = self.qualification_recovery_checkpoint()
+        host = self.host
+        host.activate(request)
+        self.run_recovery_preflight(before["id"])
+        with patch.dict(host.config, poll_seconds=600), self.assertRaises(rt.AttemptError):
+            self.request_qualification_recovery(before["id"], "execute")
+        self.request_qualification_recovery(before["id"], "execute")
+        run = rt.Runner.run
+        evidence = host.evidence_dir(before) / before["progress"]["turns"][-1]["file"]
+
+        def change_evidence(runner, argv, cwd, **kwargs):
+            self.assertNotEqual(argv[-2:], ["fmt", "--check"], "qualification crossed the execution boundary")
+            result = run(runner, argv, cwd, **kwargs)
+            if hs.RECOVERY_PROBE in argv:
+                evidence.write_bytes(b"changed")
+            return result
+
+        with patch.object(rt.Runner, "run", change_evidence):
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "blocked")
+        self.assertEqual(after["progress"]["qualification_recovery"]["state"], "authorized")
+        self.assertEqual(after["qualification"], before["qualification"])
+        self.assertEqual(after["inference"], before["inference"])
 
     def test_owner_question_continues_same_failed_candidate_after_activation(self):
         host = self.host
