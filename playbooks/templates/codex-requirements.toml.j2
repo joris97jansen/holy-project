@@ -1,5 +1,6 @@
 default_permissions = "holy-development"
-allowed_permission_profiles = { holy-development = true{% if holy_hs5_policy | default(false) %}, holy-qualification = true{% endif %} }
+{% set checks = holy_hs5_checks | default(false) %}
+allowed_permission_profiles = { holy-development = true{% if holy_hs5_policy | default(false) %}, holy-qualification = true{% if checks %}, holy-checks = true{% endif %}{% endif %} }
 allowed_approval_policies = ["on-request"]
 allowed_approvals_reviewers = ["user"]
 allowed_login_methods = ["chatgpt"]
@@ -56,3 +57,21 @@ enabled = false
 ".codex" = "read"
 ".aws" = "read"
 {% endfor %}
+{% if checks %}
+
+# Require the isolated proxy even if a caller omits its feature flag.
+[features]
+network_proxy = true
+
+# Only the dispatcher's offline checks need sandbox-local listeners.
+[permissions.holy-checks]
+extends = "holy-qualification"
+
+[permissions.holy-checks.network]
+enabled = true
+allow_local_binding = true
+allow_upstream_proxy = false
+enable_socks5 = false
+enable_socks5_udp = false
+domains = {}
+{% endif %}

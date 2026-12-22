@@ -20,6 +20,8 @@ The controller is an SSH client with an Ansible checkout. Neither role runs on t
 
 The coordinator captures Git trees, modes, patches and command outcomes. It reconstructs the tree for offline qualification without the writer's Git metadata or build products. Source is read-only. Only designated build output is writable. An approved baseline comparison runs against the original base when required.
 
+The worker services mount a separately hashed Codex policy read-only. Only dispatcher checks select `holy-checks`, which inherits the qualification filesystem rules. The pinned Linux sandbox uses a private network namespace per command and a required managed proxy with an empty domain allowlist, upstream forwarding disabled and SOCKS disabled. Tests can use loopback within that namespace. The writer and read-only review profiles keep networking disabled.
+
 [Publication](../scripts/hs5_publication.py) binds an authorized commit to the issue branch and draft. A restart can reconcile a completed write against that exact target. Updates fast-forward the branch. Hosted results must match the candidate head, workflow, check suite and integration. A regenerated synthetic merge is equivalent only with identical ordered parents and Git tree. The record keeps the actual tested commit.
 
 The host-local generation checkpoint detects stale ledger restores. It does not replace the encrypted backup. Keep the [controller and server recovery procedures](recovery.md) separate.

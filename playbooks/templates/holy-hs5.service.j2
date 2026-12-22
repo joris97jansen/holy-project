@@ -38,6 +38,7 @@ BindPaths={{ holy_mountpoint }}
 BindPaths={{ holy_mountpoint }}/.holy-hs5-qualification/{{ item }}:{{ holy_mountpoint }}/.holy-hs5-qualification/work
 ReadWritePaths={{ holy_mountpoint }} /var/lib/holy-hs5
 BindReadOnlyPaths=/etc/holy-hs5/codex.toml:{{ holy_engineer_home }}/.codex/config.toml
+BindReadOnlyPaths=/etc/holy-hs5/requirements.toml:/etc/codex/requirements.toml
 BindReadOnlyPaths=/etc/holy-hs5/active/skills:/etc/codex/skills
 BindReadOnlyPaths=/etc/holy-hs5/active/agents:{{ holy_engineer_home }}/.codex/agents
 InaccessiblePaths=-{{ holy_engineer_home }}/.agents/skills -{{ holy_engineer_home }}/.codex/skills

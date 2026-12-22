@@ -442,6 +442,23 @@
         checksum_algorithm: sha256
       register: holy_hs5_policy_stat
 
+    - name: Install the additional checks profile only for supervised workers
+      ansible.builtin.template:
+        src: codex-requirements.toml.j2
+        dest: /etc/holy-hs5/requirements.toml
+        owner: root
+        group: root
+        mode: '0644'
+      vars:
+        holy_hs5_policy: true
+        holy_hs5_checks: true
+
+    - name: Checksum the worker policy
+      ansible.builtin.stat:
+        path: /etc/holy-hs5/requirements.toml
+        checksum_algorithm: sha256
+      register: holy_hs5_checks_stat
+
     - name: Install protected dispatcher settings
       when: holy_hs5_retain_policy is not defined
       no_log: true
@@ -463,6 +480,7 @@
           available_mib: "{{ holy_hs5_available_mib | default(3072) | int }}"
           backlog: "{{ holy_hs5_backlog | default(2) | int }}"
           policy_digest: "{{ holy_hs5_policy_stat.stat.checksum }}"
+          checks_policy_digest: "{{ holy_hs5_checks_stat.stat.checksum }}"
 
     - name: Install protected Codex automation configuration
       ansible.builtin.template:
