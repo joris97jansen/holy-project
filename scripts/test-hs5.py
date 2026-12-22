@@ -105,7 +105,7 @@ def fake_agent(mode, log):
 def fake_qualifier():
     separator = sys.argv.index("--")
     options, command = sys.argv[1:separator], sys.argv[separator+1:]
-    if options[:4] != ["sandbox", "--include-managed-config", "-P", "holy-qualification"]:
+    if options[:6] != ["sandbox", "--include-managed-config", "-P", "holy-checks", "--enable", "network_proxy"]:
         sys.exit("Missing qualification permissions")
     if any(key in os.environ for key in ("GH_TOKEN", "OPENAI_API_KEY", "SSH_AUTH_SOCK")):
         sys.exit("Unexpected credentials")
@@ -1554,6 +1554,7 @@ class HS5Tests(unittest.TestCase):
         unit = (SCRIPT.parent.parent / "playbooks/templates/holy-hs5.service.j2").read_text()
         self.assertIn("ProtectKernelTunables=yes", unit)
         self.assertIn("BindPaths=/proc:/var/lib/holy-hs5/proc:norbind", unit)
+        self.assertIn("BindReadOnlyPaths=/etc/holy-hs5/requirements.toml:/etc/codex/requirements.toml", unit)
         self.assertNotIn("CAP_SYS_ADMIN", unit)
         with patch.object(self.host.worker, "run", return_value=(0, b"/usr/bin/readlink\n")) as run:
             self.host.check_clippy_environment()
@@ -1561,16 +1562,111 @@ class HS5Tests(unittest.TestCase):
             self.assertEqual(commands[0][-2:], ["/usr/bin/readlink", "/proc/self/exe"])
             self.assertEqual(commands[1][-2:], [hs.RUST / "clippy-driver", "--version"])
             for command in commands:
-                self.assertEqual(command[:5], [hs.CODEX, "sandbox", "--include-managed-config", "-P", "holy-qualification"])
+                self.assertEqual(command[:7], [hs.CODEX, "sandbox", "--include-managed-config", "-P",
+                                               "holy-checks", "--enable", "network_proxy"])
             run.return_value = (0, b"")
             with self.assertRaisesRegex(rt.AttemptError, "/proc/self/exe"):
                 self.host.check_clippy_environment()
 
+    def test_worker_requires_bound_policy_and_keeps_host_policy_separate(self):
+        host = self.host
+        worker = self.root / "worker"
+        worker.mkdir()
+        self.enterContext(patch.object(hs, "SETTINGS", worker / "settings.json"))
+        policy = worker / "requirements.toml"
+        policy.write_bytes(b"worker policy")
+        host.config["checks_policy_digest"] = rt.sha(policy.read_bytes())
+        host.launchers()
+        host.scope = worker
+        with self.assertRaisesRegex(rt.AttemptError, "Managed Codex policy"):
+            host.launchers()
+        hs.POLICY.write_bytes(policy.read_bytes())
+        host.launchers()
+        policy.write_bytes(b"unexpected change")
+        with self.assertRaisesRegex(rt.AttemptError, "Worker Codex policy"):
+            host.launchers()
+
+    def test_read_only_requalification_preserves_evidence_and_reviews(self):
+        commands = [["cargo", "fmt", "--check"], ["cargo", "test", "--lib", "-p", "browser"],
+                    ["cargo", "clippy", "--offline"]] + self.proposal()["scope"]["commands"]
+        blocked = self.review("BLOCKED", B=["incomplete qualification"], owner_action="Restore environment")
+        self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate, blocked,
+                       dict(artifact="Updated report", owner_action=""), self.review(),
+                       self.architecture(), self.review(hs.workflow.FINAL))
+        host = self.host
+        host.poll()
+        before = self.current()
+        self.assertEqual(before["status"], "awaiting", before.get("reason"))
+        p = before["progress"]
+        folder = host.evidence_dir(before)
+        saved = {path: path.read_bytes() for path in folder.iterdir()}
+        tree = p["candidate"]["source_tree"]
+        decision = dict(binding=host.owner_question(host.state(), 42)["binding"],
+                        requalify=tree, response="Rerun unchanged checks")
+        for change in (dict(requalify="0"*40), dict(extend_qualification=1), dict(extend_corrections=1)):
+            with self.assertRaises(rt.AttemptError):
+                host.answer(42, decision | change)
+        source = Path(before["workspace"]) / self.candidate_path
+        original = source.read_bytes()
+        source.write_bytes(b"drift")
+        with self.assertRaisesRegex(rt.AttemptError, "Source or index"):
+            host.answer(42, decision)
+        source.write_bytes(original)
+        host.answer(42, decision)
+        with self.assertRaises(rt.AttemptError):
+            host.answer(42, decision)
+        # The same command now succeeds in the corrected environment.
+        run = rt.Runner.run
+        def restored(runner, argv, cwd, **kwargs):
+            if argv[-2:] == ["clippy", "--offline"]:
+                return 0, b"restored"
+            return run(runner, argv, cwd, **kwargs)
+        with patch.object(rt.Runner, "run", restored):
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "publishing", after.get("reason"))
+        for key in ("id", "base", "approved", "thread", "reviewer_thread", "authorization_revision"):
+            self.assertEqual(before[key], after[key])
+        latest = after["progress"]
+        for key in ("scope", "corrections"):
+            self.assertEqual(p[key], latest[key])
+        self.assertEqual(latest["turns"][:6], p["turns"])
+        self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+        candidate = latest["candidate"]
+        for key in ("source_tree", "index_tree", "patch", "patch_sha256"):
+            self.assertEqual(candidate[key], p["candidate"][key])
+        self.assertEqual([q["argv"] for q in candidate["qualification"]], commands)
+        self.assertEqual(candidate["qualification"][1]["suites"], [dict(passed=52, failed=0, ignored=0, filtered=1)])
+        self.assertTrue(all(not call.open.call_args.kwargs["development"] for call in self.calls[6:]))
+        self.assertTrue(all(not entry["writable"] for entry in after["inference"][6:]))
+        self.assertIn("Read-only implementation report", self.calls[6].implement.call_args.args[0])
+        self.assertEqual(self.calls[7].open.call_args.args[0], before["reviewer_thread"])
+        prompt = self.calls[7].implement.call_args.args[0]
+        self.assertEqual(json.JSONDecoder().raw_decode(prompt.split("Actual candidate evidence:\n")[1])[0], candidate)
+        hs.workflow.verify_draft(after, host.answers(latest))
+
+    def test_requalification_retains_failure_runs_remaining_checks_and_blocks_approval(self):
+        commands = [["cargo", "clippy", "--offline"]] + self.proposal()["scope"]["commands"]
+        self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate,
+                       self.review("BLOCKED", B=["failed"], owner_action="Environment"),
+                       dict(artifact="Still failed", owner_action=""), self.review())
+        host = self.host
+        host.poll()
+        info = host.owner_question(host.state(), 42)
+        host.answer(42, dict(binding=info["binding"], response="Rerun", requalify=info["reviewed_tree"]))
+        host.poll()
+        after = self.current()
+        self.assertEqual([q["status"] for q in after["qualification"]], [101, 0])
+        self.assertEqual(after["status"], "blocked")
+        self.assertIn("Mandatory qualification failed", after["reason"])
+
     def test_owner_question_continues_same_failed_candidate_after_activation(self):
         host = self.host
-        current = host.workflow_config()
-        programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
+        programs = dict(host.workflow_config()["programs"], **{"holy-hs5.py": "a"*64})
         old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
+        self.enterContext(patch.object(hs, "SETTINGS", self.root / "settings.json"))
+        host.config["checks_policy_digest"] = rt.sha(hs.POLICY.read_bytes())
+        current = host.workflow_config()
         commands = [["cargo", "test"]]*5 + [["cargo", "clippy", "--offline"]]*2 + self.proposal()["scope"]["commands"]
         blocked = self.review("BLOCKED", owner_action="Restore isolated Clippy",
                               A=["repair lifecycle"], B=["test real boundaries"], C=["hosted later"])
@@ -4343,6 +4439,9 @@ class HS5Tests(unittest.TestCase):
         self.assertIn("current master", self.current()["reason"])
 
     def test_select_independent_in_order_and_keep_completed(self):
+        # Model the service's read-only policy mount during the real startup path.
+        self.enterContext(patch.object(hs, "SETTINGS", self.root / "settings.json"))
+        self.host.config["checks_policy_digest"] = rt.sha(hs.POLICY.read_bytes())
         self.host.approve(7)
         self.host.approve(2)
         self.host.approve(1, label=False)
@@ -4558,8 +4657,7 @@ class HS5Tests(unittest.TestCase):
         # Replay the reviewed lane on the original worktree.
         old_snapshot = self.host.snapshot(attempt, export=True)
         self.assertNotIn("ignored.txt", [row.split("\t")[-1] for row in old_snapshot["numstat"].split("\0")])
-        old_lane = [hs.CODEX, "sandbox", "--include-managed-config", "-P", "holy-qualification",
-                    "--", "/usr/bin/python3", "ignored"]
+        old_lane = [*self.host.qualification_sandbox(original), "/usr/bin/python3", "ignored"]
         self.assertEqual(self.host.worker.run(old_lane, original, check=False)[0], 0)
         self.assertEqual(self.host.snapshot(attempt, export=True), old_snapshot)
         (original / "ignored.txt").unlink()

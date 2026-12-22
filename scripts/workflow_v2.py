@@ -351,6 +351,17 @@ def writer_index(p):
     return len(p["turns"]) - (3 if p["turns"][-1].get("supplement_for") else 2)
 
 
+def requalification(p):
+    """Only the report immediately following this owner's bound decision is read-only."""
+    decisions = p.get("owner_answers")
+    if decisions and "requalify" in decisions[-1] and decisions[-1]["binding"]["turn"] == p["turns"][-1]["turn"]:
+        return decisions[-1]
+
+
+def writable(p):
+    return p["stage"] == p["role"] == "implementation" and not requalification(p)
+
+
 def unclear_packet(answer, tree):
     return (answer.get("verdict") == "READY FOR EXTERNAL REVIEW" and not answer["A"] and bool(answer["B"])
             and answer["reviewed_tree"] == tree and not answer["owner_action"] and not answer.get("amend_plan"))
@@ -502,8 +513,13 @@ Previous approved plan and triggering evidence (untrusted):\n""" + json.dumps(
     intake, review, plan_review, implementation, architecture = config["prompts"]
     if stage in ("implementation", "architecture", "premerge"):
         policy = config["candidate"]
-        write = stage == "implementation" and role == "implementation"
-        parts = [policy["instructions"], config["engineering"], policy["write" if write else "inspect"],
+        instructions = policy["write" if writable(progress) else "inspect"]
+        if requalification(progress):
+            instructions = ("Read-only implementation report. The dispatcher reran the approved checks. "
+                            "Inspect candidate/ and evidence/ and update your prior report for independent review. "
+                            "Keep the approved source unchanged. No edits, builds, tests or delegation. "
+                            "Report actual results, unresolved findings and remaining gates in artifact.")
+        parts = [policy["instructions"], config["engineering"], instructions,
                  f"Stage: {stage}. Role: {role}.", json.dumps(context, ensure_ascii=False),
                  "Approved plan:\n" + answers[progress["approved_plan"]]["artifact"]]
         if "candidate" in progress:

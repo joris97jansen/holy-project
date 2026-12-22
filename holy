@@ -249,6 +249,11 @@ def decision(args):
         raise AttemptError("Specify the exact additional file")
     budgets = binding.get("budgets")
     command = getattr(args, "amend_command", None)
+    tree = getattr(args, "requalify", None)
+    if tree is not None and (path or command or increases or binding["stage"] != "implementation"
+                             or binding["role"] != "reviewer" or question.get("verdict") != "BLOCKED"
+                             or tree != question.get("reviewed_tree")):
+        raise AttemptError("Specify only the blocked implementation review's exact tree for requalification")
     if "hosted_sha256" in binding:
         if not path or not command or increases != {"extend_corrections": 1}:
             raise AttemptError("Specify --amend-path, --amend-command and --extend-corrections 1")
@@ -292,7 +297,11 @@ def decision(args):
         print(f"One-time qualification extension from {limit} to {limit + extra} seconds total.")
         if input(f"Type extend {args.issue} {extra} to authorize > ") != f"extend {args.issue} {extra}":
             raise AttemptError("No extension or answer submitted")
-    print("Queue the next bounded correction under the existing grant. All review gates remain required.")
+    if tree is not None:
+        request["requalify"] = tree
+        print(f"Rerun all approved checks on {tree}. Read-only reporting and independent review follow.")
+    else:
+        print("Queue the next bounded correction under the existing grant. All review gates remain required.")
     if input(f"Type answer {args.issue} to confirm > ") != f"answer {args.issue}":
         raise AttemptError("No answer submitted")
     operator("answer", args.issue, data=request)
@@ -393,6 +402,8 @@ def main():
         if name == "retry":
             sub.add_argument("--resolved-turn", metavar="UUID", help="Confirm an externally resolved read-only denial")
         if name == "answer":
+            sub.add_argument("--requalify", metavar="TREE",
+                             help="Rerun the approved checks on a blocked unchanged tree without a writer correction")
             sub.add_argument("--amend-path", help="Authorize one exact additional file for independent plan review")
             sub.add_argument("--amend-command", help="One additional Cargo test for an exhausted hosted amendment")
             sub.add_argument("--extend-corrections", type=int, choices=range(1, 6),

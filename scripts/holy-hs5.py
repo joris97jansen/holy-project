@@ -790,7 +790,10 @@ class Host:
             raise AttemptError("Incomplete pinned executable manifest", systemic=True)
         if self.worker.run([CODEX, "--version"], "/")[1].splitlines()[-1:] != [b"codex-cli 0.175.0"]:
             raise AttemptError("Pinned Codex version mismatch", systemic=True)
-        if sha(POLICY.read_bytes()) != self.config["policy_digest"]:
+        checks = self.config.get("checks_policy_digest")
+        if checks and sha(SETTINGS.with_name("requirements.toml").read_bytes()) != checks:
+            raise AttemptError("Worker Codex policy differs from the installed HS5 policy", systemic=True)
+        if sha(POLICY.read_bytes()) != (checks if self.scope else self.config["policy_digest"]):
             raise AttemptError("Managed Codex policy differs from the installed HS5 policy", systemic=True)
 
     def git(self, cwd, *args):
@@ -1232,6 +1235,11 @@ class Host:
                 else:
                     prior = workflow.load(WORKFLOW if migration is not None else directory, settings,
                                           previous_programs=request["previous_programs"])
+                    if (question and not migration and not checkpoints and "checks_policy_digest" in settings
+                            and state["configurations"].get(prior["source"]) != prior["revision"]):
+                        # First worker-only profile installation. Keep every original setting pinned.
+                        del settings["checks_policy_digest"]
+                        prior = workflow.load(directory, settings, previous_programs=request["previous_programs"])
                 publication.require(not request["rollback"]
                                     and state["configurations"].get(prior["source"]) == prior["revision"],
                                     "Recovery cannot change engineering definitions or settings")
@@ -1442,11 +1450,11 @@ class Host:
         return bounded_tick
 
     def qualification_sandbox(self, source):
-        return [CODEX, "sandbox", "--include-managed-config", "-P", "holy-qualification",
+        return [CODEX, "sandbox", "--include-managed-config", "-P", "holy-checks", "--enable", "network_proxy",
                 *self.settings_args(source), "--"]
 
     def qualify(self, record, candidate, exported, evidence, remaining, tick, deadline, prefix="",
-                *, baseline=False, environment=None):
+                *, baseline=False, environment=None, requalify=False):
         approved = workflow.scope(record)
         p = record.get("progress", {})
         indices = workflow.baseline_indices(p) if baseline else range(len(approved["commands"]))
@@ -1455,7 +1463,9 @@ class Host:
                 record, candidate, remaining) as (source, qualifier, verify_inputs, dependency_lock):
             sandbox = self.qualification_sandbox(source)
             system = os.uname()
-            identity = dict(platform=[system.sysname, system.release, system.machine], policy=self.config["policy_digest"],
+            identity = dict(platform=[system.sysname, system.release, system.machine],
+                            policy=self.config.get("checks_policy_digest", self.config["policy_digest"]),
+                            profile="holy-checks", sandbox="codex-cli 0.175.0",
                             environment=sha(json_bytes(qualifier.env)), cargo_lock_sha256=dependency_lock)
             if dependency_lock:
                 for tool in ("cargo", "rustc"):
@@ -1500,8 +1510,14 @@ class Host:
                 if baseline:
                     results[-1].update(index=i, inventory=test_inventory(results[-1], output))
                     continue  # Keep real baseline failures. Candidate gates still require success.
+                if requalify and command[:2] == ["cargo", "test"]:
+                    # Keep each libtest suite's actual totals, including ignored and filtered cases.
+                    summaries = re.findall(rb"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; "
+                                           rb"(\d+) ignored; \d+ measured; (\d+) filtered out", output, re.M)
+                    results[-1]["suites"] = [dict(zip(("passed", "failed", "ignored", "filtered"), map(int, row)))
+                                             for row in summaries]
                 self.ledger.update(record, qualification=results)
-                if status:
+                if status and not requalify:
                     if prefix:
                         break  # Send the failure and its log to the independent reviewer.
                     raise AttemptError(f"Qualification command {index} failed with status {status}", "failed")
@@ -1526,7 +1542,7 @@ class Host:
                                "Candidate exceeds the owner-approved paths. Review scope before continuing.")
         return source
 
-    def qualify_changes(self, record, evidence, turn, tick):
+    def qualify_changes(self, record, evidence, turn, tick, *, previous=None):
         deadline = time.monotonic() + record["qualification_left"]
 
         def remaining():
@@ -1539,11 +1555,18 @@ class Host:
         exported = self.snapshot(record, export=True, timeout=remaining(), tick=tick)
         source = self.candidate_source(record, exported)
         patch = exported["candidate_patch"].encode("utf-8", "surrogateescape")
-        name = f"candidate-{turn}.patch"
-        atomic(evidence / name, patch)
+        if previous is None:
+            name = f"candidate-{turn}.patch"
+            atomic(evidence / name, patch)
+        else:
+            name = previous["patch"]
+            if (previous["attempt"] != record["id"] or any(previous[k] != v for k, v in source.items())
+                    or previous["patch_sha256"] != sha(patch) or private_read(evidence / name, AUTHORITY_UID) != patch):
+                raise AttemptError("Requalification requires the exact retained source, index and patch")
         environment = {}
         results, lock, inventory = self.qualify(record, source, exported, evidence, remaining, tick,
-                                                deadline, prefix=f"{turn}-", environment=environment)
+                                                deadline, prefix=f"{turn}-", environment=environment,
+                                                requalify=previous is not None)
         remaining()
         record["qualification_left"] = deadline - time.monotonic()
         return dict(source, attempt=record["id"], patch=name, patch_sha256=sha(patch),
@@ -1889,7 +1912,7 @@ class Host:
             response = request.get("response") if isinstance(request, dict) else None
             hosted = "hosted_sha256" in question["binding"]
             if (not isinstance(response, str) or not response.strip() or len(response) > 4096
-                    or set(request) - {"binding", "response", "extend_qualification",
+                    or set(request) - {"binding", "response", "requalify", "extend_qualification",
                                        "extend_corrections", "extend_implementation", "amend_path", "amend_command"}
                     or ("amend_command" in request) != hosted
                     or request.get("binding") != question["binding"] or state["manual"]
@@ -1900,6 +1923,23 @@ class Host:
                     or record["implementation_left"] <= 0):
                 raise AttemptError("Stale or unauthorized answer. Inspect the current owner question.")
             budget = config["corrections"][p["stage"]]
+            if "requalify" in request:
+                candidate = p.get("candidate", {})
+                last = self.answers(p)[-1]
+                if (set(request) != {"binding", "response", "requalify"} or record["status"] != "awaiting"
+                        or (p["stage"], p["role"]) != ("implementation", "reviewer")
+                        or not record["approved"].get("scope_from_plan") or "publication" in record
+                        or last.get("verdict") != "BLOCKED" or last["A"] or not last["B"]
+                        or last.get("amend_plan") or last.get("baseline") or candidate.get("passed") is not False
+                        or not candidate["qualification"] or not candidate["qualification"][-1]["status"]
+                        or request["requalify"] != candidate["source_tree"] or record["qualification_left"] <= 0
+                        or any(a.get("requalify") == candidate["source_tree"] for a in p.get("owner_answers", []))):
+                    raise AttemptError("No eligible blocked qualification for this tree")
+                self.check_source(record)
+                p.setdefault("owner_answers", []).append(dict(request, asked=record["ended"], at=time.time()))
+                p.update(role="implementation", finished=False)
+                record.update(status="answered", reason=None)
+                return
             if hosted:
                 path, cmd = request.get("amend_path"), request["amend_command"]
                 check_paths([path])
@@ -2126,7 +2166,7 @@ class Host:
         candidate = p.get("candidate")
         return dict(attempt=record["id"], stage=p["stage"], role=p["role"], number=len(p["turns"])+1,
                     thread=record["thread" if p["role"] == "implementation" else "reviewer_thread"],
-                    writable=p["stage"] == p["role"] == "implementation",
+                    writable=workflow.writable(p),
                     base=record["base"], workspace=record["workspace"], branch=record["branch"],
                     tree=candidate["source_tree"] if candidate else record["base_tree"],
                     index=candidate["index_tree"] if candidate else record["base_tree"],
@@ -2147,7 +2187,7 @@ class Host:
         p = record["progress"]
         writer = p["role"] == "implementation"
         key = "thread" if writer else "reviewer_thread"
-        writable = writer and p["stage"] == "implementation"
+        writable = workflow.writable(p)
         history = record.setdefault("inference", [])
         pending = history[-1] if p["pending"] and history else None
         last = prior[-1]["turn"] if prior else None
@@ -2352,7 +2392,8 @@ class Host:
         while True:
             remaining()
             stage, role = progress["stage"], progress["role"]
-            development = stage == "implementation" and role == "implementation"
+            development = workflow.writable(progress)
+            recheck = workflow.requalification(progress)
             if development and progress.get("integrate") and progress["integrate"] != record["base"]:
                 check_authority(True)
                 missing = self.reconcile_candidate(record, evidence)
@@ -2392,7 +2433,13 @@ class Host:
                         or stage != "implementation" or role != "reviewer"):
                     raise AttemptError("Supplemental review checkpoint changed")
                 self.check_source(record)
-            if (development or supplement) and not progress["pending"] and workflow.baseline_indices(progress):
+            if recheck:
+                previous = progress["candidate"]
+                if (previous["source_tree"] != recheck["requalify"] or stage != role or stage != "implementation"
+                        or recheck["binding"]["sha256"] != progress["turns"][-1]["sha256"]):
+                    raise AttemptError("Requalification checkpoint changed")
+                self.check_source(record)
+            if (development or supplement or recheck) and not progress["pending"] and workflow.baseline_indices(progress):
                 check_authority(True)
                 self.ledger.update(record, status="qualifying", phase_started=time.time(), implementation_left=remaining())
                 left = self.qualify_base(record, evidence, tick)
@@ -2404,6 +2451,23 @@ class Host:
                 self.ledger.update(record, status="running", phase_started=time.time(),
                                    qualification_left=left, progress=progress)
                 verify_candidate()
+            if recheck and not progress["pending"] and "manifest" not in recheck:
+                check_authority(True)
+                turn = len(answers) + 1
+                if ((evidence / f"candidate-{turn}.json").exists()
+                        or sha(json_bytes(previous)) != progress["turns"][-1]["candidate_sha256"]):
+                    raise AttemptError("Inspect interrupted requalification before replacing evidence")
+                self.ledger.update(record, status="qualifying", phase_started=time.time(), implementation_left=remaining())
+                candidate = self.qualify_changes(record, evidence, turn, tick, previous=previous)
+                progress["candidate"] = candidate
+                recheck["manifest"] = save_report(evidence, f"candidate-{turn}.json", candidate)
+                deadline = time.monotonic() + record["implementation_left"]
+                self.ledger.update(record, status="running", phase_started=time.time(), progress=progress,
+                                   qualification_left=record["qualification_left"])
+                if workflow.baseline_indices(progress):
+                    self.compare_base(record, evidence)
+            if recheck and read_report(evidence, recheck["manifest"]) != progress["candidate"]:
+                raise AttemptError("Requalification evidence changed")
             if progress.get("reconciliations"):
                 context["reconciliation"] = progress["reconciliations"][-1]
             if development:
@@ -2443,7 +2507,7 @@ class Host:
                 if automatic:
                     used = progress["corrections"]["hosted" if stage == "premerge" else stage]
                     inputs = dict(inputs, corrections_remaining=max(0, budget - used))
-                can_amend = bool(policy.get("plan_amendments") and stage in ("implementation", "architecture", "premerge")
+                can_amend = bool(not recheck and policy.get("plan_amendments") and stage in ("implementation", "architecture", "premerge")
                                  and not (hosted and hosted["evidence"].get("supplements")))
                 if can_amend:
                     inputs = dict(inputs, can_amend=True)

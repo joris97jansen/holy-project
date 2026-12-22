@@ -20,6 +20,8 @@ Run `./holy --help` from the checkout using Python 3.11 or later. Run `./holy co
 
 ## Exceptional decisions
 
+After fixing a qualification environment, use `./holy answer 123 --requalify "$TREE"` with the exact tree shown by `./holy question 123`. This requires a blocked independent implementation review with an owner question, B findings only among mandatory findings, and a failed check. Holy reruns the approved commands once on the same source, keeps earlier logs and requests a read-only implementation report followed by independent review. This uses the remaining time without reserving a correction. Any failed mandatory check still blocks approval.
+
 `./holy withdraw 123` removes the approval. `./holy cancel 123` requests cancellation of active work. Neither is a cleanup command. Keep the candidate and investigate first.
 
 `./holy retry 123` requests only a supported, reconciled retry within existing authority. It does not repair ambiguous evidence. An explicit policy denial requires external resolution. Only for a legitimately resolved, eligible read-only turn use `./holy retry 123 --resolved-turn UUID` with the exact native ID and the prompted confirmation. Never replay a denied turn to test access.
