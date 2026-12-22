@@ -84,4 +84,10 @@ allow_upstream_proxy = false
 enable_socks5 = false
 enable_socks5_udp = false
 domains = {}
+{% if holy_hs5_short_tmp | default(false) %}
+
+[permissions.holy-checks.filesystem]
+"/hq/runtime" = "write"
+"/hq/runtime/.git" = "write"
+{% endif %}
 {% endif %}

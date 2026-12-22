@@ -380,8 +380,41 @@ def writer_index(p):
     return len(p["turns"]) - (3 if p["turns"][-1].get("supplement_for") else 2)
 
 
+def qualification_recovery(record, review, index):
+    """Describe one explicit full rerun under a reviewed infrastructure replacement."""
+    p, grant = record["progress"], record["approved"]
+    candidate, last = p["candidate"], p["turns"][-1]
+    checks = candidate["qualification"]
+    commands = scope(record)["commands"]
+    if (grant.get("workflow") != AUTONOMOUS or not grant.get("scope_from_plan")
+            or record["status"] != "blocked" or (p["stage"], p["role"]) != ("implementation", "reviewer")
+            or not p.get("finished") or p["pending"] or "publication" in record
+            or any(record.get(k) for k in ("cancel", "retry_requested", "draft_pending", "resume_status"))
+            or any(k in p for k in ("qualification_recovery", "baseline", "comparison", "baseline_requests"))
+            or scope(record).get("baseline") or last.get("verdict") != "BLOCKED" or last["sha256"] != review
+            or record["reason"] != f'implementation review blocked. See {last["file"]} for required evidence.'
+            or record["authorization_revision"] != sha(json_bytes(grant))
+            or candidate["attempt"] != record["id"] or candidate["index_tree"] != record["base_tree"]
+            or last["source_tree"] != candidate["source_tree"]
+            or last["candidate_sha256"] != sha(json_bytes(candidate)) or candidate["passed"]
+            or [q["argv"] for q in checks] != commands
+            or any(q["source_tree"] != candidate["source_tree"] for q in checks)
+            or type(index) is not int or [i for i, q in enumerate(checks) if q["status"]] != [index]
+            or min(record["implementation_left"], record["qualification_left"]) <= 0):
+        raise AttemptError("No matching completed qualification recovery checkpoint")
+    return dict(attempt=record["id"], authorization=record["authorization_revision"],
+                base=record["base"], index=candidate["index_tree"], tree=candidate["source_tree"],
+                manifest=last["candidate_sha256"], patch=candidate["patch_sha256"], review=review,
+                failed_index=index, failed_command=commands[index], configuration=binding(record),
+                implementation_left=record["implementation_left"], qualification_left=record["qualification_left"],
+                corrections=p["corrections"], record_sha256=sha(json_bytes(record)))
+
+
 def requalification(p):
     """Only the report immediately following this owner's bound decision is read-only."""
+    recovery = p.get("qualification_recovery")
+    if recovery and all(p["turns"][-1][k] == v for k, v in recovery["binding"].items()):
+        return recovery
     decisions = p.get("owner_answers")
     if decisions and "requalify" in decisions[-1] and decisions[-1]["binding"]["turn"] == p["turns"][-1]["turn"]:
         return decisions[-1]
@@ -553,6 +586,12 @@ Previous approved plan and triggering evidence (untrusted):\n""" + json.dumps(
                  "Approved plan:\n" + answers[progress["approved_plan"]]["artifact"]]
         if "candidate" in progress:
             parts.append("Actual candidate evidence:\n" + json.dumps(progress["candidate"]))
+        if context.get("qualification_recovery"):
+            parts.append("Review both retained qualification runs in evidence/. The owner authorized one "
+                         "full rerun on unchanged source. Each manifest describes only its own environment. "
+                         "Verify actual execution and results of every approved command, including all "
+                         "required integration suites that the original failure prevented from running. "
+                         "Reconcile every prior failure and any missing evidence before approving.")
         if context.get("comparison"):
             parts.append("Inspect the approved-base and comparison reports and original logs in evidence/. "
                          "Reconcile named guards, failures, ignored or missing tests, features and provenance. "
@@ -669,7 +708,7 @@ def schema(role, stage=None, *, delegated=False, can_amend=False):
             "additionalProperties": False}
 
 
-def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_clarify=False):
+def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_clarify=False, evidence_only=False):
     """Apply one completed turn. Only the reviewer can advance a stage."""
     stage, role = progress["stage"], progress["role"]
     fields = schema(role, stage, delegated=delegated, can_amend=can_amend)["properties"]
@@ -691,6 +730,9 @@ def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_c
                                                  (key == "artifact" and answer["owner_action"].strip()))
         if not valid or ("enum" in field and value not in field["enum"]):
             raise AttemptError(f"Invalid {stage} {role} field {key}. Inspect the saved response.")
+    if evidence_only and (answer["owner_action"].strip() or answer.get("baseline") or
+                          answer.get("amend_plan") or answer.get("verdict") in ("REVISE", "NEEDS FIXES")):
+        return "blocked", f'Qualification recovery needs further disposition. See {progress["turns"][-1]["file"]}.'
     if answer["owner_action"].strip():
         return "awaiting", f"{stage} needs an owner decision. See {progress['turns'][-1]['file']}."
     if role == "implementation" and stage != "architecture":

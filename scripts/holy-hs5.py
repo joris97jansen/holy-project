@@ -39,6 +39,66 @@ STATE = MOUNT / ".holy-hs5"
 ANCHOR = Path("/var/lib/holy-hs5")
 CODEX = Path("/usr/local/lib/holy-hs5/codex/bin/codex")
 QUALIFICATION = MOUNT / ".holy-hs5-qualification"
+RUNTIME_TMP = Path("/hq/runtime")
+# Codex otherwise mounts a synthetic .git at the root of this disposable directory.
+RUNTIME_TMP_RULE = (b'\n[permissions.holy-checks.filesystem]\n'
+                    b'"/hq/runtime" = "write"\n"/hq/runtime/.git" = "write"\n')
+RUNTIME_TMP_PROBE = """
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+
+root = Path(sys.argv[1])
+st = root.stat()
+if (root.resolve() != root or len(os.fsencode(root)) > 38
+        or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700
+        or any(os.path.lexists(p / ".git") for p in (root, *root.parents))
+        or not os.access(root, os.W_OK | os.X_OK)
+        or os.statvfs(root).f_flag & getattr(os, "ST_NOEXEC", 0)):
+    raise SystemExit("Unsafe qualification runtime temporary directory")
+with tempfile.TemporaryFile(dir=root):
+    pass
+"""
+RECOVERY_PROBE = """
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+# These are the capabilities stateful local fixtures need under holy-checks.
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    with socket.create_connection(listener.getsockname(), timeout=2):
+        pass
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.settimeout(2)
+    writer.sendall(b"x")
+    assert reader.recv(1) == b"x"
+
+with tempfile.TemporaryDirectory(prefix="holy-runtime-probe-") as directory:
+    root = Path(directory)
+    (root / "Cargo.toml").write_text(
+        '[package]\\nname = "holy-runtime-probe"\\nversion = "0.0.0"\\nedition = "2021"\\n')
+    (root / "build.rs").write_text('''fn main() {
+        assert_eq!(std::env::temp_dir(),
+                   std::path::PathBuf::from(std::env::var("HOLY_BUILD_TEMP").unwrap()));
+    }''')
+    (root / "src").mkdir()
+    (root / "src/lib.rs").write_text('''#[test]
+    fn runtime_temp() {
+        assert_eq!(std::env::temp_dir(),
+                   std::path::PathBuf::from(std::env::var("HOLY_TEST_TEMP").unwrap()));
+    }''')
+    env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
+               HOLY_BUILD_TEMP=os.environ["TMPDIR"], HOLY_TEST_TEMP=sys.argv[2])
+    subprocess.run([sys.argv[1], "test", "--offline", "--lib"], cwd=root, env=env, check=True)
+"""
 RUST = Path("/usr/local/lib/holy-hs5/rust-1.92.0/bin")
 POLICY = Path("/etc/codex/requirements.toml")
 PYTHON = "/usr/bin/python3"
@@ -1015,7 +1075,9 @@ class Host:
                 or info.st_mode & 0o022 or info.st_dev != MOUNT.stat().st_dev):
             raise AttemptError("Unsafe qualification workspace parent", systemic=True)
         # The same path is privately bound to a different directory in each unit.
-        source, output = root / "work/source", root / "work/output"
+        work = root / "work"
+        source_root, output, runtime = (work / name for name in ("source", "output", RUNTIME_TMP.name))
+        source = source_root
         for parent in source.parents:
             if any(os.path.lexists(parent / ".cargo" / name) for name in ("config", "config.toml")):
                 raise AttemptError("Ancestor Cargo configuration would affect qualification", systemic=True)
@@ -1023,7 +1085,7 @@ class Host:
         def clear():
             if self.members():
                 raise AttemptError("Qualification processes remain in the service cgroup", "interrupted", True)
-            for path in (root / "work/source", output):
+            for path in (source_root, output, runtime):
                 if os.path.lexists(path):
                     if path.is_symlink() or not path.is_dir():
                         raise AttemptError("Unexpected qualification scratch path", systemic=True)
@@ -1074,7 +1136,21 @@ class Host:
                 return
             output.mkdir(mode=0o700)
             cargo_home = output / "cargo"
-            for directory in (output / "home", output / "tmp", cargo_home):
+            directories = [output / "home", output / "tmp", cargo_home]
+            worker_policy = SETTINGS.with_name("requirements.toml")
+            short_tmp = (self.scope and self.config.get("checks_policy_digest")
+                         and worker_policy.read_bytes().endswith(RUNTIME_TMP_RULE))
+            if short_tmp:
+                # The short name is a unit-local bind of the same protected scratch tree.
+                work_info = work.lstat()
+                worker_root = root / self.scope.name.removesuffix(".service")
+                if (work.resolve() != work or work_info.st_uid != AUTHORITY_UID or work_info.st_mode & 0o022
+                        or work_info.st_dev != info.st_dev or not work.samefile(worker_root)
+                        or not RUNTIME_TMP.parent.samefile(work) or
+                        any(os.path.lexists(p / ".git") for p in (work, *work.parents))):
+                    raise AttemptError("Unsafe qualification runtime scratch bind", systemic=True)
+                directories.append(runtime)
+            for directory in directories:
                 directory.mkdir(mode=0o700)
             environment = {
                 "HOME": str(output / "home"), "XDG_CONFIG_HOME": str(output / "home/.config"),
@@ -1084,6 +1160,10 @@ class Host:
                 "RUST_TEST_THREADS": "1", "CARGO_NET_OFFLINE": "true", "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
             }
+            if short_tmp:
+                # Cargo's target runner changes the test process environment only.
+                environment["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"] = (
+                    f"/usr/bin/env TMPDIR={RUNTIME_TMP}")
             dependency_lock = None
             config = b""
             if (source / "Cargo.lock").exists():
@@ -1123,7 +1203,7 @@ class Host:
             config_path.chmod(0o444)
             if self.account.pw_uid is not None:
                 # The config is prepared while the parents are still coordinator-owned.
-                for directory in (output, output / "home", output / "tmp", cargo_home):
+                for directory in (output, *directories):
                     os.chown(directory, self.account.pw_uid, self.account.pw_gid)
             qualifier = Runner(environment, self.account.pw_uid, self.account.pw_gid, self.members)
             def verify_inputs():
@@ -1167,6 +1247,21 @@ class Host:
         except (KeyError, TypeError, ValueError, OSError) as error:
             raise AttemptError("Cannot load the installed WorkflowV2 definitions", "awaiting", True) from error
 
+    def workers_stopped(self):
+        _, output = self.platform.run([SYSTEMCTL, "show", UNIT, PEER, "--property=Id,LoadState,ActiveState"],
+                                      "/", timeout=10)
+        lines = [line for line in output.splitlines() if line]
+        if len(lines) != 6:
+            return False
+        stopped = set()
+        for offset in (0, 3):
+            fields = dict(line.partition(b"=")[::2] for line in lines[offset:offset+3])
+            if (fields.keys() != {b"Id", b"LoadState", b"ActiveState"} or fields[b"LoadState"] != b"loaded"
+                    or fields[b"ActiveState"] not in (b"inactive", b"failed")):
+                return False
+            stopped.add(fields[b"Id"])
+        return stopped == {UNIT.encode(), PEER.encode()}
+
     def activate(self, request):
         source = request["source"]
         if not re.fullmatch(r"[a-f0-9]{64}", source):
@@ -1181,6 +1276,29 @@ class Host:
             self.launchers()
             continuing = set(request.get("premerge", []))
             question = request.get("question")
+            recovery = request.get("qualification_recovery")
+            if recovery is not None:
+                publication.require(set(request) == {"source", "rollback", "previous_programs", "qualification_recovery"}
+                                    and request["rollback"] is False and not state["hold"],
+                                    "Qualification recovery cannot accompany another activation")
+                publication.require(self.workers_stopped() and not self.other_work(),
+                                    "Stop both workers and close manual engineering sessions before recovery")
+                key = str(int(recovery["attempt"].split("-")[0]))
+                record = state["attempts"][key][-1]
+                publication.require(recovery == workflow.qualification_recovery(
+                    record, recovery["review"], recovery["failed_index"]), "Qualification recovery changed")
+                old_digest = record["progress"]["candidate"]["environment"]["policy"]
+                raw = SETTINGS.with_name("requirements.toml").read_bytes()
+                publication.require(raw.endswith(RUNTIME_TMP_RULE) and sha(raw.removesuffix(RUNTIME_TMP_RULE)) == old_digest
+                                    and self.config["checks_policy_digest"] == sha(raw),
+                                    "Only the private runtime temporary directory may change in the worker policy")
+                prior = workflow.load(directory, dict(self.config, checks_policy_digest=old_digest),
+                                      previous_programs=request["previous_programs"])
+                publication.require(WORKFLOW.resolve().name in (prior["source"], source)
+                                    and source not in state["configurations"]
+                                    and state["configurations"].get(prior["source"]) == prior["revision"]
+                                    and recovery["configuration"] == prior["revision"],
+                                    "Qualification recovery must retain registered definitions and settings")
             checkpoints = {}
             for kind, size in (("turns", 3), ("baselines", 4)):
                 for entry in request.get(kind, []):
@@ -1238,6 +1356,9 @@ class Host:
                 latest = grant_attempt(state["attempts"].get(key), grant) or {}
                 if latest.get("status") in ("accepted", "rejected", "superseded"):
                     continue
+                if recovery and latest.get("id") == recovery["attempt"]:
+                    self.bind_qualification_recovery(state, latest, recovery, proposed["revision"])
+                    recovery = None
                 if latest.get("id") in checkpoints:
                     entry = checkpoints.pop(latest["id"])
                     if request.get("question"):
@@ -1345,7 +1466,8 @@ class Host:
                     continuing.remove(latest["id"])
                 if grant.get("workflow") and (workflow.binding(latest) if latest else grant["configuration"]) != proposed["revision"]:
                     raise AttemptError(f"Configuration pinned by #{key}. Finish or explicitly withdraw it first.")
-            publication.require(not continuing and not question and not checkpoints, "Unknown continuation attempt")
+            publication.require(not continuing and not question and not checkpoints and not recovery,
+                                "Unknown continuation attempt")
             if any(h[-1]["status"] in ACTIVE or h[-1].get("draft_pending")
                    or ("publication" in h[-1] and h[-1]["status"] in (workflow.CHECKED, workflow.READY))
                    for h in state["attempts"].values()):
@@ -1445,7 +1567,7 @@ class Host:
                 *self.settings_args(source), "--"]
 
     def qualify(self, record, candidate, exported, evidence, remaining, tick, deadline, prefix="",
-                *, baseline=False, environment=None, requalify=False):
+                *, baseline=False, environment=None, requalify=False, recovery=None):
         approved = workflow.scope(record)
         p = record.get("progress", {})
         indices = workflow.baseline_indices(p) if baseline else range(len(approved["commands"]))
@@ -1453,12 +1575,22 @@ class Host:
         with qualification_lock(remaining), self.qualification_workspace(
                 record, candidate, remaining) as (source, qualifier, verify_inputs, dependency_lock):
             sandbox = self.qualification_sandbox(source)
+            short_tmp = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" in qualifier.env
+            if self.scope and recovery is not None and not short_tmp:
+                raise AttemptError("Qualification recovery requires the private runtime temporary directory")
+            if short_tmp or recovery is not None:
+                status, _ = qualifier.run([*sandbox, PYTHON, "-I", "-c", RUNTIME_TMP_PROBE, str(RUNTIME_TMP)],
+                                          source, timeout=remaining(), tick=tick, check=False)
+                if status:
+                    raise AttemptError("Qualification runtime temporary directory failed sandbox verification")
             system = os.uname()
             identity = dict(platform=[system.sysname, system.release, system.machine],
                             policy=self.config.get("checks_policy_digest", self.config["policy_digest"]),
                             profile="holy-checks", sandbox="codex-cli 0.175.0",
                             environment=sha(json_bytes(qualifier.env)), cargo_lock_sha256=dependency_lock)
-            if dependency_lock:
+            if short_tmp:
+                identity["runtime_tmp"] = str(RUNTIME_TMP)
+            if dependency_lock or (self.scope and recovery is not None):
                 for tool in ("cargo", "rustc"):
                     _, version = qualifier.run([*sandbox, RUST / tool, "--version"], source,
                                                timeout=remaining(), tick=tick)
@@ -1467,6 +1599,39 @@ class Host:
                     identity[tool] = version.decode().strip()
             if environment is not None:
                 environment.update(identity)
+            if recovery is not None:
+                if self.scope and any(cmd[:2] == ["cargo", "clippy"] for cmd in approved["commands"]):
+                    self.check_clippy_environment(cwd=source, runner=qualifier, timeout=remaining(), tick=tick)
+                status, _ = qualifier.run([*sandbox, PYTHON, "-I", "-c", RECOVERY_PROBE,
+                                           RUST / "cargo", str(RUNTIME_TMP)], source,
+                                          timeout=remaining(), tick=tick, check=False)
+                if status:
+                    raise AttemptError("Recovery preflight failed the Cargo runner or sandbox socket check")
+                verify_inputs()
+                self.launchers()
+                publication.require(workflow.binding(record) == self.workflow_config()["revision"]
+                                    and read_report(evidence, recovery["previous"]) == p["candidate"],
+                                    "Qualification recovery configuration or manifest changed")
+                self.check_source(record)
+                publication.require(not any(os.path.lexists(evidence / f"qualification-{prefix}{i+1}.log")
+                                            for i in indices), "Recovery qualification logs already exist")
+                preflight = recovery["state"] == "preflight"
+                if not preflight:
+                    publication.require(recovery["state"] == "queued" and recovery["readiness"] == identity,
+                                        "Qualification environment changed since recovery preflight")
+                remaining()
+                with self.ledger.transaction(write=True) as state:
+                    current = self.workflow_record(state, record)
+                    publication.require(not state["paused"] and not state["hold"] and not state["manual"]
+                                        and current["status"] == "qualifying" and current["progress"] == p,
+                                        "Qualification recovery checkpoint changed")
+                    if not preflight:
+                        # Commit consumption before the first approved command can start.
+                        current["progress"]["qualification_recovery"]["state"] = "executing"
+                        recovery["state"] = "executing"
+                if preflight:
+                    recovery["readiness"] = identity
+                    return None
             reusable = {}
             if baseline and p.get("baseline"):
                 old = read_report(evidence, p["baseline"])
@@ -1533,7 +1698,7 @@ class Host:
                                "Candidate exceeds the owner-approved paths. Review scope before continuing.")
         return source
 
-    def qualify_changes(self, record, evidence, turn, tick, *, previous=None):
+    def qualify_changes(self, record, evidence, turn, tick, *, previous=None, recovery=None):
         deadline = time.monotonic() + record["qualification_left"]
 
         def remaining():
@@ -1555,11 +1720,14 @@ class Host:
                     or previous["patch_sha256"] != sha(patch) or private_read(evidence / name, AUTHORITY_UID) != patch):
                 raise AttemptError("Requalification requires the exact retained source, index and patch")
         environment = {}
-        results, lock, inventory = self.qualify(record, source, exported, evidence, remaining, tick,
-                                                deadline, prefix=f"{turn}-", environment=environment,
-                                                requalify=previous is not None)
+        qualified = self.qualify(record, source, exported, evidence, remaining, tick, deadline,
+                                 prefix=f"{turn}-", environment=environment,
+                                 requalify=previous is not None, recovery=recovery)
         remaining()
         record["qualification_left"] = deadline - time.monotonic()
+        if qualified is None:
+            return None  # Preflight ran only its synthetic probes.
+        results, lock, inventory = qualified
         return dict(source, attempt=record["id"], patch=name, patch_sha256=sha(patch),
                     changed_files=inventory, cargo_lock_sha256=lock, qualification=results, environment=environment,
                     passed=len(results) == len(workflow.scope(record)["commands"]) and
@@ -1655,6 +1823,13 @@ class Host:
         folder = self.evidence_dir({"id": candidate["attempt"]})
         files = [(folder, candidate["patch"], candidate["patch_sha256"])]
         files.extend((folder, q["log"], q["sha256"]) for q in candidate["qualification"])
+        if record and (recovery := record["progress"].get("qualification_recovery")):
+            original = read_report(folder, recovery["previous"])
+            files.extend((folder, ref["file"], ref["sha256"]) for ref in (recovery["previous"], recovery["review"]))
+            if candidate != original:
+                report = recovery["manifest"]
+                files.append((folder, report["file"], report["sha256"]))
+                files.extend((folder, q["log"], q["sha256"]) for q in original["qualification"])
         if record and record["progress"].get("comparison") and candidate == record["progress"].get("candidate"):
             p = record["progress"]
             comparison = read_report(folder, p["comparison"])
@@ -1999,6 +2174,48 @@ class Host:
             p.setdefault("owner_answers", []).append(dict(request, asked=record["ended"], at=time.time()))
             p["finished"] = False
             record.update(status="answered", reason=None)
+
+    def bind_qualification_recovery(self, state, record, recovery, revision):
+        self.workflow_record(state, record)
+        p = record["progress"]
+        answers = self.answers(p)
+        workflow.verify_decisions(record, answers)
+        last, writer = answers[-1], p["turns"][-2]
+        review = p["turns"][-1]
+        native = record["inference"][-1]
+        manifest = self.evidence_dir(record) / f"candidate-{len(answers)-1}.json"
+        publication.require(last["verdict"] == "BLOCKED" and not last["A"] and last["B"]
+                            and not last["owner_action"] and not last.get("amend_plan") and not last.get("baseline")
+                            and last["reviewed_tree"] == recovery["tree"]
+                            and record["thread"] != record["reviewer_thread"]
+                            and writer["thread"] == record["thread"] and writer["role"] == "implementation"
+                            and review["thread"] == record["reviewer_thread"] and review["role"] == "reviewer"
+                            and writer["attempt"] == review["attempt"] == record["id"]
+                            and writer["stage"] == review["stage"] == "implementation"
+                            and writer["candidate_sha256"] == recovery["manifest"]
+                            and native["attempt"] == record["id"] and native["thread"] == review["thread"]
+                            and (native["stage"], native["role"], native["number"]) == (
+                                "implementation", "reviewer", len(answers))
+                            and native["base"] == recovery["base"] and native["tree"] == recovery["tree"]
+                            and native["index"] == recovery["index"] and native["manifest"] == recovery["manifest"]
+                            and native["authorization"] == recovery["authorization"]
+                            and native["configuration"] == recovery["configuration"]
+                            and native["previous_response"] == writer["sha256"]
+                            and not native["writable"] and native["outcome"] == "completed"
+                            and native["response"] == review["sha256"] and native["turn"] == review["turn"]
+                            and not native.get("error") and not native.get("classification")
+                            and sha(private_read(manifest, AUTHORITY_UID)) == recovery["manifest"],
+                            "Independent qualification review differs from the retained candidate")
+        self.check_source(record)
+        if "continuation" in p:
+            p.setdefault("continuation_history", []).append(p["continuation"])
+        p["continuation"] = dict(previous=recovery["configuration"], revision=revision, at=time.time())
+        p["qualification_recovery"] = dict(authorization=recovery, requalify=recovery["tree"],
+                                            binding={k: review[k] for k in ("turn", "sha256")}, state="authorized",
+                                            previous=dict(file=manifest.name, sha256=recovery["manifest"]),
+                                            review={k: review[k] for k in ("file", "sha256")})
+        p.update(role="implementation", finished=False)
+        record.update(status="blocked", reason="Qualification recovery authorized. Request a worker preflight.", retry_at=0)
 
     def bind_baseline_review(self, state, record, entry, previous, revision):
         """Recollect a failed plan baseline or supplement a completed independent review."""
@@ -2450,11 +2667,30 @@ class Host:
                 if ((evidence / f"candidate-{turn}.json").exists()
                         or sha(json_bytes(previous)) != progress["turns"][-1]["candidate_sha256"]):
                     raise AttemptError("Inspect interrupted requalification before replacing evidence")
-                self.ledger.update(record, status="qualifying", phase_started=time.time(), implementation_left=remaining())
-                candidate = self.qualify_changes(record, evidence, turn, tick, previous=previous)
+                infrastructure = recheck is progress.get("qualification_recovery")
+                if infrastructure and recheck["state"] not in ("preflight", "queued"):
+                    raise AttemptError("Qualification recovery needs an explicit preflight or execution request")
+                self.ledger.update(record, status="qualifying", phase_started=time.time(),
+                                   implementation_left=remaining(), progress=progress)
+                candidate = self.qualify_changes(record, evidence, turn, tick, previous=previous,
+                                                 recovery=recheck if infrastructure else None)
+                if candidate is None:
+                    recheck["state"] = "ready"
+                    self.ledger.update(record, status="blocked", ended=time.time(), progress=progress,
+                                       qualification_left=record["qualification_left"],
+                                       reason="Qualification preflight passed. Confirm the full rerun to execute it.")
+                    return
                 progress["candidate"] = candidate
                 recheck["manifest"] = save_report(evidence, f"candidate-{turn}.json", candidate)
                 deadline = time.monotonic() + record["implementation_left"]
+                if infrastructure:
+                    recheck["state"] = "passed" if candidate["passed"] else "failed"
+                    if not candidate["passed"]:
+                        progress["finished"] = True
+                        self.ledger.update(record, status="blocked", ended=time.time(), progress=progress,
+                                           qualification_left=record["qualification_left"],
+                                           reason="Qualification recovery failed. Inspect the retained receipt.")
+                        return
                 self.ledger.update(record, status="running", phase_started=time.time(), progress=progress,
                                    qualification_left=record["qualification_left"])
                 if workflow.baseline_indices(progress):
@@ -2463,6 +2699,9 @@ class Host:
                 raise AttemptError("Requalification evidence changed")
             if progress.get("reconciliations"):
                 context["reconciliation"] = progress["reconciliations"][-1]
+            recovery = progress.get("qualification_recovery")
+            recovery_review = bool(recovery and recovery.get("manifest") and stage == "implementation"
+                                   and (recheck or progress["turns"][-2]["turn"] == recovery["binding"]["turn"]))
             if development:
                 workspace = nullcontext((Path(record["workspace"]), None, None, None))
             elif implementing and "candidate" in progress:
@@ -2479,6 +2718,8 @@ class Host:
                 check_authority(writer and stage != "architecture" and not any(
                     step["stage"] == stage for step in prior))
                 inputs = context
+                if recovery_review:
+                    inputs = dict(context, qualification_recovery=recovery)
                 if delegated and stage == "plan" and not writer:
                     scope = answers[-1]["scope"]
                     inputs = dict(context)
@@ -2500,7 +2741,8 @@ class Host:
                 if automatic:
                     used = progress["corrections"]["hosted" if stage == "premerge" else stage]
                     inputs = dict(inputs, corrections_remaining=max(0, budget - used))
-                can_amend = bool(not recheck and policy.get("plan_amendments") and stage in ("implementation", "architecture", "premerge")
+                can_amend = bool(not recheck and not recovery_review and policy.get("plan_amendments")
+                                 and stage in ("implementation", "architecture", "premerge")
                                  and not (hosted and hosted["evidence"].get("supplements")))
                 if can_amend:
                     inputs = dict(inputs, can_amend=True)
@@ -2549,7 +2791,8 @@ class Host:
                 clarify = (automatic and stage == "architecture" and writer
                            and record["inference"][-1]["retry"] < self.retry_limit(record))
                 status, reason = workflow.advance(progress, answer, budget, delegated=new_schema,
-                                                  can_amend=can_amend, can_clarify=clarify)
+                                                  can_amend=can_amend, can_clarify=clarify,
+                                                  evidence_only=recovery_review)
             except AttemptError:
                 record["inference"][-1]["classification"] = "invalid-response"
                 self.ledger.update(record, inference=record["inference"])
@@ -2875,6 +3118,18 @@ class Host:
             changes["resume_status"] = publication.CI if stage in ACTIVE else stage
             if draft_pending:
                 changes["draft_pending"] = True
+        recovery = p.get("qualification_recovery")
+        if recovery and "manifest" not in recovery and not p.get("pending"):
+            consumed = recovery["state"] == "executing"
+            recovery["state"] = "failed" if consumed else "authorized"
+            if not consumed:
+                recovery.pop("readiness", None)
+            p["finished"] = consumed
+            changes.update(status="blocked", progress=p, retry_at=0)
+            if recovering:
+                changes["reason"] = ("Qualification recovery interrupted after reservation consumption."
+                                     if consumed else "Qualification recovery interrupted before execution. "
+                                     "Request a fresh preflight after inspecting the worker.")
         if stage in ("running", "qualifying"):
             key = "implementation_left" if stage == "running" else "qualification_left"
             changes[key] = max(0, record[key] - max(0, ended - record["phase_started"]))
@@ -3741,15 +3996,16 @@ class Host:
                 reason += " Workspace, GitHub or Codex reconciliation needs operator attention."
             self.record_error(record, AttemptError(reason, "interrupted"))
 
-    def check_clippy_environment(self):
+    def check_clippy_environment(self, *, cwd=None, runner=None, **options):
         # Check executable lookup before spending a correction turn. --version
         # on cargo-clippy alone returns before it tries to find clippy-driver.
-        cwd = QUALIFICATION / "work"
+        cwd = cwd or QUALIFICATION / "work"
+        runner = runner or self.worker
         sandbox = self.qualification_sandbox(cwd)
-        _, output = self.worker.run([*sandbox, "/usr/bin/readlink", "/proc/self/exe"], cwd)
+        _, output = runner.run([*sandbox, "/usr/bin/readlink", "/proc/self/exe"], cwd, **options)
         if output.splitlines()[-1:] != [b"/usr/bin/readlink"]:
             raise AttemptError("Qualification sandbox cannot resolve /proc/self/exe")
-        self.worker.run([*sandbox, RUST / "clippy-driver", "--version"], cwd)
+        runner.run([*sandbox, RUST / "clippy-driver", "--version"], cwd, **options)
         print("Qualification sandbox resolved /proc/self/exe and started clippy-driver", flush=True)
 
     def run(self):
@@ -3770,6 +4026,7 @@ class Host:
                     if (record.get("slot", 0) == self.slot and record["status"] in ("awaiting", "answered")
                             and state["approvals"].get(str(record["issue"])) == record["approved"]
                             and record.get("progress", {}).get("continuation") and "candidate" in record["progress"]
+                            and "qualification_recovery" not in record["progress"]
                             and any(cmd[:2] == ["cargo", "clippy"] for cmd in workflow.scope(record)["commands"])):
                         self.check_clippy_environment()
             while not STOP:
@@ -4002,6 +4259,24 @@ def update_controls(host, args):
             elif action == "retry":
                 progress = record.get("progress")
                 resolved = getattr(args, "resolved_turn", None)
+                request = getattr(args, "qualification_recovery", None)
+                recovery = (progress or {}).get("qualification_recovery")
+                if request:
+                    attempt, operation = request
+                    host.workflow_record(state, record)
+                    required, queued = {"preflight": ("authorized", "preflight"), "execute": ("ready", "queued")}[operation]
+                    publication.require(recovery and "manifest" not in recovery and record["id"] == attempt
+                                        and record["status"] == "blocked" and recovery["state"] == required
+                                        and not progress["pending"] and not progress["finished"]
+                                        and not state["manual"] and not state["hold"]
+                                        and workflow.binding(record) == host.workflow_config()["revision"]
+                                        and min(record["implementation_left"], record["qualification_left"]) > 0,
+                                        "No matching qualification recovery checkpoint for this request")
+                    recovery["state"] = queued
+                    record.update(status="answered", reason=None, retry_at=0)
+                    return
+                if recovery and "manifest" not in recovery:
+                    raise AttemptError("Use the explicit qualification recovery controls for this attempt")
                 if resolved:
                     host.workflow_record(state, record)
                     entry = (record.get("inference") or [{}])[-1]
@@ -4077,6 +4352,7 @@ def main():
     parser.add_argument("file", nargs="?", default="review.json")
     parser.add_argument("--reason")
     parser.add_argument("--resolved-turn", type=str)
+    parser.add_argument("--qualification-recovery", nargs=2, metavar=("ATTEMPT", "OPERATION"))
     parser.add_argument("--merged-pr", type=int)
     if len(sys.argv) > 1 and sys.argv[1] == "snapshot":
         if os.getuid() == 0:
@@ -4090,6 +4366,9 @@ def main():
     args = parser.parse_args()
     if args.resolved_turn is not None and (args.action != "retry" or not THREAD_ID.fullmatch(args.resolved_turn)):
         parser.error("Specify the exact resolved turn with retry")
+    if args.qualification_recovery and (args.action != "retry" or args.resolved_turn
+            or args.qualification_recovery[1] not in ("preflight", "execute")):
+        parser.error("Specify an attempt and preflight or execute with retry")
     if os.getuid() != 0:
         parser.error("Use the pinned administrator SSH login")
     if args.action in ("revision", "withdraw", "cancel", "retry", "packet", "evidence", "dispose", "manual-begin",

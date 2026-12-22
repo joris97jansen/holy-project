@@ -22,6 +22,8 @@ The coordinator captures Git trees, modes, patches and command outcomes. It reco
 
 The worker services mount a separately hashed Codex policy read-only. Only dispatcher checks select `holy-checks`, which inherits the qualification filesystem rules. The pinned Linux sandbox uses a private network namespace per command and a required managed proxy with an empty domain allowlist, upstream forwarding disabled and SOCKS disabled. Tests can use loopback within that namespace. The writer and read-only review profiles keep networking disabled.
 
+Each worker maps its protected scratch directory to `/hq` in its service mount namespace. Cargo builds keep their ordinary build temporary directory. The native Cargo runner gives test processes a private `/hq/runtime`, which the dispatcher verifies inside the checks sandbox before running any approved command. The worker recreates the directory between runs. Its checks-only rule also suppresses Codex's synthetic `.git` marker in that disposable directory. Git metadata protections on source and other roots stay in force.
+
 [Publication](../scripts/hs5_publication.py) binds an authorized commit to the issue branch and draft. A restart can reconcile a completed write against that exact target. Updates fast-forward the branch. Hosted results must match the candidate head, workflow, check suite and integration. A regenerated synthetic merge is equivalent only with identical ordered parents and Git tree. The record keeps the actual tested commit.
 
 The host-local generation checkpoint detects stale ledger restores. It does not replace the encrypted backup. Keep the [controller and server recovery procedures](recovery.md) separate.

@@ -24,10 +24,12 @@ LOCAL_CODEX_POLICY = ("-c", 'forced_login_method="chatgpt"', "-c", 'model_provid
                       *CODEX_STANDARD_SPEED_ARGS)
 
 
-def ssh(command, data=None):
-    return subprocess.run(["ssh", "-F", str(ADMIN / "ssh_config"), "-o", "BatchMode=yes",
-                           "holy-admin", command], check=True, text=True, stdout=subprocess.PIPE,
-                          input=json.dumps(data) if data is not None else "").stdout.strip()
+def ssh(command, data=None, *, raw=False):
+    payload = json.dumps(data) if data is not None else ""
+    output = subprocess.run(["ssh", "-F", str(ADMIN / "ssh_config"), "-o", "BatchMode=yes",
+                             "holy-admin", command], check=True, text=not raw, stdout=subprocess.PIPE,
+                            input=payload.encode() if raw else payload).stdout
+    return output if raw else output.strip()
 
 
 def operator(action, *args, data=None):
@@ -122,8 +124,66 @@ def confirm_migration(active, local, args):
     return decision
 
 
+def prepare_qualification_recovery(args):
+    attempt, review, index = args.continue_qualification
+    if (not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*-[a-f0-9]{8}", attempt)
+            or not re.fullmatch(r"[a-f0-9]{64}", review) or not re.fullmatch(r"0|[1-9]\d?", index)):
+        raise AttemptError("Specify the exact attempt, review SHA-256 and zero-based failed command index")
+    active = operator("configuration")
+    local = local_config()
+    state = operator("status")
+    issue = int(attempt.split("-")[0])
+    key = str(issue)
+    history = state["attempts"].get(key)
+    if (not history or history[-1]["id"] != attempt or state["manual"] or state["hold"]
+            or history[-1]["approved"] != state["approvals"].get(key)
+            or active["activated"].get(active["source"]) != active["revision"]
+            or active["files"].get("target.json") != local["files"]["target.json"]):
+        raise AttemptError("Qualification recovery requires the exact active grant and registered target")
+    recovery = workflow.qualification_recovery(history[-1], review, int(index))
+    last = history[-1]["progress"]["turns"][-1]
+    raw = ssh("sudo -n /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "
+              + shlex.join(["evidence", key, str(history[-1]["number"]), last["file"]]), raw=True)
+    answer = json.loads(raw)
+    if (workflow.sha(raw) != review or answer.get("verdict") != "BLOCKED"
+            or answer.get("A") or not answer.get("B") or answer.get("owner_action")
+            or answer.get("amend_plan") or answer.get("baseline") or answer.get("reviewed_tree") != recovery["tree"]):
+        raise AttemptError("The retained independent review must have unresolved evidence findings only")
+    info = operator("revision", issue)
+    if (not info["eligible"] or info["revision"] != history[-1]["approved"]["revision"]
+            or info["configuration"] != recovery["configuration"] or active["revision"] != recovery["configuration"]):
+        raise AttemptError("Issue or qualification recovery configuration changed")
+    source = workflow.sha(workflow.json_bytes(dict(files=active["files"], programs=local["programs"])))
+    request = dict(source=source, rollback=False, previous_programs=active["programs"],
+                   qualification_recovery=recovery)
+    return active["source"], request, state["paused"]
+
+
 def configuration(args):
     action = args.operation
+    if getattr(args, "continue_qualification", None):
+        if any(value for key, value in vars(args).items()
+               if key not in ("action", "operation", "revision", "continue_qualification")):
+            raise AttemptError("Qualification recovery must be the only configuration operation")
+        previous, request, paused = prepare_qualification_recovery(args)
+        recovery = request["qualification_recovery"]
+        checkpoint = recovery["attempt"] + ":" + recovery["record_sha256"]
+        install = (f"ARGS=-e holy_hs5_retain_policy={previous} -e holy_hs5_qualification_recovery={checkpoint}"
+                   f" -e holy_hs5_source={request['source']}")
+        stage = "ARGS=--tags workflow -e holy_hs5_source=" + request["source"] + " -e holy_hs5_retain_policy=" + previous
+        display(dict(activation=request, install=install, stage=stage, scope="full unchanged-tree qualification"))
+        if action == "validate":
+            return
+        if args.revision != request["source"] or not paused:
+            raise AttemptError("Pause and stop both workers and supply the reviewed retained source digest")
+        confirm = f"requalify all {recovery['attempt']}"
+        if input(f"Type {confirm} to authorize one full rerun under the retained model policy > ") != confirm:
+            raise AttemptError("No qualification recovery submitted")
+        env = dict(os.environ, INVENTORY=os.environ.get("INVENTORY", str(ADMIN / "inventory.yml")))
+        for options in (install, stage):
+            subprocess.run(["make", "hs5", options], cwd=ROOT, check=True, env=env)
+        revision = operator("activate", data=request)
+        return display({"source": request["source"], "active_revision": revision})
     if action == "show":
         active = operator("configuration")
         settings = active.pop("config", "No active configuration")
@@ -407,6 +467,9 @@ def inspect_state(action, issue):
             if "baseline" in p or "baseline_requests" in p:
                 row.update(baseline=p.get("baseline"), comparison=p.get("comparison"),
                            qualification_left=r["qualification_left"], implementation_left=r["implementation_left"])
+            if "qualification_recovery" in p:
+                row.update(qualification_recovery=p["qualification_recovery"],
+                           qualification_left=r["qualification_left"], implementation_left=r["implementation_left"])
             if "amendment" in p or "amendments" in p or "migration" in p.get("continuation", {}):
                 row.update(amendment=p.get("amendment"), amendments=p.get("amendments", []),
                            implementation_left=r["implementation_left"], qualification_left=r["qualification_left"],
@@ -461,6 +524,8 @@ def main():
             sub.add_argument("--file", type=Path, help="Reviewed issue scope JSON")
         if name == "retry":
             sub.add_argument("--resolved-turn", metavar="UUID", help="Confirm an externally resolved read-only denial")
+            sub.add_argument("--qualification-recovery", nargs=2, metavar=("ATTEMPT", "OPERATION"),
+                             help="Request a worker preflight or confirm execution of a reserved qualification recovery")
         if name == "answer":
             sub.add_argument("--requalify", metavar="TREE",
                              help="Rerun the approved checks on a blocked unchanged tree without a writer correction")
@@ -475,6 +540,9 @@ def main():
     config = commands.add_parser("config").add_subparsers(dest="operation", required=True)
     for name in ("show", "validate", "diff", "apply", "rollback"):
         sub = config.add_parser(name)
+        if name in ("validate", "apply"):
+            sub.add_argument("--continue-qualification", nargs=3, metavar=("ATTEMPT", "REVIEW_SHA256", "FAILED_INDEX"),
+                             help="Review or authorize one full unchanged-tree rerun after an infrastructure repair")
         if name == "validate":
             sub.add_argument("--check-models", action="store_true",
                              help="Check both roles against local ChatGPT access without starting a turn")
@@ -515,6 +583,17 @@ def main():
         approve(args.issue, args.file)
     elif action in ("question", "answer"):
         decision(args)
+    elif action == "retry" and args.qualification_recovery:
+        attempt, operation = args.qualification_recovery
+        if (args.resolved_turn or not re.fullmatch(rf"{args.issue}-[1-9][0-9]*-[a-f0-9]{{8}}", attempt)
+                or operation not in ("preflight", "execute")):
+            raise AttemptError("Specify the exact attempt and preflight or execute")
+        if operation == "execute":
+            inspect_state("inspect", args.issue)
+            confirm = f"execute {attempt}"
+            if input(f"Type {confirm} to execute the reviewed full rerun once > ") != confirm:
+                raise AttemptError("Cancelled")
+        operator("retry", args.issue, "--qualification-recovery", attempt, operation)
     elif action == "retry" and args.resolved_turn:
         turn = args.resolved_turn
         if not THREAD_ID.fullmatch(turn):
