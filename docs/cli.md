@@ -32,7 +32,8 @@ The CLI offers extensions only for eligible checkpoints. For example, `./holy an
 
 | Command | Effect |
 | --- | --- |
-| `./holy config validate` | Validate local definitions and the private target offline |
+| `./holy config validate` | Validate local definitions and the private target offline and display the selected roles |
+| `./holy config validate --check-models` | Check local ChatGPT allowance and all configured role and issue override combinations without running a turn |
 | `./holy config show` | Read the installed revision, manifest and active TOML |
 | `./holy config diff` | Compare configured source and program hashes with local files |
 | `./holy config apply --revision "$SOURCE"` | Stage a reviewed source via Ansible and activate under the dispatcher lock |

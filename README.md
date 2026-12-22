@@ -40,6 +40,8 @@ make check
 
 Follow [installation](docs/installation.md) for a new server, or [controller recovery](docs/recovery.md) to reconnect to an existing one. Infrastructure and hosted services may incur costs. Holy requires included Codex usage with automatic credit reload disabled.
 
+Choose and validate the implementation and reviewer roles in [Codex model settings](docs/configuration.md#codex-models-and-speed).
+
 ## A day with Holy
 
 For example, open issue #123 describing a parser fix and its acceptance tests. Apply `holy-server-ready` on GitHub. On a commissioned controller, check the installed configuration before authorizing work.
