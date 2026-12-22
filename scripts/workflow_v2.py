@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from hs5_runtime import AttemptError, json_bytes, sha
+from hs5_runtime import AttemptError, STANDARD_TIER, json_bytes, sha
 
 
 MODE = "intake-plan"
@@ -19,6 +19,8 @@ SKILLS = ("borrowser-issue-intake-v2", "borrowser-test-selector-v2")
 PACKET = (SKILLS[1], "borrowser-review-packet-v2")
 ARCHITECTURE = (*PACKET, "borrowser-architecture-review-v2")
 SPECIALISTS = ("architecture_scout", "spec_conformance", "regression_reviewer")
+ROLES = ("implementation", "reviewer")
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
 def branch_slug(title):
@@ -28,11 +30,20 @@ def branch_slug(title):
     return slug
 
 
-def role_settings(config, role, issue):
+def role_settings(config, role, issue=None):
+    settings = {key: config[role][key] for key in ("model", "effort", "service_tier")}
     blue = config.get("daybreak_blue")
     if blue and issue == blue["issue"]:
-        return dict(config[role], model=blue["model"], cyber_access_program="daybreakBlue")
-    return dict(config[role], cyber_access_program="standard")
+        return dict(settings, model=blue["model"], cyber_access_program="daybreakBlue")
+    return dict(settings, cyber_access_program="standard")
+
+
+def configured_roles(config):
+    roles = {role: role_settings(config, role) for role in ROLES}
+    if blue := config.get("daybreak_blue"):
+        roles.update({f"daybreak_blue #{blue['issue']} {role}": role_settings(config, role, blue["issue"])
+                      for role in ROLES})
+    return roles
 
 
 def scope(record):
@@ -201,12 +212,24 @@ def load(directory, settings, *, previous_programs=None):
     if (target["qualification"] == "borrowser"
             and not files.get(f"skills/{SKILLS[1]}/references/aws-conformance.md")):
         raise AttemptError("Missing qualification reference")
-    for name in SPECIALISTS:
-        agent = tomllib.loads(files[f"agents/{name.replace('_', '-')}.toml"].decode())
-        if (agent["name"] != name or agent.get("sandbox_mode", "read-only") != "read-only"
-                or not all(isinstance(agent[k], str) and agent[k].strip()
-                           for k in ("description", "developer_instructions"))):
-            raise AttemptError(f"Invalid specialist {name}")
+    required_agents = {f"agents/{name.replace('_', '-')}.toml": name for name in SPECIALISTS}
+    if missing := required_agents.keys() - files.keys():
+        raise AttemptError("Missing required specialist definitions: " + ", ".join(sorted(missing)))
+    names = set()
+    for path, data in sorted(files.items()):
+        if not (path.startswith("agents/") and path.endswith(".toml")):
+            continue
+        agent = tomllib.loads(data.decode())
+        name = agent.get("name")
+        if (not all(isinstance(agent.get(k), str) and agent[k].strip()
+                    for k in ("name", "description", "developer_instructions"))
+                or name != name.strip() or name in names or required_agents.get(path, name) != name
+                or agent.get("sandbox_mode", "read-only") != "read-only"):
+            raise AttemptError(f"Invalid, duplicate or writable specialist in {path}")
+        names.add(name)
+        if {"model", "model_reasoning_effort", "service_tier"} & agent.keys():
+            raise AttemptError(f"Remove model, effort or speed overrides from {path}. "
+                               "Holy specialists inherit the coordinating role in workflow/config.toml.")
     execution = config["execution"]
     if (set(execution) != {"workflows", "qualifications", "retries"}
             or any(type(v) is not int for v in execution.values())
@@ -220,12 +243,18 @@ def load(directory, settings, *, previous_programs=None):
     if "target.json" in files:
         raise AttemptError("Keep the deployment target outside the public workflow")
     apply_target(config, target)
-    for role in ("implementation", "reviewer"):
+    for role in ROLES:
         options = config[role]
-        if options["effort"] not in ("minimal", "low", "medium", "high", "xhigh") or options["service_tier"] != "default" or not all(
-                isinstance(options[key], str) and options[key].strip()
-                for key in ("model", "effort", "instructions")):
-            raise AttemptError(f"Invalid {role} configuration or non-standard speed")
+        model = options.get("model")
+        if not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:-]*", model):
+            raise AttemptError(f"{role}.model must be an exact Codex model ID, without spaces")
+        if options.get("effort") not in EFFORTS:
+            raise AttemptError(f"{role}.effort must be one of {', '.join(EFFORTS)} and supported by {model}")
+        if options.get("service_tier") != STANDARD_TIER:
+            raise AttemptError(f'{role}.service_tier must be "{STANDARD_TIER}" (Standard speed). '
+                               "Holy permits Standard speed only.")
+        if not isinstance(options.get("instructions"), str) or not options["instructions"].strip():
+            raise AttemptError(f"{role}.instructions must be nonempty text")
     for group, keys in (("policy", ("instructions", "autonomous", "planning", "qualification")),
                         ("candidate", ("instructions", "inspect", "write", "architecture")),
                         ("publication", ("author", "email", "instructions", "required_check"))):

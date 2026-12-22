@@ -26,7 +26,17 @@ Use the GitHub API or repository settings to obtain these values. The IDs are in
 | `required_check`, `actions_app` | Exact check name and `app.id` from check runs on a known PR head. Require that check from that app in the base branch ruleset. |
 | `qualification` | `actions` for the contract below. `borrowser` retains the reference project's complete job, step, provenance, streaming, instrumentation and artifact checks. |
 
-An optional private `daybreak_blue` object accepts one positive `issue` number and an exact `model` identifier. Omit it unless the account and model advertise the access program. It grants no policy exception. Other issues use the two roles in [config.toml](../workflow/config.toml). Use only available subscription models and supported reasoning efforts. Standard service is required.
+An optional private `daybreak_blue` object accepts one positive `issue` number and an exact `model` identifier. For that issue, the private entry selects the model for both roles while preserving their efforts and Standard speed. Omit it unless the account and model advertise the access program.
+
+## Codex models and speed
+
+Edit `[implementation]` and `[reviewer]` in [workflow/config.toml](../workflow/config.toml). Each role takes an exact Codex model ID and its own `effort`. The shipped settings are `gpt-6.2-sol` with `high` for implementation and `xhigh` for independent review. Choose models and efforts available on your ChatGPT account. Holy accepts `none`, `minimal`, `low`, `medium`, `high` and `xhigh` when the selected model advertises them. Keep `service_tier = "default"` for Standard processing. Holy disables Fast and Ultrafast for managed work.
+
+Specialists inherit the coordinating role's model, reasoning effort and speed. Holy validates every TOML definition under `workflow/agents/`, including nested files, and requires unique names and read-only specialist definitions. Keep `model`, `model_reasoning_effort` and `service_tier` out of those files. Holy hides model and effort overrides from the spawn tool and disables spawn speed overrides. Codex 0.175.0 still accepts model and effort fields at the native handler if supplied outside the advertised schema, so the dispatcher also rejects reported specialist mismatches. The separate implementation and reviewer conversations use the approved configuration revision on every managed turn, including resumption.
+
+Use `./holy config validate` to see the local role settings and source digest offline. With a local ChatGPT login, add `--check-models` to check allowance, zero spendable credits and every configured model, effort and access program, including the private issue override if present. This opens no turn. Use a CLI version compatible with the deployment. For the deployment, use `./holy config show` and `./holy config diff`, then `./holy health` at the stopped, idle checkpoint to run the same checks against the server account. `./holy approve ISSUE` shows the settings for that issue before asking for confirmation. Confirm disabled automatic credit reload separately.
+
+To select another model for a workflow definition, review and activate a revision with that role's settings. For an exceptional workload you can explicitly select `gpt-6.3-astra` in the same TOML, if available. At an idle checkpoint, activate that reviewed revision and authorize only the intended workload. After it finishes, roll back to the previously activated compatible revision. Model-only edits use the existing `config apply` and `config rollback` commands. Follow the [idle activation and rollback procedure](operations.md#change-the-installation).
 
 ## Actions contract
 

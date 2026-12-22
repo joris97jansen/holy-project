@@ -57,11 +57,21 @@ enabled = false
 ".codex" = "read"
 ".aws" = "read"
 {% endfor %}
-{% if checks %}
+{% if checks or holy_codex_standard_only | default(true) %}
 
+{% if checks %}
 # Require the isolated proxy even if a caller omits its feature flag.
+{% endif %}
 [features]
+{% if checks %}
 network_proxy = true
+{% endif %}
+{% if holy_codex_standard_only | default(true) %}
+fast_mode = false
+ultrafast_mode = false
+{% endif %}
+{% endif %}
+{% if checks %}
 
 # Only the dispatcher's offline checks need sandbox-local listeners.
 [permissions.holy-checks]

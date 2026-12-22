@@ -36,4 +36,4 @@ for path in workflow/skills/* workflow/agents/*.toml; do
 done
 ```
 
-With the checkout on `PATH`, use `holy codex` or `holy codex --role reviewer` inside the target checkout. This verifies the links and launches a local session with the shared definitions. It does not resume a server attempt. Only start an authorized local session. Controller replacement needs neither a local Codex login nor these links.
+With the checkout on `PATH`, use `holy codex` or `holy codex --role reviewer` inside the target checkout. This verifies the links and subscription access, then starts a new local session at Standard speed. Delegation is available in the read-only review session. Link any nested definitions at the same relative path under `$CODEX_HOME/agents`. Local review requires that Codex's active configuration layers discover only the reviewed definitions, with no separate role declarations or specialist model defaults. Use a separate Codex home for Holy if your personal setup uses those settings. Only start an authorized local session. Controller replacement needs neither a local Codex login nor these links.

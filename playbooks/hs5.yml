@@ -14,6 +14,13 @@
     holy_rust_proxies: "{{ holy_engineer_home }}/.local/share/rust-proxies"
     holy_hs5_release: /usr/local/lib/holy-hs5/codex
     holy_hs5_archive: /var/cache/holy-hs5-codex-0.175.0.tar.gz
+    holy_hs5_continuing: >-
+      {{ holy_hs5_premerge is defined or holy_hs5_question is defined
+         or holy_hs5_turn is defined or holy_hs5_baseline is defined }}
+    # Continuations keep the policy digests that belong to their installed revision.
+    holy_hs5_standard_policy: >-
+      {{ not holy_hs5_continuing or
+         'ultrafast_mode = false' in (holy_hs5_existing_policy.content | b64decode).splitlines() }}
   tasks:
     - name: Validate the private target and engineering definitions before installation
       ansible.builtin.command:
@@ -418,13 +425,18 @@
     - name: Require an exact known policy before adding the read-only qualification profile
       ansible.builtin.assert:
         that:
-          - >-
-            (holy_hs5_existing_policy.content | b64decode | trim) in
-            [lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2') | trim,
-            lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2',
-            template_vars={'holy_hs5_policy': true, 'holy_hs5_legacy': true}) | trim,
-            lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2',
-            template_vars={'holy_hs5_policy': true}) | trim]
+          - (holy_hs5_existing_policy.content | b64decode | trim) in holy_hs5_known_policies
+      vars:
+        holy_hs5_known_policies: >-
+          {%- set known = namespace(policies=[]) -%}
+          {%- for standard in [false, true] -%}
+            {%- for profile in [{}, {'holy_hs5_policy': true, 'holy_hs5_legacy': true}, {'holy_hs5_policy': true}] -%}
+              {%- set rendered = lookup('ansible.builtin.template', playbook_dir ~ '/templates/codex-requirements.toml.j2',
+                  template_vars=profile | combine({'holy_codex_standard_only': standard})) -%}
+              {%- set known.policies = known.policies + [rendered | trim] -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {{ known.policies }}
 
     - name: Install the pinned development policy and additive qualification profile
       ansible.builtin.template:
@@ -435,6 +447,7 @@
         mode: '0644'
       vars:
         holy_hs5_policy: true
+        holy_codex_standard_only: "{{ holy_hs5_standard_policy }}"
 
     - name: Checksum the installed managed policy
       ansible.builtin.stat:
@@ -452,6 +465,7 @@
       vars:
         holy_hs5_policy: true
         holy_hs5_checks: true
+        holy_codex_standard_only: "{{ holy_hs5_standard_policy }}"
 
     - name: Checksum the worker policy
       ansible.builtin.stat:

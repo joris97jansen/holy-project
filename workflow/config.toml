@@ -12,7 +12,8 @@ architecture = 5
 hosted = 5
 
 [implementation]
-model = "gpt-6.3-astra"
+# Use a model ID available to your ChatGPT account in Codex.
+model = "gpt-6.2-sol"
 effort = "high"
 service_tier = "default"
 instructions = """
@@ -26,7 +27,7 @@ decision in owner_action. Otherwise leave owner_action empty.
 """
 
 [reviewer]
-model = "gpt-6.3-astra"
+model = "gpt-6.2-sol"
 effort = "xhigh"
 service_tier = "default"
 instructions = """

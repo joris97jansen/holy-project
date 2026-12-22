@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parent
@@ -17,7 +18,10 @@ ADMIN = Path.home() / ".config/holy-server"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
 import workflow_v2 as workflow
-from hs5_runtime import AttemptError, THREAD_ID
+from hs5_runtime import AppServer, AttemptError, CODEX_STANDARD_SPEED_ARGS, Runner, THREAD_ID, codex_specialist_args
+
+LOCAL_CODEX_POLICY = ("-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
+                      *CODEX_STANDARD_SPEED_ARGS)
 
 
 def ssh(command, data=None):
@@ -42,6 +46,48 @@ def display(value):
 def local_config():
     path = Path(os.environ.get("INVENTORY", ADMIN / "inventory.yml")).expanduser().with_name("target.json")
     return workflow.load(DEFINITIONS, {"target": json.loads(path.read_bytes())})
+
+
+def verify_local_agents(server, definitions):
+    settings = server.call("config/read", {"includeLayers": True, "cwd": str(server.workspace)})
+    folders = set()
+    for layer in settings["layers"]:
+        if layer.get("disabledReason"):
+            continue
+        agents = (layer.get("config") or {}).get("agents", {})
+        if any(isinstance(value, dict) for value in agents.values()) or (
+                {"default_subagent_model", "default_subagent_reasoning_effort"} & agents.keys()):
+            raise AttemptError("Local Holy review requires inherited specialists. Remove Codex agent "
+                               "defaults and role declarations from the active configuration.")
+        name = layer["name"]
+        if name["type"] in ("system", "user"):
+            folders.add(Path(name["file"]).parent / "agents")
+        elif name["type"] == "project":
+            folders.add(Path(name["dotCodexFolder"]) / "agents")
+    for folder in sorted(folders):
+        pending = [folder] if folder.exists() else []
+        while pending:
+            for agent in pending.pop().iterdir():
+                if agent.is_dir() and not agent.is_symlink():
+                    pending.append(agent)
+                    continue
+                if agent.suffix != ".toml" and not agent.is_dir():
+                    continue
+                relative = str(Path("agents") / agent.relative_to(folder))
+                if agent.is_dir() or relative not in definitions or not agent.samefile(DEFINITIONS / relative):
+                    raise AttemptError(f"Local Holy review discovered an unreviewed agent path: {agent}")
+
+
+def check_local_models(roles, *, args=(), definitions=None):
+    server = AppServer(Runner(os.environ), ["codex", "app-server", *LOCAL_CODEX_POLICY, *args],
+                       Path.cwd(), time.monotonic() + 30, lambda: None, lambda _: None)
+    try:
+        server.initialize(experimental=True)
+        if definitions is not None:
+            verify_local_agents(server, definitions)
+        server.check_subscriptions(roles)
+    finally:
+        server.close()
 
 
 def confirm_migration(active, local, args):
@@ -174,7 +220,12 @@ def configuration(args):
         revision = operator("activate", data=request)
         return display({"source": request["source"], "active_revision": revision})
     local = local_config()
-    display({key: local[key] for key in ("source", "execution", "corrections", "daybreak_blue") if key in local})
+    summary = {key: local[key] for key in ("source", "execution", "corrections", "daybreak_blue") if key in local}
+    summary["models"] = {role: workflow.role_settings(local, role) for role in workflow.ROLES}
+    if action == "validate" and args.check_models:
+        check_local_models(workflow.configured_roles(local))
+        summary["codex"] = "ChatGPT models, included allowance and zero credits verified"
+    display(summary)
     if action == "diff":
         active = operator("configuration")
         for group in ("files", "programs"):
@@ -212,7 +263,7 @@ def approve(issue, file=None):
             print(f"Fresh-only Support clarification {grant['clarification_sha256']}. Prior turn stays denied.")
     print(info.get("body", ""))
     print(f"\nBranch  feat/{issue}-{grant['slug']}\nBase  {config['target']['base_branch']} {info['base']}\nWorkflowV2  {info['configuration']}")
-    for role in ("implementation", "reviewer"):
+    for role in workflow.ROLES:
         settings = workflow.role_settings(config, role, issue)
         print(f"{role}  {settings['model']} / {settings['effort']} / standard / {settings['cyber_access_program']}")
     print("Correction limits  " + ", ".join(f"{k}={v}" for k, v in config["corrections"].items()))
@@ -345,6 +396,12 @@ def inspect_state(action, issue):
             elif r["status"] in ("answered", "hosted-ci"):
                 row["action"] = "Automatic native history check after backoff"
         if action == "inspect":
+            if r["approved"].get("workflow"):
+                row["model_history"] = [
+                    {k: entry[k] for k in ("configuration", "role", "thread_open", "turn") if k in entry}
+                    | {"settings": entry.get("role_settings", "unavailable")}
+                    for entry in r.get("inference", ()) if not entry.get("legacy")
+                ]
             if "scope" in p:
                 row["scope"] = p["scope"]
             if "baseline" in p or "baseline_requests" in p:
@@ -377,13 +434,16 @@ def local_codex(role):
             target = home / name
             if not target.is_file() or not target.samefile(DEFINITIONS / name):
                 raise AttemptError(f"Link {target} to the authoritative definition first. See README.")
-    options = config[role]
+    options = workflow.role_settings(config, role)
+    reviewer = role == "reviewer"
+    agent_args = codex_specialist_args(reviewer)
+    check_local_models({role: options}, args=agent_args, definitions=config["files"] if reviewer else None)
     instructions = "\n".join([config["engineering"], (DEFINITIONS / "WORKFLOW_V2.md").read_text(),
-                              options["instructions"]])
-    argv = ["codex", "--model", options["model"], "-c", "service_tier=default", "-c",
-            "model_reasoning_effort=" + options["effort"], "-c",
+                              config[role]["instructions"]])
+    argv = ["codex", "--model", options["model"], *LOCAL_CODEX_POLICY, *agent_args,
+            "-c", "model_reasoning_effort=" + options["effort"], "-c",
             "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)]
-    if role == "reviewer":
+    if reviewer:
         argv += ["--sandbox", "read-only"]
     os.execvp("codex", argv)
 
@@ -415,6 +475,9 @@ def main():
     config = commands.add_parser("config").add_subparsers(dest="operation", required=True)
     for name in ("show", "validate", "diff", "apply", "rollback"):
         sub = config.add_parser(name)
+        if name == "validate":
+            sub.add_argument("--check-models", action="store_true",
+                             help="Check both roles against local ChatGPT access without starting a turn")
         if name in ("apply", "rollback"):
             sub.add_argument("--revision", required=True, help="Approved source SHA-256")
         if name == "apply":

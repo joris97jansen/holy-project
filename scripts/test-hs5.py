@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
 import subprocess
 import sys
@@ -39,6 +40,15 @@ SPEC.loader.exec_module(hs)
 ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
        "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
        "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+
+
+def set_role_option(text, role, field, value):
+    head, section = text.split(f"[{role}]\n", 1)
+    options, instructions = section.split("instructions = ", 1)
+    lines = options.splitlines(keepends=True)
+    index, = (i for i, line in enumerate(lines) if line.startswith(f"{field} = "))
+    lines[index] = f"{field} = {json.dumps(value)}\n"
+    return head + f"[{role}]\n" + "".join(lines) + "instructions = " + instructions
 
 
 def fake_agent(mode, log):
@@ -799,14 +809,16 @@ class HS5Tests(unittest.TestCase):
         progress = record["progress"]
         self.assertEqual(progress["corrections"], {"intake": 1, "plan": 1})
         self.assertEqual(len(self.calls), 8)
+        config = self.host.workflow_config()
         for i, server in enumerate(self.calls):
             args, options = server.open.call_args
             key = "reviewer_thread" if i % 2 else "thread"
             self.assertEqual(args[0], record[key] if i >= 2 else None)
             self.assertEqual(options["last_turn"], self.calls[i-2].turn if i >= 2 else None)
-            self.assertEqual(options["role"]["effort"], "xhigh" if i % 2 else "high")
             self.assertEqual(server.skills.called, not i % 2)
-            self.assertEqual(options["role"]["model"], "gpt-6.3-astra")
+            role = "reviewer" if i % 2 else "implementation"
+            self.assertEqual(options["role"]["effort"], config[role]["effort"])
+            self.assertEqual(options["role"]["model"], config[role]["model"])
             self.assertEqual(options["role"]["cyber_access_program"], "standard")
             self.assertEqual(options["role"]["service_tier"], "default")
             self.assertEqual(server.implement.call_count, 1)
@@ -817,6 +829,17 @@ class HS5Tests(unittest.TestCase):
             self.assertIn("https://example.invalid/milestone/5", text)
             self.assertNotIn(record["thread"], text)
             self.assertNotIn("<PASTE", text)
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        with patch.dict(cli["inspect_state"].__globals__, operator=Mock(return_value=self.host.state())), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            cli["inspect_state"]("inspect", 42)
+            reported, = json.loads(out.getvalue())["attempts"]
+        self.assertEqual(len(reported["model_history"]), 8)
+        for i, entry in enumerate(reported["model_history"]):
+            name = "reviewer" if i % 2 else "implementation"
+            self.assertEqual(entry["configuration"], record["approved"]["configuration"])
+            self.assertEqual(entry["thread_open"], "resume" if i >= 2 else "start")
+            self.assertEqual(entry["settings"], hs.workflow.role_settings(config, name))
         for i, expected in enumerate(["Perform intake ONLY", "first intake", "wrong owner",
                                       "final intake", "plan URL coverage", "first plan",
                                       "missing negative test", "final plan"]):
@@ -963,10 +986,19 @@ class HS5Tests(unittest.TestCase):
     def test_workflow_specialists_only_on_read_only_turns(self):
         for role, writable in (("reviewer", False), ("implementation", True), ("implementation", False)):
             with patch.object(hs, "AppServer") as start:
-                hs.Host.app(self.host, self.root, 0, None, None, role=role, development=writable)
-            argv = start.call_args.args[1]
+                for slot in (0, 1):
+                    with patch.object(self.host, "slot", slot):
+                        hs.Host.app(self.host, self.root, 0, None, None, role=role, development=writable)
+            primary, peer = start.call_args_list
+            argv = primary.args[1]
+            self.assertEqual(peer.args[1], argv)
             self.assertIn("agents.enabled=false" if writable else "agents.enabled=true", argv)
-            self.assertEqual(argv[argv.index("multi_agent_v2")-1], "--disable" if writable else "--enable")
+            v2 = next(arg for arg in argv if str(arg).startswith("features.multi_agent_v2="))
+            self.assertEqual(tomllib.loads(v2)["features"]["multi_agent_v2"],
+                             dict(enabled=not writable, expose_spawn_agent_model_overrides=False,
+                                  expose_spawn_agent_service_tier=False))
+            for flag in rt.CODEX_STANDARD_SPEED_ARGS:
+                self.assertIn(flag, argv)
             self.assertIn("default_permissions=holy-development" if writable else
                           "default_permissions=holy-qualification", argv)
             self.assertIn('web_search="live"', argv)
@@ -1359,10 +1391,12 @@ class HS5Tests(unittest.TestCase):
             self.authorize(dict(grant, fresh_after=old["id"], clarification_sha256="0"*64))
         cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
         operator = Mock(return_value=info)
+        config = host.workflow_config()
         with patch.dict(cli["approve"].__globals__, operator=operator), \
                 patch("builtins.input", return_value="approve 73"), patch("sys.stdout", new_callable=io.StringIO) as out:
             cli["approve"](self.number)
-            self.assertIn("gpt-6-sol / xhigh / standard / daybreakBlue", out.getvalue())
+            effort = config["reviewer"]["effort"]
+            self.assertIn(f"gpt-6-sol / {effort} / standard / daybreakBlue", out.getvalue())
         fresh = operator.call_args.kwargs["data"]
         self.assertEqual(fresh["clarification_sha256"], hs.sha(hs.json_bytes(note)))
         self.authorize(fresh)
@@ -1372,12 +1406,12 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual(original, old)
         self.assertEqual((new["status"], new["inference"][-1]["classification"]), ("blocked", "policy"))
         self.assertEqual(len(self.calls), 4)
-        for call, effort in zip(self.calls[2:], ("high", "xhigh")):
+        for call, name in zip(self.calls[2:], ("implementation", "reviewer")):
             self.assertIsNone(call.open.call_args.args[0])
             self.assertIsNone(call.open.call_args.kwargs["pending"])
             role = call.open.call_args.kwargs["role"]
             self.assertEqual((role["model"], role["effort"], role["cyber_access_program"]),
-                             ("gpt-6-sol", effort, "daybreakBlue"))
+                             ("gpt-6-sol", config[name]["effort"], "daybreakBlue"))
             self.assertNotIn("old intake", call.implement.call_args.args[0])
 
     def test_autonomous_one_grant(self):
@@ -1481,7 +1515,11 @@ class HS5Tests(unittest.TestCase):
         path.write_text(old.replace("qualifications = 1", "qualifications = 2"))
         with self.assertRaises(rt.AttemptError):
             self.host.workflow_config(proposed)
-        path.write_text(old.replace('effort = "high"', 'effort = "medium"'))
+        config = self.host.workflow_config()
+        implementation = config["implementation"]
+        effort = "low" if implementation["effort"] == "medium" else "medium"
+        alternative = set_role_option(old, "implementation", "model", "configured-future-model")
+        path.write_text(set_role_option(alternative, "implementation", "effort", effort))
         second = self.host.workflow_config(proposed)["source"]
         proposed.rename(root / second)
         self.enterContext(patch.multiple(hs, WORKFLOW=self.root / "active", REVISIONS=root))
@@ -1497,12 +1535,97 @@ class HS5Tests(unittest.TestCase):
         self.authorize(self.full_grant(42))
         with self.assertRaisesRegex(rt.AttemptError, "pinned"):
             switch(second)
+        self.assertEqual(self.host.workflow_config()["implementation"]["model"], implementation["model"])
+        self.assertEqual(self.host.state()["approvals"]["42"]["configuration"], initial)
         hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=42))
         self.assertNotEqual(initial, switch(second))
-        self.assertEqual(self.host.workflow_config()["implementation"]["effort"], "medium")
-        self.assertEqual(self.host.workflow_config()["reviewer"]["effort"], "xhigh")
+        self.assertEqual(self.host.workflow_config()["implementation"]["effort"], effort)
+        self.assertEqual(self.host.workflow_config()["implementation"]["model"], "configured-future-model")
+        self.assertEqual(self.host.workflow_config()["reviewer"], config["reviewer"])
         self.assertEqual(switch(first, True), initial)
+        self.assertEqual(self.host.workflow_config()["implementation"], implementation)
         self.assertFalse(self.host.state()["approvals"])
+
+    def test_role_validation_and_local_launch_use_reviewed_settings(self):
+        definitions = self.root / "definitions"
+        shutil.copytree(hs.WORKFLOW, definitions)
+        path = definitions / "config.toml"
+        original = path.read_text()
+        for field, invalid in (("model", "Display Name"), ("effort", "higher"),
+                               ("service_tier", "fast"), ("service_tier", "ultrafast")):
+            path.write_text(set_role_option(original, "implementation", field, invalid))
+            with self.assertRaisesRegex(rt.AttemptError, rf"implementation\.{field}"):
+                self.host.workflow_config(definitions)
+        path.write_text(set_role_option(original, "reviewer", "effort", "low"))
+        agent = definitions / "agents/architecture-scout.toml"
+        instructions = agent.read_text()
+        for field in ("model", "model_reasoning_effort", "service_tier"):
+            agent.write_text(instructions + f'\n{field} = "override"\n')
+            with self.assertRaisesRegex(rt.AttemptError, "specialists inherit"):
+                self.host.workflow_config(definitions)
+        agent.write_text(instructions)
+        config = self.host.workflow_config(definitions)
+        codex_home = self.root / "local-codex"
+        for name in ("skills", "agents"):
+            codex_home.mkdir(exist_ok=True)
+            (codex_home / name).symlink_to(definitions / name)
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        with patch.dict(os.environ, CODEX_HOME=str(codex_home)), patch.dict(
+                cli["local_codex"].__globals__, DEFINITIONS=definitions, local_config=Mock(return_value=config),
+                check_local_models=Mock()) as env, patch.object(os, "execvp") as execute:
+            cli["local_codex"]("reviewer")
+            role = hs.workflow.role_settings(config, "reviewer")
+            env["check_local_models"].assert_called_once_with({"reviewer": role},
+                args=rt.codex_specialist_args(True), definitions=config["files"])
+            _, argv = execute.call_args.args
+            self.assertEqual(argv[argv.index("--model") + 1], role["model"])
+            self.assertIn("model_reasoning_effort=low", argv)
+            self.assertIn("model_reasoning_effort=low", argv)
+            for flag in rt.codex_specialist_args(True):
+                self.assertIn(flag, argv)
+            self.assertIn('forced_login_method="chatgpt"', argv)
+            for flag in rt.CODEX_STANDARD_SPEED_ARGS:
+                self.assertIn(flag, argv)
+            env["check_local_models"].side_effect = rt.AttemptError("unavailable")
+            execute.reset_mock()
+            with self.assertRaisesRegex(rt.AttemptError, "unavailable"):
+                cli["local_codex"]("reviewer")
+            execute.assert_not_called()
+
+    def test_additional_and_nested_specialists_require_inheritance(self):
+        definitions = self.root / "definitions"
+        shutil.copytree(hs.WORKFLOW, definitions)
+        for location in ("extra.toml", "nested/extra.toml"):
+            path = definitions / "agents" / location
+            path.parent.mkdir(exist_ok=True)
+            agent = 'name = "extra"\ndescription = "Fixture"\ndeveloper_instructions = "Read only"\n'
+            path.write_text(agent)
+            self.host.workflow_config(definitions)
+            for option in ("model", "model_reasoning_effort", "service_tier", "sandbox_mode"):
+                path.write_text(agent + f'{option} = "override"\n')
+                with self.assertRaisesRegex(rt.AttemptError, re.escape("agents/" + location)):
+                    self.host.workflow_config(definitions)
+            path.unlink()
+
+    def test_local_reviewer_discovery_uses_only_reviewed_agents(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        home = self.root / "local-codex"
+        agents = home / "agents"
+        agents.mkdir(parents=True)
+        name = "agents/architecture-scout.toml"
+        (home / name).symlink_to(hs.WORKFLOW / name)
+        layer = dict(name=dict(type="user", file=str(home / "config.toml")), config={})
+        server = Mock(workspace=self.root)
+        server.call.return_value = {"layers": [layer]}
+        cli["verify_local_agents"](server, {name})
+        layer["config"]["agents"] = {"default_subagent_model": "different"}
+        with self.assertRaisesRegex(rt.AttemptError, "agent defaults"):
+            cli["verify_local_agents"](server, {name})
+        layer["config"].clear()
+        (agents / "nested").mkdir()
+        (agents / "nested/extra.toml").write_text('model = "different"')
+        with self.assertRaisesRegex(rt.AttemptError, "nested/extra.toml"):
+            cli["verify_local_agents"](server, {name})
 
     def test_operator_approval_and_sanitized_logs(self):
         cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
@@ -2253,6 +2376,11 @@ class HS5Tests(unittest.TestCase):
         for key in ("owner_answers", "budget_extension", "qualification_extension", "scope", "amendments"):
             self.assertEqual(after["progress"][key], p[key])
         self.assertEqual(after["progress"]["turns"][:-4], p["turns"])
+        self.assertEqual(after["inference"][:-4], before["inference"])
+        config = host.workflow_config()
+        for entry in after["inference"][-4:]:
+            self.assertEqual(entry["configuration"], revision)
+            self.assertEqual(entry["role_settings"], hs.workflow.role_settings(config, entry["role"], self.number))
         self.assertEqual(after["progress"]["corrections"], dict(p["corrections"], implementation=3))
         self.assertEqual([q["argv"] for q in after["qualification"]], p["scope"]["commands"])
         self.assertEqual(retained, {f: f.read_bytes() for f in retained})
@@ -5090,6 +5218,50 @@ class HS5Tests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_check_models_covers_exception_and_shares_catalog(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        config = hs.workflow.load(SCRIPT.parent.parent / "workflow", {"target": TEST_TARGET})
+        config["implementation"].update(model="writer-fixture", effort="low")
+        config["reviewer"].update(model="reviewer-fixture", effort="high")
+        roles = hs.workflow.configured_roles(config)
+        self.assertEqual(list(roles), ["implementation", "reviewer", "daybreak_blue #73 implementation",
+                                       "daybreak_blue #73 reviewer"])
+        exception = roles["daybreak_blue #73 reviewer"]
+        data = {}
+        for role in roles.values():
+            row = data.setdefault(role["model"], dict(model=role["model"], supportedReasoningEfforts=[],
+                                  availableAccessPrograms={"cyber": ["standard", "daybreakBlue"]}))
+            row["supportedReasoningEfforts"].append({"reasoningEffort": role["effort"]})
+        limits = {"ordinaryUsageAllowed": True, "rateLimits": {"primary": {"usedPercent": 7}, "credits": {
+            "hasCredits": False, "balance": "0", "unlimited": False}}}
+        server = object.__new__(rt.AppServer)
+        server.initialize = Mock()
+        server.close = Mock()
+        model = data[exception["model"]]
+        with patch.dict(cli["configuration"].__globals__, local_config=Mock(return_value=config),
+                        AppServer=Mock(return_value=server)), patch("sys.stdout", new_callable=io.StringIO):
+            for catalog, message in (
+                    (list(data.values()), None),
+                    ([v for v in data.values() if v is not model], "model .* unavailable"),
+                    ([v for v in data.values() if v is not model] +
+                     [model | {"supportedReasoningEfforts": [{"reasoningEffort": "low"}]}],
+                     "reviewer: .*does not advertise effort high"),
+                    ([v for v in data.values() if v is not model] +
+                     [model | {"availableAccessPrograms": {"cyber": ["standard"]}}],
+                     "access program daybreakBlue is unavailable")):
+                server.call = Mock(side_effect=[limits, {"data": catalog}])
+                args = SimpleNamespace(operation="validate", check_models=True)
+                if message:
+                    with self.assertRaisesRegex(rt.AttemptError, "daybreak_blue #73 .*" + message):
+                        cli["configuration"](args)
+                else:
+                    cli["configuration"](args)
+                self.assertEqual([c.args[0] for c in server.call.call_args_list],
+                                 ["account/rateLimits/read", "model/list"])
+            server.call.reset_mock()
+            cli["configuration"](SimpleNamespace(operation="validate", check_models=False))
+            server.call.assert_not_called()
+
     def test_native_history_checks_cursor_input_and_policy(self):
         server, _ = self.functions("ok")
         server.thread = "00000000-0000-4000-8000-000000000002"
@@ -5174,11 +5346,16 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(call.call_args_list[0].args[1]["capabilities"]["experimentalApi"])
             self.assertEqual(call.call_args_list[4].args[0], "thread/resume")
             self.assertTrue(call.call_args_list[4].args[1]["excludeTurns"])
+        with patch.object(server, "call", side_effect=replies[:4] + [response | {"serviceTier": None}]) as call:
+            server.open(None, lambda saved: self.assertEqual(saved, thread), role=role)
+            self.assertEqual(call.call_args_list[4].args[0], "thread/start")
+            self.assertEqual(call.call_args_list[4].args[1]["serviceTier"], "default")
         writer = response | {"activePermissionProfile": {"id": "holy-development"}}
         with patch.object(server, "call", side_effect=replies[:4] + [writer, replies[-1]]) as call:
             server.open(thread, lambda _: None, role=role, last_turn="last", development=True)
             self.assertEqual(call.call_args_list[4].args[1]["config"]["default_permissions"], "holy-development")
-        for change in ({"serviceTier": "priority"}, {"reasoningEffort": "high"},
+        for change in ({"serviceTier": "priority"}, {"serviceTier": "ultrafast"}, {"reasoningEffort": "high"},
+                       {"model": "fallback"},
                        {"activePermissionProfile": {"id": "holy-development"}}):
             with patch.object(server, "call", side_effect=replies[:4] + [response | change]), \
                     self.assertRaises(rt.AttemptError):
@@ -5189,8 +5366,26 @@ class ProtocolTests(unittest.TestCase):
                         {"rateLimits": {"credits": {"hasCredits": True, "balance": "1", "unlimited": False}}}):
             with patch.object(server, "call", return_value=limits | invalid), self.assertRaises(rt.AttemptError):
                 server.check_subscription(role)
-        with patch.object(server, "call", side_effect=[limits, models]), self.assertRaises(rt.AttemptError):
+        with patch.object(server, "call", side_effect=[limits, models]), self.assertRaisesRegex(
+                rt.AttemptError, "Choose from xhigh"):
             server.check_subscription(role | {"effort": "high"})
+        with patch.object(server, "call", side_effect=[limits, models]), self.assertRaisesRegex(
+                rt.AttemptError, "model unavailable-model is unavailable"):
+            server.check_subscription(role | {"model": "unavailable-model"})
+        with patch.object(server, "call", side_effect=[limits, dict(data=[], nextCursor="next"), models]) as call:
+            server.check_subscription(role)
+            self.assertEqual(call.call_args.args[1]["cursor"], "next")
+
+    def test_native_specialist_must_use_the_coordinating_role(self):
+        server, _ = self.functions("ok")
+        for model, effort in (("chosen-implementation", "high"), ("chosen-reviewer", "xhigh")):
+            server.role = {"model": model, "effort": effort, "service_tier": "default"}
+            item = dict(type="subAgentActivity", kind="started", model=model, reasoningEffort=effort)
+            self.assertIsNone(server.event(dict(method="item/completed", params=dict(item=item))))
+            for change in (dict(model="other-model"), dict(reasoningEffort=None)):
+                with self.assertRaisesRegex(rt.AttemptError, "specialist did not inherit") as rejected:
+                    server.event(dict(method="item/completed", params=dict(item=item | change)))
+                self.assertTrue(rejected.exception.systemic)
 
     def test_workflow_skill_inputs_and_complete_final_artifact(self):
         server, _ = self.functions("ok")

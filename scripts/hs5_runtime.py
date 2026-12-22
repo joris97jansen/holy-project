@@ -14,6 +14,19 @@ import time
 
 
 GIT = "/usr/bin/git"
+STANDARD_TIER = "default"
+CODEX_STANDARD_SPEED_ARGS = ("-c", f"service_tier={STANDARD_TIER}",
+                             "-c", "features.fast_mode=false", "-c", "features.ultrafast_mode=false")
+
+
+def codex_specialist_args(enabled):
+    value = str(enabled).lower()
+    return ["-c", f"features.multi_agent={value}",
+            "-c", f"features.multi_agent_v2={{enabled={value},expose_spawn_agent_model_overrides=false,"
+                  "expose_spawn_agent_service_tier=false}",
+            "-c", f"agents.enabled={value}"]
+
+
 LINE_LIMIT = 4 * 1024 * 1024
 EVIDENCE_LIMIT = 64 * 1024 * 1024
 REFERENCE_DOMAINS = ("www.w3.org", "drafts.csswg.org", "whatwg.org", "rfc-editor.org",
@@ -286,6 +299,8 @@ class AppServer:
                 raise self.error({"codexErrorInfo": "usageLimitExceeded"})
         elif method == "model/rerouted" and self.role:
             raise AttemptError("Codex rerouted the configured model. Inspect access.", "awaiting", True)
+        elif method in ("item/started", "item/completed") and self.role:
+            self.check_specialist(params.get("item") or {})
         elif method == "error" and not interrupting:
             error = self.error(params.get("error"))
             if params.get("willRetry") and error.classification != "policy":
@@ -329,6 +344,9 @@ class AppServer:
             return message["result"]
 
     def check_subscription(self, role):
+        self.check_subscriptions({"": role})
+
+    def check_subscriptions(self, roles):
         limits = self.call("account/rateLimits/read", {})
         rate = limits.get("rateLimits") or {}
         credits = rate.get("credits") or {}
@@ -343,15 +361,44 @@ class AppServer:
                 or credits.get("unlimited") is not False or credits.get("balance") != "0"
                 or not windows or any(not 0 <= window["usedPercent"] < 100 for window in windows)):
             raise AttemptError("Verify included usage and zero spendable credits before retry", "awaiting", True)
-        models = self.call("model/list", {"limit": 100, "includeHidden": False})
-        for model in models["data"]:
-            if model["model"] == role["model"] and any(
-                    choice["reasoningEffort"] == role["effort"] for choice in model["supportedReasoningEfforts"]):
-                programs = (model.get("availableAccessPrograms") or {}).get("cyber")
-                if not isinstance(programs, list) or role["cyber_access_program"] not in programs:
-                    raise AttemptError("Configured Codex access program unavailable for this model", "awaiting")
-                return
-        raise AttemptError("Configured model or effort unavailable on this subscription", "awaiting", True)
+        params = {"limit": 100, "includeHidden": False}
+        catalog = {}
+        needed = {role["model"] for role in roles.values()}
+        cursors = set()
+        while needed - catalog.keys():
+            page = self.call("model/list", params)
+            for model in page["data"]:
+                catalog.setdefault(model["model"], model)
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+            if cursor in cursors:
+                raise AttemptError("Codex model catalog repeated a page", "awaiting", True)
+            cursors.add(cursor)
+            params = dict(params, cursor=cursor)
+        for label, role in roles.items():
+            model_id, effort, program = (role[k] for k in ("model", "effort", "cyber_access_program"))
+            prefix = f"{label}: " if label else ""
+            model = catalog.get(model_id)
+            if model is None:
+                raise AttemptError(f"{prefix}Codex model {model_id} is unavailable. Check the installed "
+                                   "Codex version and ChatGPT access or select an available model.",
+                                   "awaiting", True)
+            supported = [choice["reasoningEffort"] for choice in model["supportedReasoningEfforts"]]
+            if effort not in supported:
+                choices = ", ".join(supported) or "(none advertised)"
+                raise AttemptError(f"{prefix}Codex model {model_id} does not advertise effort {effort}. "
+                                   f"Choose from {choices} in workflow/config.toml.", "awaiting", True)
+            programs = (model.get("availableAccessPrograms") or {}).get("cyber")
+            if not isinstance(programs, list) or program not in programs:
+                raise AttemptError(f"{prefix}Codex access program {program} is unavailable for {model_id}. "
+                                   "Check ChatGPT access and the configured model.", "awaiting")
+
+    def check_specialist(self, item):
+        if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
+            if (item.get("model"), item.get("reasoningEffort")) != (self.role["model"], self.role["effort"]):
+                raise AttemptError("Codex specialist did not inherit the configured model and effort",
+                                   "awaiting", True)
 
     def skills(self, directory, names):
         rows = self.call("skills/list", {"cwds": [str(self.workspace)], "forceReload": True})["data"]
@@ -365,10 +412,9 @@ class AppServer:
             inputs.append({"type": "skill", "name": name, "path": path})
         return inputs
 
-    def open(self, previous, save_thread, *, role=None, last_turn=None, development=False, pending=None):
-        self.role = role
+    def initialize(self, *, experimental=False):
         init = {"clientInfo": {"name": "holy-hs5", "version": "1"}}
-        if role:
+        if experimental:
             init["capabilities"] = {"experimentalApi": True}
         self.call("initialize", init)
         self.send({"method": "initialized"})
@@ -377,6 +423,10 @@ class AppServer:
             account = result.get("account")
             if not isinstance(account, dict) or account.get("type") != "chatgpt":
                 raise AttemptError("ChatGPT sign-in is unavailable", "awaiting", True)
+
+    def open(self, previous, save_thread, *, role=None, last_turn=None, development=False, pending=None):
+        self.role = role
+        self.initialize(experimental=bool(role))
         settings = {"cwd": str(self.workspace), "approvalPolicy": "on-request",
                     "approvalsReviewer": "user"}
         permission = "holy-development"
@@ -404,9 +454,11 @@ class AppServer:
             raise AttemptError("Unexpected Codex thread or effective permission policy", "blocked", True)
         if role:
             thread = result["thread"]
+            # With Fast disabled, Codex represents Standard as a null effective tier.
             if (result.get("model") != role["model"] or result.get("modelProvider") != "openai"
                     or result.get("reasoningEffort") != role["effort"]
-                    or result.get("serviceTier") != "default" or thread.get("ephemeral") is not False
+                    or result.get("serviceTier", "") not in (STANDARD_TIER, None)
+                    or thread.get("ephemeral") is not False
                     or thread.get("forkedFromId") or thread.get("parentThreadId")
                     or (not previous and thread.get("turns"))
                     or (result.get("sandbox") or {}).get("networkAccess") is not False):
@@ -443,6 +495,9 @@ class AppServer:
                     or any(full[0].get(k) != turn.get(k) for k in ("id", "status", "error"))):
                 raise AttemptError("Native history changed during reconciliation")
             turn = full[0]
+            if self.role:
+                for item in turn["items"]:
+                    self.check_specialist(item)
             messages = [i["content"] for i in turn["items"] if i["type"] == "userMessage"]
             texts = [i["text"] for i in messages[0] if i["type"] == "text"] if len(messages) == 1 else []
             if len(texts) != 1 or (pending.get("prompt_sha256") and sha(texts[0].encode()) != pending["prompt_sha256"]):

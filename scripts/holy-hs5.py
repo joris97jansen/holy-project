@@ -27,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workflow_v2 as workflow
 import hs5_publication as publication
 from hs5_runtime import (
-    AppServer, AttemptError, EVIDENCE_LIMIT, REFERENCE_DOMAINS, THREAD_ID, Runner, git, git_text, json_bytes, materialize_tree,
-    sha, source_snapshot, verify_materialized,
+    AppServer, AttemptError, CODEX_STANDARD_SPEED_ARGS, EVIDENCE_LIMIT, REFERENCE_DOMAINS, THREAD_ID, Runner, git,
+    codex_specialist_args, git_text, json_bytes, materialize_tree, sha, source_snapshot, verify_materialized,
 )
 
 
@@ -749,16 +749,8 @@ class Host:
                 config = self.workflow_config()
                 server = self.app(self.home, time.monotonic()+75, lambda: None, lambda _: None, role="reviewer")
                 try:
-                    server.call("initialize", {"clientInfo": {"name": "holy-hs5", "version": "1"},
-                                               "capabilities": {"experimentalApi": True}})
-                    server.send({"method": "initialized"})
-                    account = server.call("account/read", {"refreshToken": False}).get("account") or {}
-                    if account.get("type") != "chatgpt":
-                        raise AttemptError("ChatGPT login required")
-                    for role in ("implementation", "reviewer"):
-                        server.check_subscription(workflow.role_settings(config, role, None))
-                        if config.get("daybreak_blue"):
-                            server.check_subscription(workflow.role_settings(config, role, config["daybreak_blue"]["issue"]))
+                    server.initialize(experimental=True)
+                    server.check_subscriptions(workflow.configured_roles(config))
                     report["codex"] = "ChatGPT, both roles, included allowance and zero credits verified"
                 finally:
                     server.close()
@@ -1158,14 +1150,13 @@ class Host:
         if development and role != "implementation":
             raise AttemptError("Only the implementation writer may use development permissions")
         delegate = bool(role and not development)
-        agents = "--enable" if delegate else "--disable"
-        argv = [CODEX, "app-server", "--listen", "stdio://", agents, "multi_agent",
-                agents, "multi_agent_v2", "-c", f"agents.enabled={str(delegate).lower()}",
+        argv = [CODEX, "app-server", "--listen", "stdio://", *codex_specialist_args(delegate),
+                *CODEX_STANDARD_SPEED_ARGS,
                 *self.settings_args(workspace)]
         if role:
             profile = "holy-development" if development else "holy-qualification"
             argv += ["--disable", "apps", "--disable", "memories", "-c",
-                     f"default_permissions={profile}", "-c", "service_tier=default",
+                     f"default_permissions={profile}",
                      "-c", 'web_search="live"', "-c", "tools.web_search.allowed_domains=" + json.dumps(REFERENCE_DOMAINS)]
         return AppServer(self.worker, argv, workspace, deadline, tick, intervene)
 
@@ -2223,7 +2214,8 @@ class Host:
                     raise AttemptError("Pending native turn differs from the authorized checkpoint")
             elif path.exists():
                 raise AttemptError("Unreconciled workflow artifact already exists")
-            native = server.open(record[key], save, role=role, development=writable, last_turn=last, pending=pending)
+            previous_thread = record[key]
+            native = server.open(previous_thread, save, role=role, development=writable, last_turn=last, pending=pending)
             if pending:
                 # A legacy pending reviewer did not record the input hash. Require the exact
                 # candidate manifest, approved plan and implementation report in native input.
@@ -2272,6 +2264,7 @@ class Host:
             if result is None:
                 skills = server.skills(SKILL_ROOT, names) if names else []
                 entry = dict(self.turn_binding(record), completed_cursor=last, turn=None, outcome="submitting",
+                             role_settings=role, thread_open="resume" if previous_thread else "start",
                              prompt_sha256=sha(prompt.encode()), previous=pending["turn"] if pending else last,
                              previous_status="failed" if pending else "completed",
                              retry=pending["retry"] + 1 if pending else 0)
