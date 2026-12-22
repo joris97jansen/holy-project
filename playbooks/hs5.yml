@@ -648,14 +648,29 @@
               - ansible_user == 'holy-admin'
               - holy_hs5_source is match('^[a-f0-9]{64}$')
               - holy_hs5_retain_policy is not defined or holy_hs5_retain_policy is match('^[a-f0-9]{64}$')
-        - name: Copy definitions without changing the active revision
+        - name: Copy local definitions without changing the active revision
+          when: holy_hs5_retain_policy is not defined
           ansible.builtin.copy:
-            src: "{{ '/etc/holy-hs5/revisions/' + holy_hs5_retain_policy + '/' if holy_hs5_retain_policy is defined else '../workflow/' }}"
-            remote_src: "{{ holy_hs5_retain_policy is defined }}"
+            src: ../workflow/
             dest: "/etc/holy-hs5/revisions/{{ holy_hs5_source }}/"
             owner: root
             group: root
             directory_mode: '0755'
-            mode: "{{ 'preserve' if holy_hs5_retain_policy is defined else '0644' }}"
+            mode: '0644'
             force: false
           no_log: true
+
+        - name: Verify and stage the retained definition tree
+          when: holy_hs5_retain_policy is defined
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -IB
+              - '-'
+              - /etc/holy-hs5/revisions
+              - /usr/local/lib/holy-hs5/holy-hs5.py
+              - "{{ holy_hs5_retain_policy }}"
+              - "{{ holy_hs5_source }}"
+            stdin: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../scripts/stage-retained-workflow.py') }}"
+          register: holy_hs5_staging
+          changed_when: holy_hs5_staging.stdout == 'Staged retained workflow definitions'
