@@ -202,20 +202,36 @@
                 if recovery and record['id'] == recovery[0]:
                     digest = hashlib.sha256((json.dumps(record, sort_keys=True, ensure_ascii=True) + '\n').encode()).hexdigest()
                     policy = Path('/etc/holy-hs5/requirements.toml').read_bytes()
-                    prior = policy.removesuffix(b'\n[permissions.holy-checks.filesystem]\n'
-                                                b'"/hq/runtime" = "write"\n"/hq/runtime/.git" = "write"\n')
-                    old_digest = hashlib.sha256(prior).hexdigest()
+                    rule = (b'\n[permissions.holy-checks.filesystem]\n'
+                            b'"/hq/runtime" = "write"\n"/hq/runtime/.git" = "write"\n')
+                    policy_digest = hashlib.sha256(policy).hexdigest()
+                    old_digest = p['candidate']['environment']['policy']
+                    prior = p.get('qualification_recovery')
+                    if prior is None:
+                        compatible = {policy_digest, hashlib.sha256(policy.removesuffix(rule)).hexdigest()}
+                        checkpoint = p.get('role') == 'reviewer' and not p.get('qualification_recovery_history')
+                    else:
+                        compatible = {policy_digest} if policy.endswith(rule) else set()
+                        manifest = prior.get('manifest', {})
+                        candidate = p['candidate']
+                        candidate_digest = hashlib.sha256(
+                            (json.dumps(candidate, sort_keys=True, ensure_ascii=True) + '\n').encode()).hexdigest()
+                        checkpoint = (p.get('role') == 'implementation' and prior.get('state') == 'failed'
+                                      and record.get('reason') == 'Qualification recovery failed. Inspect the retained receipt.'
+                                      and manifest.get('sha256') == candidate_digest and candidate['passed'] is False
+                                      and prior.get('readiness') == candidate['environment']
+                                      and prior.get('binding') == {k: p['turns'][-1][k] for k in ('turn', 'sha256')})
                     active = Path('/etc/holy-hs5/active').resolve().name
                     bound = p.get('continuation', {}).get('revision', record['approved']['configuration'])
                     if (digest != recovery[1] or record['status'] != 'blocked' or not p.get('finished')
-                            or p.get('pending') or (p.get('stage'), p.get('role'), verdict) != ('implementation', 'reviewer', 'BLOCKED')
+                            or p.get('pending') or (p.get('stage'), verdict) != ('implementation', 'BLOCKED')
                             or record['approved'] != state['approvals'].get(key) or 'publication' in record
-                            or 'qualification_recovery' in p or record.get('cancel') or record.get('draft_pending')
+                            or not checkpoint or record.get('cancel') or record.get('draft_pending')
                             or state['hold'] or state['configurations'].get(retained) != bound
                             or active not in (retained, source) or source in state['configurations']
-                            or (active != retained and prior == policy)
-                            or p['candidate']['environment']['policy'] != old_digest
-                            or settings.get('checks_policy_digest') not in (old_digest, hashlib.sha256(policy).hexdigest())):
+                            or (active != retained and not policy.endswith(rule))
+                            or old_digest not in compatible
+                            or settings.get('checks_policy_digest') not in (old_digest, policy_digest)):
                         raise SystemExit('Qualification recovery does not match the retained checkpoint and worker policy')
                     recovery = []
                     continue

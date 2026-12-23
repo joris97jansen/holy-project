@@ -126,8 +126,10 @@ def confirm_migration(active, local, args):
 
 def prepare_qualification_recovery(args):
     attempt, review, index = args.continue_qualification
+    after = getattr(args, "after_failed_recovery", None)
     if (not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*-[a-f0-9]{8}", attempt)
-            or not re.fullmatch(r"[a-f0-9]{64}", review) or not re.fullmatch(r"0|[1-9]\d?", index)):
+            or not re.fullmatch(r"[a-f0-9]{64}", review) or not re.fullmatch(r"0|[1-9]\d?", index)
+            or (after and any(not re.fullmatch(r"[a-f0-9]{64}", digest) for digest in after))):
         raise AttemptError("Specify the exact attempt, review SHA-256 and zero-based failed command index")
     active = operator("configuration")
     local = local_config()
@@ -140,7 +142,10 @@ def prepare_qualification_recovery(args):
             or active["activated"].get(active["source"]) != active["revision"]
             or active["files"].get("target.json") != local["files"]["target.json"]):
         raise AttemptError("Qualification recovery requires the exact active grant and registered target")
-    recovery = workflow.qualification_recovery(history[-1], review, int(index))
+    recovery = workflow.qualification_recovery(history[-1], review, int(index), after=after)
+    if after and all(active["programs"][name] == local["programs"][name]
+                     for name in ("holy-hs5.py", "hs5_runtime.py")):
+        raise AttemptError("A failed recovery requires a newly reviewed qualification runtime correction")
     last = history[-1]["progress"]["turns"][-1]
     raw = ssh("sudo -n /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "
               + shlex.join(["evidence", key, str(history[-1]["number"]), last["file"]]), raw=True)
@@ -161,9 +166,11 @@ def prepare_qualification_recovery(args):
 
 def configuration(args):
     action = args.operation
+    if getattr(args, "after_failed_recovery", None) and not args.continue_qualification:
+        raise AttemptError("Specify --continue-qualification with --after-failed-recovery")
     if getattr(args, "continue_qualification", None):
         if any(value for key, value in vars(args).items()
-               if key not in ("action", "operation", "revision", "continue_qualification")):
+               if key not in ("action", "operation", "revision", "continue_qualification", "after_failed_recovery")):
             raise AttemptError("Qualification recovery must be the only configuration operation")
         previous, request, paused = prepare_qualification_recovery(args)
         recovery = request["qualification_recovery"]
@@ -177,6 +184,11 @@ def configuration(args):
         if args.revision != request["source"] or not paused:
             raise AttemptError("Pause and stop both workers and supply the reviewed retained source digest")
         confirm = f"requalify all {recovery['attempt']}"
+        if "failed_manifest" in recovery:
+            print("By confirming, you attest that a genuine independent infrastructure review identified by "
+                  f"{recovery['infrastructure_review']} covers failed manifest {recovery['failed_manifest']} "
+                  f"and proposed runtime source {request['source']}.")
+            confirm = f"attest and {confirm} after {recovery['failed_manifest']}"
         if input(f"Type {confirm} to authorize one full rerun under the retained model policy > ") != confirm:
             raise AttemptError("No qualification recovery submitted")
         env = dict(os.environ, INVENTORY=os.environ.get("INVENTORY", str(ADMIN / "inventory.yml")))
@@ -470,6 +482,8 @@ def inspect_state(action, issue):
             if "qualification_recovery" in p:
                 row.update(qualification_recovery=p["qualification_recovery"],
                            qualification_left=r["qualification_left"], implementation_left=r["implementation_left"])
+                if "qualification_recovery_history" in p:
+                    row["qualification_recovery_history"] = p["qualification_recovery_history"]
             if "amendment" in p or "amendments" in p or "migration" in p.get("continuation", {}):
                 row.update(amendment=p.get("amendment"), amendments=p.get("amendments", []),
                            implementation_left=r["implementation_left"], qualification_left=r["qualification_left"],
@@ -543,6 +557,8 @@ def main():
         if name in ("validate", "apply"):
             sub.add_argument("--continue-qualification", nargs=3, metavar=("ATTEMPT", "REVIEW_SHA256", "FAILED_INDEX"),
                              help="Review or authorize one full unchanged-tree rerun after an infrastructure repair")
+            sub.add_argument("--after-failed-recovery", nargs=2, metavar=("FAILED_MANIFEST_SHA256", "INFRA_REVIEW_SHA256"),
+                             help="Bind a separately reviewed infrastructure correction to a completed failed recovery")
         if name == "validate":
             sub.add_argument("--check-models", action="store_true",
                              help="Check both roles against local ChatGPT access without starting a turn")

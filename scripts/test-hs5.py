@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Disposable HS5 protocol, queue, recovery and source evidence regressions."""
 import importlib.util
-from copy import copy
+from copy import copy, deepcopy
 import runpy
 import shutil
 from base64 import b64decode
@@ -1834,7 +1834,7 @@ class HS5Tests(unittest.TestCase):
                 platform.run.return_value = (0, bad)
                 self.assertFalse(self.host.workers_stopped())
 
-    def qualification_recovery_checkpoint(self, *answers):
+    def qualification_recovery_checkpoint(self, *answers, architecture_limit=None):
         host = self.host
         host.platform = Mock()
         host.platform.run.return_value = (0, self.worker_state(hs.UNIT) + b"\n" + self.worker_state(hs.PEER))
@@ -1848,7 +1848,10 @@ class HS5Tests(unittest.TestCase):
         definitions = self.root / "definitions"
         shutil.copytree(hs.WORKFLOW, definitions)
         config = definitions / "config.toml"
-        config.write_text(re.sub(r'^model = ".*"$', 'model = "gpt-6.3-astra"', config.read_text(), flags=re.M))
+        settings = re.sub(r'^model = ".*"$', 'model = "gpt-6.3-astra"', config.read_text(), flags=re.M)
+        if architecture_limit is not None:
+            settings = re.sub(r"(?m)^architecture = \d+$", f"architecture = {architecture_limit}", settings)
+        config.write_text(settings)
         old_programs = dict(host.workflow_config()["programs"], **{"holy-hs5.py": "a"*64})
         old = hs.workflow.load(definitions, host.config, previous_programs=old_programs)
         commands = [["cargo", "fmt", "--check"], ["cargo", "clippy", "--offline"]] + self.proposal()["scope"]["commands"]
@@ -1923,7 +1926,7 @@ class HS5Tests(unittest.TestCase):
         policy_data = worker_policy.read_bytes()
         worker_policy.write_bytes(b"# unrelated policy change\n" + policy_data)
         with patch.dict(host.config, checks_policy_digest=rt.sha(worker_policy.read_bytes())):
-            with self.assertRaisesRegex(rt.AttemptError, "Only the private runtime"):
+            with self.assertRaisesRegex(rt.AttemptError, "retain the worker policy"):
                 host.activate(request)
         worker_policy.write_bytes(policy_data)
         inactive = host.platform.run.return_value
@@ -2008,6 +2011,156 @@ class HS5Tests(unittest.TestCase):
         for action in ("preflight", "execute"):
             with self.assertRaises(rt.AttemptError):
                 self.request_qualification_recovery(before["id"], action)
+
+    def test_completed_failed_recovery_can_continue_only_with_fresh_infrastructure_review(self):
+        before, request = self.qualification_recovery_checkpoint(
+            dict(artifact="Read-only second recovery report", owner_action=""), self.review(),
+            self.architecture(), self.review("REVISE", A=["Missing architecture analysis"]), architecture_limit=0)
+        host = self.host
+        host.activate(request)
+        self.run_recovery_preflight(before["id"])
+        self.request_qualification_recovery(before["id"], "execute")
+        host.poll()
+        failed = self.current()
+        p = failed["progress"]
+        consumed = p["qualification_recovery"]
+        self.assertEqual((failed["status"], consumed["state"]), ("blocked", "failed"))
+        self.assertEqual(failed["inference"], before["inference"])
+        self.assertEqual([q["status"] for q in p["candidate"]["qualification"]], [0, 101, 0])
+        review, manifest = consumed["review"]["sha256"], consumed["manifest"]
+        folder = host.evidence_dir(failed)
+        saved = {file: file.read_bytes() for file in folder.iterdir()}
+        invalid = [None, ("b"*64, "c"*64), (manifest["sha256"], review)]
+        for after in invalid:
+            with self.subTest(after=after), self.assertRaises(rt.AttemptError):
+                hs.workflow.qualification_recovery(failed, review, 1, after=after)
+        grant = hs.workflow.qualification_recovery(failed, review, 1, (manifest["sha256"], "c"*64))
+        self.assertEqual(grant["prior_recovery"], rt.sha(rt.json_bytes(consumed)))
+        self.assertEqual(grant["manifest"], manifest["sha256"])
+        self.assertEqual(grant["ordinal"], 2)
+
+        old = host.workflow_config()
+        programs = old["programs"] | {"hs5_runtime.py": "d"*64}
+        load = hs.workflow.load
+
+        def installed(directory, settings, *, previous_programs=None):
+            return load(directory, settings, previous_programs=previous_programs or programs)
+
+        self.enterContext(patch.object(hs.workflow, "load", installed))
+        new = host.workflow_config()
+        shutil.copytree(hs.WORKFLOW.resolve(), hs.REVISIONS / new["source"])
+        with host.ledger.transaction(write=True) as state:
+            state["paused"] = True
+        next_request = dict(source=new["source"], rollback=False, previous_programs=old["programs"],
+                            qualification_recovery=grant)
+        for key in ("record_sha256", "failed_manifest", "prior_recovery"):
+            with self.subTest(key=key), self.assertRaises(rt.AttemptError):
+                host.activate(next_request | {"qualification_recovery": grant | {key: "e"*64}})
+        evidence = folder / manifest["file"]
+        evidence.write_bytes(b"changed")
+        with self.assertRaises(rt.AttemptError):
+            host.activate(next_request)
+        evidence.write_bytes(saved[evidence])
+        with patch.dict(host.config, poll_seconds=600), self.assertRaisesRegex(rt.AttemptError, "registered"):
+            host.activate(next_request)
+        revision = host.activate(next_request)
+        reserved = self.current()
+        self.assertEqual(reserved["progress"]["qualification_recovery_history"], [consumed])
+        self.assertEqual(reserved["progress"]["qualification_recovery"]["previous"], manifest)
+        for k in ("implementation_left", "qualification_left", "authorization_revision", "thread", "reviewer_thread"):
+            self.assertEqual(reserved[k], failed[k])
+        with self.assertRaises(rt.AttemptError):
+            host.activate(next_request)
+        with self.assertRaises(rt.AttemptError):
+            self.request_qualification_recovery(before["id"], "execute")
+        self.run_recovery_preflight(before["id"])
+        self.request_qualification_recovery(before["id"], "execute")
+        run = rt.Runner.run
+
+        def restored(runner, argv, cwd, **kwargs):
+            if argv[-2:] == ["clippy", "--offline"]:
+                return 0, b"restored"
+            return run(runner, argv, cwd, **kwargs)
+
+        with patch.object(rt.Runner, "run", restored):
+            host.poll()
+        final = self.current()
+        recovered = final["progress"]["qualification_recovery"]
+        self.assertEqual(final["status"], "blocked", final.get("reason"))
+        self.assertEqual(final["reason"], hs.workflow.exhausted("architecture"))
+        self.assertEqual(recovered["state"], "passed")
+        self.assertEqual(recovered["manifest"]["file"], "candidate-recovery-2.json")
+        self.assertEqual([q["log"] for q in final["qualification"]],
+                         [f"qualification-recovery-2-{i}.log" for i in range(1, 4)])
+        self.assertEqual(final["progress"]["qualification_recovery_history"], [consumed])
+        self.assertEqual(final["progress"]["corrections"], p["corrections"])
+        self.assertEqual(saved, {file: file.read_bytes() for file in saved})
+        for k in ("source_tree", "index_tree", "patch_sha256"):
+            self.assertEqual(final["progress"]["candidate"][k], p["candidate"][k])
+        first = len(failed["inference"])
+        for turn, role in zip(final["inference"][first:first+2], ("implementation", "reviewer"), strict=True):
+            self.assertEqual((turn["configuration"], turn["role"], turn["writable"]), (revision, role, False))
+            self.assertEqual(turn["role_settings"]["model"], "gpt-6.3-astra")
+
+        state = host.state()
+        progress = final["progress"]
+        writer = progress["approved_implementation"]
+        successful = recovered["manifest"]
+        self.assertEqual(progress["turns"][writer]["candidate_manifest"], successful)
+        self.assertEqual(progress["turns"][writer+1]["verdict"], "APPROVE")
+        self.assertNotEqual(manifest["sha256"], successful["sha256"])
+        question = host.owner_question(state, 42)
+        self.assertEqual(question["binding"]["candidate_sha256"], successful["sha256"])
+        self.assertEqual(question["binding"]["source_tree"], progress["candidate"]["source_tree"])
+
+        approved_manifest = folder / successful["file"]
+        approved_bytes = approved_manifest.read_bytes()
+        approved_manifest.unlink()
+        with self.assertRaises(FileNotFoundError) as missing:
+            host.owner_question(state, 42)
+        self.assertEqual(missing.exception.filename, str(approved_manifest))
+        hs.atomic(approved_manifest, saved[evidence])
+        with self.assertRaisesRegex(rt.AttemptError, "qualification report changed"):
+            host.owner_question(state, 42)
+        approved_manifest.write_bytes(approved_bytes)
+        wrong = deepcopy(state)
+        wrong["attempts"]["42"][-1]["progress"]["turns"][writer]["candidate_manifest"] = manifest
+        with self.assertRaisesRegex(rt.AttemptError, "manifest differs"):
+            host.owner_question(wrong, 42)
+        evidence.write_bytes(b"altered archived failure")
+        with self.assertRaisesRegex(rt.AttemptError, "qualification report changed"):
+            host.owner_question(state, 42)
+        evidence.write_bytes(saved[evidence])
+
+        host.answer(42, dict(binding=question["binding"], response="Complete the architecture analysis",
+                             extend_corrections=1))
+        self.assertEqual(self.current()["progress"]["owner_answers"][-1]["binding"], question["binding"])
+        self.assertEqual(saved, {file: file.read_bytes() for file in saved})
+
+    def test_failed_recovery_confirmation_attests_to_exact_infrastructure_review(self):
+        cli = runpy.run_path(str(SCRIPT.parent.parent / "holy"))
+        configuration = cli["configuration"]
+        attempt = "42-1-12345678"
+        failed, review, source = "a"*64, "b"*64, "c"*64
+        args = SimpleNamespace(operation="apply", revision=source, continue_qualification=(attempt, "d"*64, "0"),
+                               after_failed_recovery=(failed, review))
+        request = dict(source=source, qualification_recovery=dict(attempt=attempt, failed_manifest=failed,
+                       infrastructure_review=review, record_sha256="e"*64))
+        with patch.dict(configuration.__globals__, prepare_qualification_recovery=Mock(return_value=("f"*64, request, True)),
+                        display=Mock(), operator=Mock()) as env, patch.object(subprocess, "run") as run, \
+                patch.object(sys, "stdout", io.StringIO()) as output, patch("builtins.input") as confirm:
+            confirm.return_value = f"requalify all {attempt} after {failed}"
+            with self.assertRaisesRegex(rt.AttemptError, "No qualification recovery submitted"):
+                configuration(args)
+            run.assert_not_called()
+            env["operator"].assert_not_called()
+            self.assertIn("genuine independent infrastructure review", output.getvalue())
+            for digest in (failed, review, source):
+                self.assertIn(digest, output.getvalue())
+            confirm.return_value = f"attest and requalify all {attempt} after {failed}"
+            configuration(args)
+            self.assertEqual(run.call_count, 2)
+            env["operator"].assert_called_once_with("activate", data=request)
 
     def test_interrupted_infrastructure_recovery_cannot_reexecute_after_restart(self):
         before, request = self.qualification_recovery_checkpoint()
@@ -5142,6 +5295,24 @@ class HS5Tests(unittest.TestCase):
             with self.host.qualification_workspace(record, captured, lambda: 5):
                 self.fail("An ancestor Cargo config was accepted")
 
+    def test_materialized_modes_preserve_git_executability_and_reject_mode_drift(self):
+        host = self.host
+        executable = host.canonical / "script"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        host.git(host.canonical, "add", "script")
+        host.git(host.canonical, "commit", "-qm", "Executable fixture")
+        tree = host.git(host.canonical, "rev-parse", "HEAD^{tree}")
+        source = self.root / "source-export"
+        source.mkdir()
+        entries = rt.materialize_tree(host.worker, host.canonical, tree, source, lambda: 5)
+        rt.verify_materialized(source, entries)
+        self.assertEqual((source / "base.txt").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((source / "script").stat().st_mode & 0o777, 0o755)
+        (source / "base.txt").chmod(0o666)
+        with self.assertRaisesRegex(rt.AttemptError, "source file permissions"):
+            rt.verify_materialized(source, entries)
+
     def test_approval_request_context_omits_arguments(self):
         self.host.mode = "command"
         self.host.approve(2)
@@ -5838,7 +6009,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(members())
 
 
-def capability_boundary(unit_path):
+def capability_boundary(unit_path, rustc=None):
     """Run as the coordinator inside a disposable Linux capability boundary."""
     numbers = {"CAP_CHOWN": 0, "CAP_DAC_OVERRIDE": 1, "CAP_KILL": 5, "CAP_SETGID": 6, "CAP_SETUID": 7}
     line = next(line for line in Path(unit_path).read_text().splitlines()
@@ -5863,10 +6034,11 @@ def capability_boundary(unit_path):
         scratch.chmod(0o755)
         (scratch / "work").mkdir()
         (scratch / "work").chmod(0o755)
-        worker.run([sys.executable, "-c", "from pathlib import Path; Path('source').write_text('captured')"],
-                   original)
+        worker.run([sys.executable, "-c", "from pathlib import Path\n"
+                    "Path('source').write_text('captured')\n"
+                    "exe = Path('executable')\nexe.write_text('#!/bin/sh\\nexit 0\\n')\nexe.chmod(0o755)"], original)
         rt.git(worker, original, "init", "-q")
-        rt.git(worker, original, "add", "source")
+        rt.git(worker, original, "add", "source", "executable")
         rt.git(worker, original, "commit", "-qm", "Capability fixture")
         tree = rt.git_text(worker, original, "rev-parse", "HEAD^{tree}")
         host = object.__new__(hs.Host)
@@ -5887,8 +6059,21 @@ for path in (Path("source"), Path("new-source")):
         pass
     else:
         raise AssertionError(f"protected source is writable: {path}")
+assert Path("source").stat().st_mode & 0o777 == 0o644
+assert Path("executable").stat().st_mode & 0o777 == 0o755
 scratch = Path(os.environ["CARGO_TARGET_DIR"])
 scratch.mkdir()
+replacement = scratch / "replacement"
+replacement.write_text("replacement")
+source = Path("source")
+for operation in (source.unlink, lambda: source.rename("new-source"),
+                  lambda: replacement.replace(source), lambda: source.chmod(0o600)):
+    try:
+        operation()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("worker altered the original source entry")
 (scratch / "result").write_text("qualification output")
 scratch.chmod(0)
 print(f"uid={uid} gid={gid} CapEff={status['CapEff'].strip()} protected source unwritable")
@@ -5899,6 +6084,8 @@ sys.exit(result)
                 try:
                     with host.qualification_workspace({"workspace": original}, {"source_tree": tree},
                                                       lambda: 10) as (source, runner, verify, _):
+                        if rustc and result == 0:
+                            verify_rust_fixture_copies(root, source, runner, rustc)
                         code, output = runner.run([sys.executable, "-c", probe, str(engineer.pw_uid),
                                                    str(engineer.pw_gid), str(result)], source, check=False)
                         assert code == result, output
@@ -5913,6 +6100,62 @@ sys.exit(result)
                 print(f"PASS initialization and cleanup for qualification exit {result}")
 
 
+def verify_rust_fixture_copies(root, source, runner, rustc):
+    """Reproduce permission inheritance and the fixture mutations using pinned Linux Rust."""
+    _, version = runner.run([rustc, "--version"], source)
+    assert version.startswith(b"rustc 1.92.0 "), version
+    probe = root / "fixture-copy.rs"
+    probe.write_text(r'''
+use std::{env, fs, io, os::unix::fs::PermissionsExt, process::Command};
+
+fn main() {
+    let legacy = env::args().nth(1).unwrap() == "legacy";
+    let root = env::temp_dir();
+    let captured = fs::read("source").unwrap();
+    let enlarged = vec![b' '; 65537];
+    let mutations: [(&str, &[u8]); 5] = [
+        ("metadata", br#"{"relationship":"changed"}"#),
+        ("addressing", br#"{"kind":"documents","kind":"url"}"#),
+        ("assembly", br#"{"assembly":{},"networking":true}"#),
+        ("asset", b"captured\n"),
+        ("size-limit", &enlarged),
+    ];
+    for (name, data) in mutations {
+        let destination = root.join(name);
+        fs::copy("source", &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), captured);
+        let mode = fs::metadata(&destination).unwrap().permissions().mode() & 0o777;
+        if legacy {
+            assert_eq!(mode, 0o444);
+            assert_eq!(fs::write(&destination, data).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        } else {
+            assert_eq!(mode, 0o644);
+            fs::write(&destination, data).unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), data);
+        }
+        fs::remove_file(destination).unwrap();
+    }
+    let executable = root.join("copied-executable");
+    fs::copy("executable", &executable).unwrap();
+    assert_eq!(fs::metadata(&executable).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(Command::new(&executable).status().unwrap().success());
+    fs::remove_file(executable).unwrap();
+    assert_eq!(fs::read("source").unwrap(), captured);
+}
+''')
+    probe.chmod(0o644)
+    binary = Path(runner.env["TMPDIR"]) / "fixture-copy"
+    runner.run([rustc, "--edition=2021", str(probe), "-o", str(binary)], source)
+    original = source / "source"
+    original.chmod(0o444)
+    try:
+        runner.run([str(binary), "legacy"], source)
+    finally:
+        original.chmod(0o644)
+    runner.run([str(binary), "corrected"], source)
+    print("PASS Rust 1.92.0 copied fixture permissions, five mutations, and executable mode")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "fake-agent":
         fake_agent(*sys.argv[2:])
@@ -5920,6 +6163,6 @@ if __name__ == "__main__":
         del sys.argv[1]
         fake_qualifier()
     elif len(sys.argv) > 1 and sys.argv[1] == "capability-boundary":
-        capability_boundary(sys.argv[2])
+        capability_boundary(*sys.argv[2:])
     else:
         unittest.main()
