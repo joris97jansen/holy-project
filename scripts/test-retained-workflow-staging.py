@@ -2,6 +2,7 @@
 """Exercise retained staging against disposable revision archives and Ansible tasks."""
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -147,6 +148,51 @@ class RetainedStagingTests(unittest.TestCase):
         (self.revisions / ".workflow-stage-interrupted").mkdir(mode=0o700)
         self.assertEqual(self.stage(), "Staged retained workflow definitions")
         self.assertEqual(staging.manifest(self.destination), staging.manifest(self.archived))
+
+    def test_installer_retains_completed_failed_recovery_binding(self):
+        tasks = yaml.safe_load((ROOT / "playbooks/hs5.yml").read_text())[0]["tasks"]
+        guard = next(task for task in tasks if task["name"] == "Protect unfinished workflows before replacing dispatcher programs")
+        command = guard["ansible.builtin.command"]["argv"][3].replace("/etc/holy-hs5/", str(self.root) + "/")
+        target = self.settings()["target"]
+        policy = b'fixture\n\n[permissions.holy-checks.filesystem]\n"/hq/runtime" = "write"\n"/hq/runtime/.git" = "write"\n'
+        (self.root / "requirements.toml").write_bytes(policy)
+        digest = workflow_v2.sha(policy)
+        (self.root / "settings.json").write_text(json.dumps(dict(target=target, checks_policy_digest=digest)))
+        revision = "a" * 64
+        grant = dict(workflow="autonomous", configuration="b" * 64)
+        candidate = dict(passed=False, environment={"policy": digest}, qualification=[{"status": 1}])
+        review = dict(verdict="BLOCKED", turn="fixture-turn", sha256="d" * 64)
+        recovery = dict(state="failed", readiness=candidate["environment"],
+                        binding={k: review[k] for k in ("turn", "sha256")},
+                        manifest=dict(sha256=workflow_v2.sha(workflow_v2.json_bytes(candidate))))
+        record = dict(id="42-1-12345678", status="blocked", approved=grant,
+                      reason="Qualification recovery failed. Inspect the retained receipt.",
+                      progress=dict(stage="implementation", role="implementation", finished=True, pending=False,
+                                    turns=[review], candidate=candidate, qualification_recovery=recovery,
+                                    continuation={"revision": revision}))
+        state = dict(paused=True, manual=None, hold=None, configurations={self.retained: revision},
+                     approvals={"42": grant}, attempts={"42": [record]})
+
+        def verify(approved_record, checkpoint=None):
+            checkpoint = checkpoint or workflow_v2.sha(workflow_v2.json_bytes(approved_record))
+            argv = ["guard", "", "0", "", "", "", "", "",
+                    approved_record["id"] + ":" + checkpoint, self.retained, self.destination.name]
+            ledger = state | {"attempts": {"42": [approved_record]}}
+            with patch.object(subprocess, "check_output", return_value=json.dumps(ledger).encode()), \
+                    patch.object(sys, "argv", argv), patch.object(sys, "stdin", io.StringIO(json.dumps(target))):
+                exec(compile(command, "installer-admission", "exec"), {})
+
+        verify(record)
+        for altered in (recovery | {"state": "executing"}, recovery | {"manifest": {}},
+                        recovery | {"readiness": {"policy": "changed"}}):
+            changed = record | {"progress": record["progress"] | {"qualification_recovery": altered}}
+            with self.subTest(altered=altered), self.assertRaisesRegex(SystemExit, "retained checkpoint"):
+                verify(changed)
+        with self.assertRaisesRegex(SystemExit, "retained checkpoint"):
+            verify(record, "0" * 64)
+        with patch.dict(state["configurations"], {self.destination.name: "e" * 64}):
+            with self.assertRaisesRegex(SystemExit, "retained checkpoint"):
+                verify(record)
 
     def test_ansible_tasks_keep_local_staging_and_recover_empty_retention(self):
         blocks = yaml.safe_load((ROOT / "playbooks/hs5.yml").read_text())[0]["tasks"]

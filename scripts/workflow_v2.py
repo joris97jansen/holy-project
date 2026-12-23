@@ -380,23 +380,52 @@ def writer_index(p):
     return len(p["turns"]) - (3 if p["turns"][-1].get("supplement_for") else 2)
 
 
-def qualification_recovery(record, review, index):
+def qualification_recovery(record, review, index, after=None):
     """Describe one explicit full rerun under a reviewed infrastructure replacement."""
     p, grant = record["progress"], record["approved"]
     candidate, last = p["candidate"], p["turns"][-1]
     checks = candidate["qualification"]
     commands = scope(record)["commands"]
+    prior = p.get("qualification_recovery")
+    history = p.get("qualification_recovery_history", [])
+    manifest = sha(json_bytes(candidate))
+    if prior is None:
+        checkpoint = (after is None and not history and p["role"] == "reviewer"
+                      and last["candidate_sha256"] == manifest
+                      and record["reason"] == f'implementation review blocked. See {last["file"]} for required evidence.')
+        continuation = {}
+    else:
+        # The owner attests to a separately reviewed infrastructure correction.
+        # A failed command's exit code alone never authorizes another recovery.
+        failure, independent = after or (None, None)
+        prior_auth = prior.get("authorization", {})
+        checkpoint = (
+            p["role"] == "implementation" and prior.get("state") == "failed"
+            and record["reason"] == "Qualification recovery failed. Inspect the retained receipt."
+            and failure == manifest == prior.get("manifest", {}).get("sha256")
+            and candidate["environment"] == prior.get("readiness")
+            and prior.get("binding") == {k: last[k] for k in ("turn", "sha256")}
+            and prior.get("review") == {k: last[k] for k in ("file", "sha256")}
+            and all(prior_auth.get(k) == v for k, v in
+                    dict(attempt=record["id"], authorization=record["authorization_revision"], base=record["base"],
+                         tree=candidate["source_tree"], index=candidate["index_tree"], patch=candidate["patch_sha256"],
+                         review=review).items())
+            and isinstance(independent, str) and re.fullmatch(r"[a-f0-9]{64}", independent)
+            and independent not in {review, failure, *(r["authorization"].get("infrastructure_review")
+                                                       for r in (*history, prior))}
+        )
+        continuation = dict(failed_manifest=failure, infrastructure_review=independent,
+                            prior_recovery=sha(json_bytes(prior)), ordinal=len(history) + 2)
     if (grant.get("workflow") != AUTONOMOUS or not grant.get("scope_from_plan")
-            or record["status"] != "blocked" or (p["stage"], p["role"]) != ("implementation", "reviewer")
+            or record["status"] != "blocked" or p["stage"] != "implementation" or not checkpoint
             or not p.get("finished") or p["pending"] or "publication" in record
             or any(record.get(k) for k in ("cancel", "retry_requested", "draft_pending", "resume_status"))
-            or any(k in p for k in ("qualification_recovery", "baseline", "comparison", "baseline_requests"))
+            or any(k in p for k in ("baseline", "comparison", "baseline_requests"))
             or scope(record).get("baseline") or last.get("verdict") != "BLOCKED" or last["sha256"] != review
-            or record["reason"] != f'implementation review blocked. See {last["file"]} for required evidence.'
             or record["authorization_revision"] != sha(json_bytes(grant))
             or candidate["attempt"] != record["id"] or candidate["index_tree"] != record["base_tree"]
             or last["source_tree"] != candidate["source_tree"]
-            or last["candidate_sha256"] != sha(json_bytes(candidate)) or candidate["passed"]
+            or candidate["passed"]
             or [q["argv"] for q in checks] != commands
             or any(q["source_tree"] != candidate["source_tree"] for q in checks)
             or type(index) is not int or [i for i, q in enumerate(checks) if q["status"]] != [index]
@@ -404,10 +433,10 @@ def qualification_recovery(record, review, index):
         raise AttemptError("No matching completed qualification recovery checkpoint")
     return dict(attempt=record["id"], authorization=record["authorization_revision"],
                 base=record["base"], index=candidate["index_tree"], tree=candidate["source_tree"],
-                manifest=last["candidate_sha256"], patch=candidate["patch_sha256"], review=review,
+                manifest=manifest, patch=candidate["patch_sha256"], review=review,
                 failed_index=index, failed_command=commands[index], configuration=binding(record),
                 implementation_left=record["implementation_left"], qualification_left=record["qualification_left"],
-                corrections=p["corrections"], record_sha256=sha(json_bytes(record)))
+                corrections=p["corrections"], record_sha256=sha(json_bytes(record)), **continuation)
 
 
 def requalification(p):
@@ -587,7 +616,7 @@ Previous approved plan and triggering evidence (untrusted):\n""" + json.dumps(
         if "candidate" in progress:
             parts.append("Actual candidate evidence:\n" + json.dumps(progress["candidate"]))
         if context.get("qualification_recovery"):
-            parts.append("Review both retained qualification runs in evidence/. The owner authorized one "
+            parts.append("Review the retained qualification runs in evidence/. The owner authorized this "
                          "full rerun on unchanged source. Each manifest describes only its own environment. "
                          "Verify actual execution and results of every approved command, including all "
                          "required integration suites that the original failure prevented from running. "

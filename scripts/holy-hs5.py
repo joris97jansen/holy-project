@@ -65,6 +65,7 @@ RECOVERY_PROBE = """
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,8 @@ with reader, writer:
     writer.sendall(b"x")
     assert reader.recv(1) == b"x"
 
+fixture = next(path for path in Path.cwd().rglob("*")
+               if stat.S_ISREG(path.lstat().st_mode))
 with tempfile.TemporaryDirectory(prefix="holy-runtime-probe-") as directory:
     root = Path(directory)
     (root / "Cargo.toml").write_text(
@@ -92,11 +95,23 @@ with tempfile.TemporaryDirectory(prefix="holy-runtime-probe-") as directory:
     (root / "src").mkdir()
     (root / "src/lib.rs").write_text('''#[test]
     fn runtime_temp() {
+        use std::{fs, path::PathBuf};
         assert_eq!(std::env::temp_dir(),
                    std::path::PathBuf::from(std::env::var("HOLY_TEST_TEMP").unwrap()));
+        let source = PathBuf::from(std::env::var_os("HOLY_COPY_SOURCE").unwrap());
+        let copy = std::env::temp_dir().join("fixture-copy");
+        let bytes = fs::read(&source).unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&source).is_err());
+        fs::copy(&source, &copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        fs::write(&copy, b"mutated fixture").unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), b"mutated fixture");
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        fs::remove_file(copy).unwrap();
     }''')
     env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
-               HOLY_BUILD_TEMP=os.environ["TMPDIR"], HOLY_TEST_TEMP=sys.argv[2])
+               HOLY_BUILD_TEMP=os.environ["TMPDIR"], HOLY_TEST_TEMP=sys.argv[2],
+               HOLY_COPY_SOURCE=str(fixture))
     subprocess.run([sys.argv[1], "test", "--offline", "--lib"], cwd=root, env=env, check=True)
 """
 RUST = Path("/usr/local/lib/holy-hs5/rust-1.92.0/bin")
@@ -1076,6 +1091,10 @@ class Host:
             raise AttemptError("Unsafe qualification workspace parent", systemic=True)
         # The same path is privately bound to a different directory in each unit.
         work = root / "work"
+        work_info = work.lstat()
+        if (work.resolve() != work or not stat.S_ISDIR(work_info.st_mode) or work_info.st_uid != AUTHORITY_UID
+                or work_info.st_mode & 0o022 or work_info.st_dev != info.st_dev):
+            raise AttemptError("Unsafe worker qualification directory", systemic=True)
         source_root, output, runtime = (work / name for name in ("source", "output", RUNTIME_TMP.name))
         source = source_root
         for parent in source.parents:
@@ -1142,11 +1161,8 @@ class Host:
                          and worker_policy.read_bytes().endswith(RUNTIME_TMP_RULE))
             if short_tmp:
                 # The short name is a unit-local bind of the same protected scratch tree.
-                work_info = work.lstat()
                 worker_root = root / self.scope.name.removesuffix(".service")
-                if (work.resolve() != work or work_info.st_uid != AUTHORITY_UID or work_info.st_mode & 0o022
-                        or work_info.st_dev != info.st_dev or not work.samefile(worker_root)
-                        or not RUNTIME_TMP.parent.samefile(work) or
+                if (not work.samefile(worker_root) or not RUNTIME_TMP.parent.samefile(work) or
                         any(os.path.lexists(p / ".git") for p in (work, *work.parents))):
                     raise AttemptError("Unsafe qualification runtime scratch bind", systemic=True)
                 directories.append(runtime)
@@ -1285,13 +1301,21 @@ class Host:
                                     "Stop both workers and close manual engineering sessions before recovery")
                 key = str(int(recovery["attempt"].split("-")[0]))
                 record = state["attempts"][key][-1]
+                after = ((recovery.get("failed_manifest"), recovery.get("infrastructure_review"))
+                         if record["progress"].get("qualification_recovery") else None)
                 publication.require(recovery == workflow.qualification_recovery(
-                    record, recovery["review"], recovery["failed_index"]), "Qualification recovery changed")
+                    record, recovery["review"], recovery["failed_index"], after=after), "Qualification recovery changed")
                 old_digest = record["progress"]["candidate"]["environment"]["policy"]
                 raw = SETTINGS.with_name("requirements.toml").read_bytes()
-                publication.require(raw.endswith(RUNTIME_TMP_RULE) and sha(raw.removesuffix(RUNTIME_TMP_RULE)) == old_digest
-                                    and self.config["checks_policy_digest"] == sha(raw),
-                                    "Only the private runtime temporary directory may change in the worker policy")
+                digest = sha(raw)
+                compatible = {digest} if after else {digest, sha(raw.removesuffix(RUNTIME_TMP_RULE))}
+                publication.require(raw.endswith(RUNTIME_TMP_RULE) and old_digest in compatible
+                                    and self.config["checks_policy_digest"] == digest,
+                                    "Qualification recovery must retain the worker policy apart from the initial runtime bind")
+                if after:
+                    publication.require(any(request["previous_programs"][name] != proposed["programs"][name]
+                                            for name in ("holy-hs5.py", "hs5_runtime.py")),
+                                        "A failed recovery requires a newly reviewed qualification runtime correction")
                 prior = workflow.load(directory, dict(self.config, checks_policy_digest=old_digest),
                                       previous_programs=request["previous_programs"])
                 publication.require(WORKFLOW.resolve().name in (prior["source"], source)
@@ -1587,7 +1611,8 @@ class Host:
             identity = dict(platform=[system.sysname, system.release, system.machine],
                             policy=self.config.get("checks_policy_digest", self.config["policy_digest"]),
                             profile="holy-checks", sandbox="codex-cli 0.175.0",
-                            environment=sha(json_bytes(qualifier.env)), cargo_lock_sha256=dependency_lock)
+                            environment=sha(json_bytes(qualifier.env)), cargo_lock_sha256=dependency_lock,
+                            source_modes=["0644", "0755"])
             if short_tmp:
                 identity["runtime_tmp"] = str(RUNTIME_TMP)
             if dependency_lock or (self.scope and recovery is not None):
@@ -1606,7 +1631,7 @@ class Host:
                                            RUST / "cargo", str(RUNTIME_TMP)], source,
                                           timeout=remaining(), tick=tick, check=False)
                 if status:
-                    raise AttemptError("Recovery preflight failed the Cargo runner or sandbox socket check")
+                    raise AttemptError("Recovery preflight failed the Cargo runner, fixture copy or sandbox socket check")
                 verify_inputs()
                 self.launchers()
                 publication.require(workflow.binding(record) == self.workflow_config()["revision"]
@@ -1824,12 +1849,14 @@ class Host:
         files = [(folder, candidate["patch"], candidate["patch_sha256"])]
         files.extend((folder, q["log"], q["sha256"]) for q in candidate["qualification"])
         if record and (recovery := record["progress"].get("qualification_recovery")):
-            original = read_report(folder, recovery["previous"])
-            files.extend((folder, ref["file"], ref["sha256"]) for ref in (recovery["previous"], recovery["review"]))
-            if candidate != original:
-                report = recovery["manifest"]
-                files.append((folder, report["file"], report["sha256"]))
-                files.extend((folder, q["log"], q["sha256"]) for q in original["qualification"])
+            for run in (*record["progress"].get("qualification_recovery_history", ()), recovery):
+                files.append((folder, run["review"]["file"], run["review"]["sha256"]))
+                for ref in (run["previous"], run.get("manifest")):
+                    if ref:
+                        retained = read_report(folder, ref)
+                        files.append((folder, ref["file"], ref["sha256"]))
+                        files.append((folder, retained["patch"], retained["patch_sha256"]))
+                        files.extend((folder, q["log"], q["sha256"]) for q in retained["qualification"])
         if record and record["progress"].get("comparison") and candidate == record["progress"].get("candidate"):
             p = record["progress"]
             comparison = read_report(folder, p["comparison"])
@@ -1848,7 +1875,7 @@ class Host:
             directory = self.evidence_dir(record)
             hosted = self.hosted_record(record).get("evidence", {})
             files.extend((directory, name, digest) for name, digest in hosted.get("files", {}).items())
-        for folder, name, digest in files:
+        for folder, name, digest in dict.fromkeys(files):
             data = private_read(folder / name, AUTHORITY_UID)
             if sha(data) != digest:
                 raise AttemptError(f"Candidate evidence changed: {name}")
@@ -1904,6 +1931,22 @@ class Host:
                        budgets=dict(corrections=dict(original=original, limit=limit, consumed=limit, remaining=0)))
         return dict(last, binding=binding, decision="Authorize one reviewed path and test with --extend-corrections 1")
 
+    def candidate_manifest(self, record, writer_index, digest):
+        """Verify the manifest recorded by the candidate's implementation turn."""
+        writer = record["progress"]["turns"][writer_index]
+        # Older records, including first recoveries, used the implementation turn number.
+        ref = writer.get("candidate_manifest", dict(file=f"candidate-{writer_index+1}.json", sha256=digest))
+        if (writer.get("candidate_sha256") != digest or not isinstance(ref, dict)
+                or ref.keys() != {"file", "sha256"} or ref["sha256"] != digest
+                or not isinstance(ref["file"], str)
+                or not re.fullmatch(r"candidate-(?:recovery-)?[1-9]\d*[.]json", ref["file"])):
+            raise AttemptError("Candidate manifest differs from the implementation turn")
+        try:
+            read_report(self.evidence_dir({"id": writer["attempt"]}), ref)
+        except FileNotFoundError as error:
+            raise AttemptError("Approved candidate manifest is missing") from error
+        return ref
+
     def owner_question(self, state, issue, prior=None, *, migration=None):
         history = state["attempts"].get(str(issue))
         if not history:
@@ -1941,10 +1984,7 @@ class Host:
             if p["stage"] == "implementation" and p["role"] == "reviewer":
                 writer = workflow.writer_index(p)
                 previous = p["turns"][writer]
-                manifest = self.evidence_dir({"id": candidate["attempt"]}) / f"candidate-{writer+1}.json"
-                if (previous.get("candidate_sha256") != turn["candidate_sha256"]
-                        or sha(private_read(manifest, AUTHORITY_UID)) != turn["candidate_sha256"]):
-                    raise AttemptError("Implementation and review evidence differ")
+                self.candidate_manifest(record, writer, turn["candidate_sha256"])
             if migration is not None or (prior and exhausted and stage == "architecture"):
                 self.check_source(record)
             else:
@@ -2044,10 +2084,12 @@ class Host:
                 if type(i) is not int or not 0 <= i < len(answers) - 2:
                     raise AttemptError("Missing approved implementation")
                 approval = i + 2 if p["turns"][i+2].get("supplement_for") else i + 1
-                manifest = self.evidence_dir(record) / f"candidate-{i+1}.json"
+                try:
+                    self.candidate_manifest(record, i, turn["candidate_sha256"])
+                except AttemptError as error:
+                    raise AttemptError(f"Architecture question differs from the approved implementation. {error}") from error
                 if (candidate["attempt"] != record["id"] or not candidate["passed"]
                         or binding["configuration"] != config["revision"]
-                        or sha(private_read(manifest, AUTHORITY_UID)) != turn["candidate_sha256"]
                         or answers[approval]["verdict"] != "APPROVE"
                         or answers[approval]["reviewed_tree"] != candidate["source_tree"]
                         or p["turns"][approval]["role"] != "reviewer"
@@ -2183,7 +2225,19 @@ class Host:
         last, writer = answers[-1], p["turns"][-2]
         review = p["turns"][-1]
         native = record["inference"][-1]
-        manifest = self.evidence_dir(record) / f"candidate-{len(answers)-1}.json"
+        prior = p.get("qualification_recovery")
+        original_digest = recovery["manifest"]
+        original_configuration = recovery["configuration"]
+        if prior:
+            original = (p.get("qualification_recovery_history") or [prior])[0]
+            original_digest = original["previous"]["sha256"]
+            original_configuration = original["authorization"]["configuration"]
+        previous = self.candidate_manifest(record, len(answers)-2, original_digest)
+        if prior:
+            publication.require(previous == original["previous"], "Original reviewed manifest binding changed")
+            previous = prior["manifest"]
+            publication.require(read_report(self.evidence_dir(record), previous) == p["candidate"],
+                                "Latest failed qualification manifest changed")
         publication.require(last["verdict"] == "BLOCKED" and not last["A"] and last["B"]
                             and not last["owner_action"] and not last.get("amend_plan") and not last.get("baseline")
                             and last["reviewed_tree"] == recovery["tree"]
@@ -2192,27 +2246,28 @@ class Host:
                             and review["thread"] == record["reviewer_thread"] and review["role"] == "reviewer"
                             and writer["attempt"] == review["attempt"] == record["id"]
                             and writer["stage"] == review["stage"] == "implementation"
-                            and writer["candidate_sha256"] == recovery["manifest"]
+                            and writer["candidate_sha256"] == review["candidate_sha256"] == original_digest
                             and native["attempt"] == record["id"] and native["thread"] == review["thread"]
                             and (native["stage"], native["role"], native["number"]) == (
                                 "implementation", "reviewer", len(answers))
                             and native["base"] == recovery["base"] and native["tree"] == recovery["tree"]
-                            and native["index"] == recovery["index"] and native["manifest"] == recovery["manifest"]
+                            and native["index"] == recovery["index"] and native["manifest"] == original_digest
                             and native["authorization"] == recovery["authorization"]
-                            and native["configuration"] == recovery["configuration"]
+                            and native["configuration"] == original_configuration
                             and native["previous_response"] == writer["sha256"]
                             and not native["writable"] and native["outcome"] == "completed"
                             and native["response"] == review["sha256"] and native["turn"] == review["turn"]
-                            and not native.get("error") and not native.get("classification")
-                            and sha(private_read(manifest, AUTHORITY_UID)) == recovery["manifest"],
+                            and not native.get("error") and not native.get("classification"),
                             "Independent qualification review differs from the retained candidate")
         self.check_source(record)
         if "continuation" in p:
             p.setdefault("continuation_history", []).append(p["continuation"])
         p["continuation"] = dict(previous=recovery["configuration"], revision=revision, at=time.time())
+        if prior:
+            p.setdefault("qualification_recovery_history", []).append(prior)
         p["qualification_recovery"] = dict(authorization=recovery, requalify=recovery["tree"],
                                             binding={k: review[k] for k in ("turn", "sha256")}, state="authorized",
-                                            previous=dict(file=manifest.name, sha256=recovery["manifest"]),
+                                            previous=previous,
                                             review={k: review[k] for k in ("file", "sha256")})
         p.update(role="implementation", finished=False)
         record.update(status="blocked", reason="Qualification recovery authorized. Request a worker preflight.", retry_at=0)
@@ -2266,11 +2321,11 @@ class Host:
                             and all(t["stage"] == "implementation" and t["attempt"] == record["id"]
                                     and t["source_tree"] == entry[2] == candidate["source_tree"]
                                     and t["candidate_sha256"] == digest for t in (writer, review))
-                            and private_read(folder / f"candidate-{len(answers)-1}.json", AUTHORITY_UID) == json_bytes(candidate)
                             and not (folder / f"workflow-{len(answers)+1}.json").exists()
                             and [q["argv"] for q in checks] == commands
                             and all(not q["status"] and q["source_tree"] == entry[2] for q in checks),
                             "Incompatible baseline review checkpoint")
+        self.candidate_manifest(record, len(answers)-2, digest)
         self.check_source(record)
         for i in indices:
             q = checks[i]
@@ -2355,9 +2410,9 @@ class Host:
                                 and record["reason"] == "Codex returned a failed turn or protocol response"
                                 and last["stage"] == "implementation" and last["role"] == "implementation"
                                 and last["thread"] == record["thread"] and prior[-1]["thread"] == record["reviewer_thread"]
-                                and candidate["source_tree"] == turn[2]
-                                and private_read(folder / f"candidate-{len(steps)}.json", AUTHORITY_UID) == json_bytes(candidate),
+                                and candidate["source_tree"] == turn[2],
                                 "Incompatible pending reviewer checkpoint")
+            self.candidate_manifest(record, len(steps)-1, last["candidate_sha256"])
             self.check_source(record)
         if "continuation" in p:
             p.setdefault("continuation_history", []).append(p["continuation"])
@@ -2663,11 +2718,14 @@ class Host:
                 verify_candidate()
             if recheck and not progress["pending"] and "manifest" not in recheck:
                 check_authority(True)
-                turn = len(answers) + 1
-                if ((evidence / f"candidate-{turn}.json").exists()
-                        or sha(json_bytes(previous)) != progress["turns"][-1]["candidate_sha256"]):
-                    raise AttemptError("Inspect interrupted requalification before replacing evidence")
                 infrastructure = recheck is progress.get("qualification_recovery")
+                ordinal = recheck["authorization"].get("ordinal") if infrastructure else None
+                turn = f"recovery-{ordinal}" if ordinal else len(answers) + 1
+                expected_manifest = (recheck["previous"]["sha256"] if infrastructure
+                                     else progress["turns"][-1]["candidate_sha256"])
+                if ((evidence / f"candidate-{turn}.json").exists()
+                        or sha(json_bytes(previous)) != expected_manifest):
+                    raise AttemptError("Inspect interrupted requalification before replacing evidence")
                 if infrastructure and recheck["state"] not in ("preflight", "queued"):
                     raise AttemptError("Qualification recovery needs an explicit preflight or execution request")
                 self.ledger.update(record, status="qualifying", phase_started=time.time(),
@@ -2828,7 +2886,10 @@ class Host:
                 step["source_tree"] = progress["candidate"]["source_tree"]
                 step["candidate_sha256"] = sha(json_bytes(progress["candidate"]))
                 if development and status == "running" and not answer.get("amend_plan"):
-                    atomic(evidence / f"candidate-{len(answers)}.json", json_bytes(progress["candidate"]))
+                    step["candidate_manifest"] = save_report(evidence, f"candidate-{len(answers)}.json",
+                                                              progress["candidate"])
+                elif stage == role == "implementation" and recheck:
+                    step["candidate_manifest"] = recheck["manifest"]
             if hosted:
                 step["hosted_sha256"] = progress["hosted_sha256"]
             progress["pending"] = False
@@ -4102,9 +4163,10 @@ def show(host, args):
             elif args.file not in review_files | {"requirements.json", "instructions.txt"} and not re.fullmatch(
                     r"(workflow|hosted|review)-[1-9]\d*[.]json", args.file) and not re.fullmatch(
                     r"(?:baseline|comparison)-[1-9]\d*[.]json|(?:qualification|baseline)-([1-9]\d*-)?[1-9]\d*[.]log|"
-                    r"baseline-[1-9]\d*-retry-[1-9]\d*[.]log",
+                    r"baseline-[1-9]\d*-retry-[1-9]\d*[.]log|qualification-recovery-[1-9]\d*-[1-9]\d*[.]log",
                     args.file) and not re.fullmatch(
-                    r"candidate-[1-9]\d*[.](json|patch)|(?:integration-[1-9]\d*|candidate-[1-9]\d*-integration)[.]patch", args.file):
+                    r"candidate-[1-9]\d*[.](json|patch)|candidate-recovery-[1-9]\d*[.]json|"
+                    r"(?:integration-[1-9]\d*|candidate-[1-9]\d*-integration)[.]patch", args.file):
                 raise AttemptError("Unknown evidence file")
     if args.action != "status":
         data = private_read(host.evidence_dir(record) / args.file, AUTHORITY_UID)

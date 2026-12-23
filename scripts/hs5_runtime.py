@@ -745,7 +745,9 @@ def materialize_tree(runner, original, tree, destination, timeout):
         else:
             with path.open("xb") as stream:
                 stream.write(data)
-            path.chmod(0o555 if mode == b"100755" else 0o444)
+            # Only the coordinator owns the export. Copies made by the engineer
+            # should retain owner-write permission for use in test scratch.
+            path.chmod(0o755 if mode == b"100755" else 0o644)
     if offset != len(blobs):
         raise AttemptError("Unexpected data following qualification source blobs")
     for path, target in links:
@@ -769,16 +771,25 @@ def verify_materialized(destination, entries):
     """Verify all bytes and types, including unexpected ignored filesystem entries."""
     expected = {name: (mode, oid) for mode, oid, name in entries}
     directories = {parent for name in expected for parent in Path(name).parents}
+    owner = os.geteuid()
+    root = destination.lstat()
+    if root.st_uid != owner or not stat.S_ISDIR(root.st_mode) or stat.S_IMODE(root.st_mode) != 0o755:
+        raise AttemptError("Unsafe qualification source root", systemic=True)
     for path in destination.rglob("*"):
         entry = path.lstat()
+        permissions = stat.S_IMODE(entry.st_mode)
+        if entry.st_uid != owner:
+            raise AttemptError("Qualification source owner changed", systemic=True)
         if stat.S_ISDIR(entry.st_mode):
-            if path.relative_to(destination) not in directories:
-                raise AttemptError("Unexpected qualification source directory", systemic=True)
+            if permissions != 0o755 or path.relative_to(destination) not in directories:
+                raise AttemptError("Unsafe or unexpected qualification source directory", systemic=True)
             continue
         name = str(path.relative_to(destination))
         if stat.S_ISLNK(entry.st_mode):
             mode, data = b"120000", os.fsencode(os.readlink(path))
         elif stat.S_ISREG(entry.st_mode):
+            if permissions not in (0o644, 0o755) or entry.st_nlink != 1:
+                raise AttemptError("Unsafe qualification source file permissions or links", systemic=True)
             if entry.st_size > EVIDENCE_LIMIT:
                 raise AttemptError("Qualification source grew beyond its export limit", systemic=True)
             mode = b"100755" if entry.st_mode & stat.S_IXUSR else b"100644"
