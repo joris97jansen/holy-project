@@ -33,7 +33,7 @@ def ssh(command, data=None, *, raw=False):
 
 
 def operator(action, *args, data=None):
-    read = action in ("configuration", "revision", "status", "question")
+    read = action in ("configuration", "revision", "status", "question", "inspect")
     prefix = "sudo -n " if read else (
         'sudo -n systemd-run --pipe --wait --collect --quiet --slice="user-$(id -u holy-engineer).slice" ')
     output = ssh(prefix + "/usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "
@@ -164,8 +164,61 @@ def prepare_qualification_recovery(args):
     return active["source"], request, state["paused"]
 
 
+def prepare_plan_review_continuation(args):
+    attempt, review = args.continue_plan_review
+    if not re.fullmatch(r"[1-9]\d*-[1-9]\d*-[a-f0-9]{8}", attempt) or not re.fullmatch(r"[a-f0-9]{64}", review):
+        raise AttemptError("Supply the exact retained attempt and review digest")
+    key = attempt.split("-")[0]
+    state, active, local = operator("status"), operator("configuration"), local_config()
+    history = state["attempts"].get(key, [])
+    checkpoint = history[-1] if history else {}
+    if (checkpoint.get("id") != attempt or checkpoint["approved"] != state["approvals"].get(key)
+            or workflow.binding(checkpoint) != active["revision"]
+            or active.get("activated", {}).get(active["source"]) != active["revision"]
+            or active["files"]["target.json"] != local["files"]["target.json"]):
+        raise AttemptError("Plan review continuation requires the exact active grant and registered target")
+    workflow.plan_review_checkpoint(checkpoint, review)
+    last = checkpoint["progress"]["turns"][-1]
+    raw = ssh("sudo -n /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "
+              + shlex.join(["evidence", key, str(checkpoint["number"]), last["file"]]), raw=True)
+    answer = json.loads(raw)
+    revision = operator("revision", int(key))
+    if (workflow.sha(raw) != review or answer.get("verdict") != "BLOCKED" or answer.get("A") or not answer.get("B")
+            or answer.get("owner_action") or not revision["eligible"]
+            or revision["revision"] != checkpoint["approved"]["revision"]):
+        raise AttemptError("Retained review evidence or issue authorization changed")
+    source = workflow.sha(workflow.json_bytes(dict(files=active["files"], programs=local["programs"])))
+    if source == active["source"]:
+        raise AttemptError("Installed runtime already matches the reviewed source")
+    plan_review = dict(attempt=attempt, review=review, record_sha256=workflow.sha(workflow.json_bytes(checkpoint)))
+    request = dict(source=source, rollback=False, previous_programs=active["programs"], plan_review=plan_review)
+    install = dict(previous_source=active["source"], previous_revision=active["revision"],
+                   previous_programs=active["programs"], proposed_programs=local["programs"], **plan_review)
+    return request, install, state["paused"]
+
+
 def configuration(args):
     action = args.operation
+    if getattr(args, "continue_plan_review", None):
+        if any(value for key, value in vars(args).items()
+               if key not in ("action", "operation", "revision", "continue_plan_review")):
+            raise AttemptError("Plan review continuation must be the only configuration operation")
+        request, install, paused = prepare_plan_review_continuation(args)
+        source = request["source"]
+        stage = f'ARGS=--tags workflow -e holy_hs5_source={source} -e holy_hs5_retain_policy={install["previous_source"]}'
+        options = "ARGS=--tags review-runtime -e " + shlex.quote(json.dumps({"holy_hs5_review_continuation": install}))
+        display(dict(activation=request, install=options, stage=stage))
+        if action == "validate":
+            return
+        if args.revision != source or not paused:
+            raise AttemptError("Pause and stop both workers and supply the reviewed retained source digest")
+        confirmation = "bind " + install["attempt"]
+        if input(f"Type {confirmation} to bind the retained review to the installed runtime > ") != confirmation:
+            raise AttemptError("Plan review continuation cancelled")
+        env = dict(os.environ, INVENTORY=os.environ.get("INVENTORY", str(ADMIN / "inventory.yml")))
+        for arg in (options, stage):
+            subprocess.run(["make", "hs5", arg], cwd=ROOT, check=True, env=env)
+        return display(dict(source=source, active_revision=operator("activate", data=request)))
     if getattr(args, "after_failed_recovery", None) and not args.continue_qualification:
         raise AttemptError("Specify --continue-qualification with --after-failed-recovery")
     if getattr(args, "continue_qualification", None):
@@ -434,13 +487,15 @@ def decision(args):
 def inspect_state(action, issue):
     state = operator("status")
     latest = {n: h[-1] for n, h in state["attempts"].items() if h}
-    queue = {n: state["queue"].get(n, "awaiting eligibility check") for n in state["approvals"]}
+    queue = {n: workflow.diagnostic_text(state["queue"].get(n, "awaiting eligibility check")) for n in state["approvals"]}
     queue.update({n: r["status"] for n, r in latest.items()
                   if r["status"] != "rejected" or state["approvals"].get(n, {}).get("fresh_after") != r["id"]})
     if action == "queue":
         return display(queue)
     if action == "status":
         report = {k: state.get(k) for k in ("paused", "hold", "manual", "backoff_until", "generation", "backlog")}
+        if isinstance(report["hold"], str):
+            report["hold"] = workflow.diagnostic_text(report["hold"])
         report.update(issues=queue, workers=ssh("systemctl show holy-hs5.service holy-hs5-peer.service "
                                                 "-p Id -p ActiveState -p SubState").splitlines())
         return display(report)
@@ -452,6 +507,8 @@ def inspect_state(action, issue):
         p = r.get("progress", {})
         row = {k: r[k] for k in ("id", "status", "started", "ended", "slot", "retry_at",
                                  "command_index", "draft_pending", "notice_error") if k in r}
+        if "notice_error" in row:
+            row["notice_error"] = workflow.diagnostic_text(row["notice_error"])
         row.update(stage=p.get("stage"), corrections=p.get("corrections"), pending=p.get("pending"),
                    turns=[{k: t[k] for k in ("stage", "role", "verdict", "file", "sha256") if k in t}
                           for t in p.get("turns", [])])
@@ -503,6 +560,29 @@ def inspect_state(action, issue):
              "status": queue[str(issue)], "attempts": rows})
 
 
+def recover_plan(args):
+    pair = args.review_recovery or args.review_evidence_recheck
+    attempt, review = pair
+    if (args.resolved_turn or args.qualification_recovery or args.review_recovery and args.review_evidence_recheck
+            or not re.fullmatch(rf"{args.issue}-[1-9]\d*-[a-f0-9]{{8}}", attempt)
+            or not re.fullmatch(r"[a-f0-9]{64}", review)):
+        raise AttemptError("Specify the exact attempt and one plan evidence operation")
+    request = dict(attempt=attempt, review=review)
+    if args.review_recovery:
+        selectors = [dict(kind="prerequisite", issue=int(ref)) if ref.isdecimal()
+                     else dict(kind="prerequisite", reference=ref) for ref in args.prerequisite]
+        if args.qualification_environment:
+            selectors.append(dict(kind="qualification"))
+        request["selectors"] = workflow.evidence_selectors(selectors)
+    elif args.prerequisite or args.qualification_environment:
+        raise AttemptError("A recheck uses the previously authorized evidence selectors")
+    display(request)
+    confirmation = ("recover " if args.review_recovery else "recheck ") + attempt
+    if input(f"Type {confirmation} to queue evidence collection for this retained review > ") != confirmation:
+        raise AttemptError("Plan review recovery cancelled")
+    operator("recover-plan" if args.review_recovery else "recheck-plan-evidence", args.issue, data=request)
+
+
 def local_codex(role):
     config = local_config()
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -540,6 +620,12 @@ def main():
             sub.add_argument("--resolved-turn", metavar="UUID", help="Confirm an externally resolved read-only denial")
             sub.add_argument("--qualification-recovery", nargs=2, metavar=("ATTEMPT", "OPERATION"),
                              help="Request a worker preflight or confirm execution of a reserved qualification recovery")
+            sub.add_argument("--review-recovery", nargs=2, metavar=("ATTEMPT", "REVIEW_SHA256"),
+                             help="Resume a completed plan review with verified evidence")
+            sub.add_argument("--review-evidence-recheck", nargs=2, metavar=("ATTEMPT", "REVIEW_SHA256"),
+                             help="Recheck the same failed retained review evidence after repair")
+            sub.add_argument("--prerequisite", action="append", default=[], metavar="ISSUE_OR_REFERENCE")
+            sub.add_argument("--qualification-environment", action="store_true")
         if name == "answer":
             sub.add_argument("--requalify", metavar="TREE",
                              help="Rerun the approved checks on a blocked unchanged tree without a writer correction")
@@ -555,6 +641,8 @@ def main():
     for name in ("show", "validate", "diff", "apply", "rollback"):
         sub = config.add_parser(name)
         if name in ("validate", "apply"):
+            sub.add_argument("--continue-plan-review", nargs=2, metavar=("ATTEMPT", "REVIEW_SHA256"),
+                             help="Validate or bind a program-only continuation for an exact retained plan review")
             sub.add_argument("--continue-qualification", nargs=3, metavar=("ATTEMPT", "REVIEW_SHA256", "FAILED_INDEX"),
                              help="Review or authorize one full unchanged-tree rerun after an infrastructure repair")
             sub.add_argument("--after-failed-recovery", nargs=2, metavar=("FAILED_MANIFEST_SHA256", "INFRA_REVIEW_SHA256"),
@@ -592,20 +680,27 @@ def main():
     elif action == "codex":
         local_codex(args.role)
     elif action in ("status", "queue", "inspect", "logs"):
-        inspect_state(action, getattr(args, "issue", None))
+        if action == "inspect":
+            display(operator("inspect", args.issue))
+        else:
+            inspect_state(action, getattr(args, "issue", None))
     elif action == "health":
         display(operator("health"))
     elif action == "approve":
         approve(args.issue, args.file)
     elif action in ("question", "answer"):
         decision(args)
+    elif action == "retry" and (args.review_recovery or args.review_evidence_recheck):
+        recover_plan(args)
+    elif action == "retry" and (args.prerequisite or args.qualification_environment):
+        raise AttemptError("Evidence selectors require --review-recovery")
     elif action == "retry" and args.qualification_recovery:
         attempt, operation = args.qualification_recovery
         if (args.resolved_turn or not re.fullmatch(rf"{args.issue}-[1-9][0-9]*-[a-f0-9]{{8}}", attempt)
                 or operation not in ("preflight", "execute")):
             raise AttemptError("Specify the exact attempt and preflight or execute")
         if operation == "execute":
-            inspect_state("inspect", args.issue)
+            display(operator("inspect", args.issue))
             confirm = f"execute {attempt}"
             if input(f"Type {confirm} to execute the reviewed full rerun once > ") != confirm:
                 raise AttemptError("Cancelled")
@@ -614,7 +709,7 @@ def main():
         turn = args.resolved_turn
         if not THREAD_ID.fullmatch(turn):
             raise AttemptError("Supply the exact native turn UUID")
-        inspect_state("inspect", args.issue)
+        display(operator("inspect", args.issue))
         print("Confirm the restriction has been legitimately resolved for this unchanged read-only request.")
         if input(f"Enter 'resolved {turn}' to authorize one retry: ") != f"resolved {turn}":
             raise AttemptError("Cancelled")

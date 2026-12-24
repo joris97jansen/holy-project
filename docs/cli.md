@@ -8,7 +8,7 @@ Run `./holy --help` from the checkout using Python 3.11 or later. Run `./holy co
 | --- | --- |
 | `./holy status` | Workers, pause, hold, backlog and latest issue states |
 | `./holy queue` | Latest queue and attempt dispositions |
-| `./holy inspect 123` | Scope, identities, blocker, revision and publication evidence where available |
+| `./holy inspect 123` | Stage, blocker, sanitized findings, applicable evidence, budgets, configuration, and next action |
 | `./holy logs 123` | Selected events, turn outcomes and evidence references |
 | `./holy approve 123` | Read the issue and review the pinned grant. Type `approve 123` once to authorize it. |
 | `./holy question 123` | Verify and display a supported pending owner decision |
@@ -21,6 +21,12 @@ Run `./holy --help` from the checkout using Python 3.11 or later. Run `./holy co
 ## Exceptional decisions
 
 After fixing a qualification environment, use `./holy answer 123 --requalify "$TREE"` with the exact tree shown by `./holy question 123`. This requires a blocked independent implementation review with an owner question, B findings only among mandatory findings, and a failed check. Holy reruns the approved commands once on the same source, keeps earlier logs and requests a read-only implementation report followed by independent review. This uses the remaining time without reserving a correction. Any failed mandatory check still blocks approval.
+
+For an eligible completed planning review, use `./holy retry ISSUE --review-recovery ATTEMPT REVIEW_SHA256 --prerequisite REFERENCE --qualification-environment`. Supply only the evidence selectors relevant to the retained review. Repeat `--prerequisite` for another same-repository issue number or exact milestone issue identifier. The command displays the exact reservation before confirmation. `holy inspect` reports the result and identifies a supported recheck after a failed collection. Retained review recovery and the unchanged-candidate qualification rerun have separate eligibility checks.
+
+The inspection summary labels superseded observations and retains their protected receipt references. It offers `holy question` when the dispatcher verifies the owner decision, including eligible exhausted correction budgets. An unavailable decision status means eligibility could not be verified.
+
+After repairing qualification readiness, use the `--review-evidence-recheck` action shown by `holy inspect` for an eligible dispatcher stop. Holy preserves the prior review and failed receipt, collects fresh runner evidence once, and requires a new independent review before implementation.
 
 `./holy withdraw 123` removes the approval. `./holy cancel 123` requests cancellation of active work. Neither is a cleanup command. Keep the candidate and investigate first.
 

@@ -298,7 +298,8 @@
                         if plan_baseline:
                             log = f"baseline-{len(p['turns'])}-{indices[0]+1}.log"
                             if (p['finished'] or turn['stage'] != 'plan' or answer['verdict'] != 'APPROVE'
-                                    or p['approved_plan'] != len(p['turns'])-2 or entry[2] != record['base_tree']
+                                    or p.get('approved_plan_review', p['approved_plan'] + 1) != len(p['turns'])-1
+                                    or entry[2] != record['base_tree']
                                     or {'candidate', 'baseline', 'amendment'} & p.keys()
                                     or len(indices) != 1 or indices[0] not in p['scope']['baseline']
                                     or record['reason'] != 'Incomplete or contradictory test inventory in ' + log):
@@ -618,7 +619,96 @@
         group: root
         mode: '0644'
 
+    - name: Protect workflow state during a program-only continuation
+      tags: [never, review-runtime]
+      block:
+        - name: Verify the commissioned SSH connection for program replacement
+          ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+        - name: Require the reviewed target and dispatcher programs
+          ansible.builtin.assert:
+            that:
+              - groups['holy_server'] == ['holy-server']
+              - ansible_user == 'holy-admin'
+              - lookup('ansible.builtin.file', playbook_dir ~ '/../scripts/' ~ item, rstrip=false) | hash('sha256')
+                == holy_hs5_review_continuation.proposed_programs[item]
+          loop: [holy-hs5.py, hs5_runtime.py, workflow_v2.py, hs5_publication.py]
+
+        - name: Verify the exact retained checkpoint and installed revision
+          ansible.builtin.command:
+            argv:
+              - /usr/bin/python3
+              - -I
+              - -c
+              - |
+                import hashlib
+                import json
+                from pathlib import Path
+                import subprocess
+                import sys
+
+                request = json.load(sys.stdin)
+                dispatcher = ['/usr/bin/python3', '-I', '/usr/local/lib/holy-hs5/holy-hs5.py']
+                state = json.loads(subprocess.check_output([*dispatcher, 'status']))
+                units = [line for line in subprocess.check_output([
+                    '/usr/bin/systemctl', 'show', 'holy-hs5.service', 'holy-hs5-peer.service',
+                    '-p', 'ActiveState', '--value'], text=True).splitlines() if line]
+                settings = json.loads(Path('/etc/holy-hs5/settings.json').read_bytes())
+                definitions = Path('/etc/holy-hs5/active')
+                programs = request['previous_programs']
+                names = {'holy-hs5.py', 'hs5_runtime.py', 'workflow_v2.py', 'hs5_publication.py'}
+                if set(programs) != names or set(request['proposed_programs']) != names:
+                    raise SystemExit('Exact old and new dispatcher program digests are required')
+                for name in programs:
+                    installed = hashlib.sha256(Path(dispatcher[-1]).with_name(name).read_bytes()).hexdigest()
+                    if installed not in (programs[name], request['proposed_programs'][name]):
+                        raise SystemExit('Installed runtime differs from both reviewed program sets')
+                sys.path.insert(0, str(Path(dispatcher[-1]).parent))
+                import workflow_v2
+                prior = workflow_v2.load(definitions, settings, previous_programs=programs)
+                if (len(units) != 2 or set(units) - {'inactive', 'failed'}
+                        or not state['paused'] or state['manual'] or state['hold']
+                        or definitions.resolve().name != prior['source'] or prior['source'] != request['previous_source']
+                        or prior['revision'] != request['previous_revision']
+                        or state['configurations'].get(prior['source']) != prior['revision']
+                        or settings['target'] != request['target']):
+                    raise SystemExit('Program-only continuation requires stopped workers and the unchanged registered policy')
+                issue = request['attempt'].split('-')[0]
+                matches = False
+                terminal = ('accepted', 'rejected', 'superseded')
+                for key, grant in state['approvals'].items():
+                    history = state['attempts'].get(key, [])
+                    record = history[-1] if history and grant.get('fresh_after') != history[-1]['id'] else {}
+                    if record.get('status') in terminal:
+                        continue
+                    if key != issue or record.get('id') != request['attempt'] or record['approved'] != grant:
+                        raise SystemExit('An unrelated unfinished grant still requires its installed runtime')
+                    encoded = (json.dumps(record, sort_keys=True, ensure_ascii=True) + '\n').encode()
+                    if hashlib.sha256(encoded).hexdigest() != request['record_sha256']:
+                        raise SystemExit('Retained plan checkpoint changed since confirmation')
+                    progress = record.get('progress', {})
+                    if (workflow_v2.binding(record) != prior['revision'] or record['status'] != 'blocked'
+                            or (progress.get('stage'), progress.get('role'), progress.get('finished'), progress.get('pending'))
+                            != ('plan', 'reviewer', True, False)
+                            or not progress.get('turns') or progress['turns'][-1].get('verdict') != 'BLOCKED'
+                            or progress['turns'][-1]['sha256'] != request['review']):
+                        raise SystemExit('Plan review is not an eligible completed checkpoint')
+                    raw = subprocess.check_output([*dispatcher, 'evidence', key, str(record['number']),
+                                                   progress['turns'][-1]['file']])
+                    answer = json.loads(raw)
+                    if (hashlib.sha256(raw).hexdigest() != request['review'] or answer.get('verdict') != 'BLOCKED'
+                            or answer.get('A') or not answer.get('B') or answer.get('owner_action')):
+                        raise SystemExit('Protected plan review does not match the confirmed evidence stop')
+                    matches = True
+                if not matches or any(history[-1]['status'] in ('creating', 'running', 'qualifying', 'stopping')
+                                      or history[-1].get('draft_pending') for history in state['attempts'].values()):
+                    raise SystemExit('Resolve outstanding execution before replacing the runtime')
+            stdin: "{{ holy_hs5_review_continuation | combine({'target': holy_target}) | to_json }}"
+          check_mode: false
+          changed_when: false
+
     - name: Install root-managed programs without running them
+      tags: [review-runtime]
       ansible.builtin.copy:
         src: "../scripts/{{ item }}"
         dest: "/usr/local/lib/holy-hs5/{{ item }}"

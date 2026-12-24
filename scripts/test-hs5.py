@@ -165,7 +165,7 @@ class FakeHub:
                               "labels": [{"name": hs.LABEL}] if label else []}
         return self.items[number]
 
-    def issue(self, number):
+    def issue(self, number, *, allow_pull=False):
         self.requests.append(f"/issues/{number}")
         if self.failure:
             raise self.failure
@@ -195,6 +195,9 @@ class FakeHub:
         self.requests.append(path)
         if path in self.details:
             return self.details[path], ""
+        if path.startswith("/issues?milestone="):
+            number = int(parse_qs(path.split("?")[1])["milestone"][0])
+            return [item for item in self.items.values() if (item.get("milestone") or {}).get("number") == number], ""
         return next(pr for pr in self.pulls if pr["number"] == int(path.rsplit("/", 1)[1])), ""
 
     def verify(self):
@@ -250,6 +253,10 @@ class FixtureHost(hs.Host):
 
     def baseline(self):
         return self.base, self.tree
+
+    def probe_qualification(self, record, families, remaining, tick):
+        tick()
+        return dict(result="observed", families=families, checks=[], observed_at=time.time())
 
     def evidence_dir(self, record, create=False):
         result = hs.STATE / f"attempt-{record['id']}"
@@ -370,6 +377,10 @@ class HS5Tests(unittest.TestCase):
                     answer = {"amend_plan": False} | answer
                 if "baseline" in schema["properties"]:
                     answer = {"baseline": []} | answer
+                if "evidence_requests" in schema["properties"]:
+                    answer = {"evidence_requests": []} | answer
+                if "required_prerequisites" in schema["properties"]:
+                    answer = {"required_prerequisites": []} | answer
                 if "reviewed_tree" in schema["properties"]:
                     progress = self.current()["progress"]
                     candidate = progress["candidate"]
@@ -747,7 +758,7 @@ class HS5Tests(unittest.TestCase):
         current = host.workflow_config()
         programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
         old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
-        with patch.object(host, "workflow_config", return_value=old):
+        with patch.object(host, "workflow_config", return_value=old), patch.object(hs.workflow, "EVIDENCE_PROTOCOL", 0):
             self.delegated(self.proposal(), self.review(), self.write_candidate, self.fail_native("cyberPolicy"),
                            self.fail, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
             host.poll()
@@ -2362,7 +2373,7 @@ class HS5Tests(unittest.TestCase):
         host.answer(42, dict(binding=binding, response="Clippy restored", extend_qualification=10))
         host.poll()
         self.assertEqual(self.current()["reason"], hs.workflow.exhausted("implementation"))
-        return host.owner_question(host.state(), 42)
+        return self.assert_inspect_owner_question()
 
     def test_exhausted_review_continues_after_prior_activation(self):
         self.previous_implementation_limit()
@@ -2526,7 +2537,7 @@ class HS5Tests(unittest.TestCase):
         self.delegated(self.proposal(), self.review(),
                        *([self.write_candidate, self.review(), self.architecture(), revise]*7))
         host.poll()
-        info = host.owner_question(host.state(), 42)
+        info = self.assert_inspect_owner_question()
         self.assertEqual(info["binding"]["role"], "reviewer")
         self.assertEqual(info["next_prompt"], "test both sides")
         request = dict(binding=info["binding"], response="retain coverage", extend_corrections=1)
@@ -2995,6 +3006,702 @@ class HS5Tests(unittest.TestCase):
         with self.assertRaisesRegex(rt.AttemptError, "differs from"):
             hs.workflow.verify_draft(record, self.host.answers(record["progress"]))
 
+    def evidence_dependency(self, state="closed", *, number=41, reference="Foundation1", commit=None):
+        milestone = {"number": 7, "title": "Foundation", "html_url": f"https://github.com/{TEST_REPO}/milestone/7"}
+        issue = self.host.github.items[self.number]
+        issue["milestone"] = milestone
+        dependency = self.host.github.add(number, label=False)
+        dependency.update(title=f"{reference} — Foundation contract", state=state, milestone=milestone)
+        if state == "closed":
+            dependency["state_reason"] = "completed"
+            self.host.github.timeline[number] = [dict(event="cross-referenced", source={"issue": {"pull_request": {
+                "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/{number+100}"}}})]
+            head = commit or self.host.base
+            self.host.github.pulls.append(dict(number=number+100, merged=True, state="closed", head={"sha": head},
+                                               merge_commit_sha=head, body=f"Closes #{number}",
+                                               base={"ref": "master", "repo": {"full_name": TEST_REPO}}))
+        return issue
+
+    def inspect_issue(self):
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            hs.show(self.host, SimpleNamespace(action="inspect", issue=self.number))
+        return json.loads(out.getvalue())
+
+    def assert_inspect_owner_question(self):
+        question = self.host.owner_question(self.host.state(), self.number)
+        row = self.inspect_issue()["attempts"][-1]
+        self.assertTrue(row["owner_decision_required"])
+        self.assertEqual(row["owner_decision_status"], "available")
+        self.assertEqual(row["next_action"], f"Run holy question {self.number}")
+        return question
+
+    def test_retained_dependency_failure_cannot_be_hidden_by_proactive_qualification(self):
+        host = self.host
+        self.delegated(self.proposal(prerequisites=[41]), self.review("BLOCKED", B=["Resolve the prerequisite"]),
+                       self.review(), self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        self.evidence_dependency()
+        self.evidence_dependency(number=40)
+        with patch.object(hs.workflow, "EVIDENCE_PROTOCOL", 0):
+            host.poll()
+        before = self.current()
+        request = dict(attempt=before["id"], review=before["progress"]["turns"][-1]["sha256"])
+        host.recover_plan_review(self.number, request | {
+            "selectors": [{"kind": "prerequisite", "reference": "Foundation1"}]})
+        host.poll()
+        self.assertEqual(self.current()["status"], "blocked", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 4)
+        self.assertIn("--review-evidence-recheck", self.inspect_issue()["attempts"][-1]["next_action"])
+        host.github.items[40]["title"] = "Unrelated contract"
+        host.recover_plan_review(self.number, request, recheck=True)
+        host.poll()
+        self.assertEqual(self.current()["status"], "publishing", self.current().get("reason"))
+
+    def test_combined_retained_recheck_uses_the_required_job_in_either_order(self):
+        host = self.host
+        self.delegated(self.proposal(prerequisites=[41]), self.review("BLOCKED", B=["Resolve prerequisite and readiness"]),
+                       self.review())
+        self.evidence_dependency()
+        self.evidence_dependency(number=40)
+        host.poll()  # A proactive qualification receipt already exists on this checkpoint.
+        original = self.current()
+        request = dict(attempt=original["id"], review=original["progress"]["turns"][-1]["sha256"])
+        host.recover_plan_review(self.number, request | {"selectors": [
+            {"kind": "prerequisite", "reference": "Foundation1"}, {"kind": "qualification"}]})
+        host.poll()
+        self.assertEqual(self.current()["status"], "blocked", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual([job["origin"] for job in self.current()["progress"]["evidence_jobs"]], ["proactive", "legacy"])
+        with self.assertRaisesRegex(rt.AttemptError, "remains unresolved"):
+            # Admission must still reject the unsupported plan before preparing a writer.
+            with (patch.object(hs.workflow, "approval_pair", return_value=(2, 3)),
+                  patch.object(hs.workflow, "verify_decisions")):
+                checkpoint = self.current()
+                checkpoint["status"] = "plan-approved"
+                checkpoint["progress"]["scope"] = self.proposal(prerequisites=[41])["scope"]
+                host.start_planned(checkpoint, host.evidence_dir(checkpoint))
+        with host.ledger.transaction(write=True) as state:
+            jobs = state["attempts"][str(self.number)][-1]["progress"]["evidence_jobs"]
+            jobs.reverse()
+        self.assertIn("--review-evidence-recheck", self.inspect_issue()["attempts"][-1]["next_action"])
+        host.github.items[40]["title"] = "Unrelated contract"
+        host.recover_plan_review(self.number, request, recheck=True)
+        with patch.object(host, "start_planned"):
+            host.poll()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 5)
+
+    def test_retained_open_prerequisite_parks_the_independently_approved_plan(self):
+        host = self.host
+        self.delegated(self.proposal(prerequisites=[41]), self.review("BLOCKED", B=["Verify the prerequisite"]), self.review())
+        self.evidence_dependency("open")
+        with patch.object(hs.workflow, "EVIDENCE_PROTOCOL", 0):
+            host.poll()
+        original = self.current()
+        host.recover_plan_review(self.number, dict(attempt=original["id"], review=original["progress"]["turns"][-1]["sha256"],
+                                                  selectors=[{"kind": "prerequisite", "reference": "Foundation1"}]))
+        host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        self.assertIn("Waiting for prerequisite issues [41]", record["reason"])
+        self.assertFalse(Path(record["workspace"]).exists())
+        self.assertEqual(self.inspect_issue()["attempts"][-1]["recovery"], "waiting-prerequisite")
+
+    def prerequisite_replan(self, *, retained, omit):
+        host = self.host
+        selector = {"kind": "prerequisite", "reference": "Foundation1"}
+        revised = self.proposal(prerequisites=[41])
+        correction = self.review("REVISE", B=["Declare the required foundation."])
+        if retained:
+            initial = [self.review("BLOCKED", B=["Verify the required foundation."]), correction]
+        else:
+            initial = [self.review("REQUEST_EVIDENCE", evidence_requests=[selector]),
+                       dict(correction, required_prerequisites=[41])]
+        self.delegated(self.proposal(), *initial, revised, self.review(),
+                       self.proposal() if omit else revised, self.review(),
+                       self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        self.evidence_dependency("open")
+        if retained:
+            with patch.object(hs.workflow, "EVIDENCE_PROTOCOL", 0):
+                host.poll()
+            old = self.current()
+            host.recover_plan_review(self.number, dict(attempt=old["id"], review=old["progress"]["turns"][-1]["sha256"],
+                                                      selectors=[selector]))
+        host.poll()
+        parked = self.current()
+        self.assertIn("Waiting for prerequisite issues [41]", parked["reason"])
+        self.assertFalse(Path(parked["workspace"]).exists())
+        host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "Merge foundation")
+        self.evidence_dependency(commit=host.base)
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"][str(self.number)][-1]["dependency_poll_at"] = 0
+        host.poll()
+        replanned = self.current()
+        writer_prompt, reviewer_prompt = [call.implement.call_args.args[0] for call in self.calls[-2:]]
+        host.github.items[41]["state"] = "open"
+        host.poll()
+        record = self.current()
+        self.assertEqual(record["id"], parked["id"])
+        self.assertEqual(record["base"], host.base)
+        self.assertEqual(record["progress"]["corrections"]["plan"], parked["progress"]["corrections"]["plan"] + 1)
+        if omit:
+            self.assertEqual(record["status"], "blocked", record.get("reason"))
+            self.assertIn("Missing required prerequisites in plan: [41]", record["reason"])
+            self.assertNotIn("approved_plan", record["progress"])
+            self.assertIn('"required_prerequisites": [41]', writer_prompt)
+            self.assertIn('"integration_commit":', reviewer_prompt)
+            self.assertFalse(Path(record["workspace"]).exists())
+        else:
+            self.assertEqual(replanned["status"], "plan-approved", replanned.get("reason"))
+            self.assertIn("Waiting for prerequisite issues [41]", record["reason"])
+            self.assertFalse(Path(record["workspace"]).exists())
+            host.github.items[41]["state"] = "closed"
+            with host.ledger.transaction(write=True) as state:
+                state["attempts"][str(self.number)][-1]["dependency_poll_at"] = 0
+            host.poll()
+            self.assertEqual(self.current()["status"], "publishing", self.current().get("reason"))
+            self.assertEqual(self.current()["progress"]["scope"]["prerequisites"], [41])
+
+    def test_established_written_prerequisite_cannot_be_omitted_during_replan(self):
+        self.prerequisite_replan(retained=False, omit=True)
+
+    def test_retained_written_prerequisite_cannot_be_omitted_during_replan(self):
+        self.prerequisite_replan(retained=True, omit=True)
+
+    def test_replanned_written_prerequisite_is_revalidated_at_admission(self):
+        self.prerequisite_replan(retained=False, omit=False)
+
+    def test_replanned_retained_prerequisite_is_revalidated_at_admission(self):
+        self.prerequisite_replan(retained=True, omit=False)
+
+    def proactive_qualification_stop(self, *following):
+        self.delegated(self.proposal(), self.review(), *following)
+        unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(),
+                           checks=[{"check": "tool", "status": "failed"}])
+        with patch.object(self.host, "probe_qualification", return_value=unavailable):
+            self.host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], "Planned qualification capability is unavailable")
+        self.assertEqual(blocked["progress"]["turns"][-1]["verdict"], "APPROVE")
+        self.assertNotIn("approved_plan", blocked["progress"])
+        return blocked
+
+    def test_dispatcher_blocked_proactive_qualification_rechecks_before_fresh_review(self):
+        host = self.host
+        blocked = self.proactive_qualification_stop(self.review(), self.write_candidate, self.review(), self.architecture(),
+                                                    self.review(hs.workflow.FINAL))
+        progress = blocked["progress"]
+        review = progress["turns"][-1]
+        receipt = progress["evidence_jobs"][0]["receipt"]
+        directory = host.evidence_dir(blocked)
+        saved = {ref["file"]: (directory / ref["file"]).read_bytes() for ref in (receipt, review)}
+        row = self.inspect_issue()["attempts"][-1]
+        self.assertEqual(row["recovery"], "evidence-recheck")
+        self.assertIn(review["sha256"], row["next_action"])
+        request = dict(attempt=blocked["id"], review=review["sha256"])
+        with self.assertRaises(rt.AttemptError):
+            host.recover_plan_review(self.number, request | {"review": "0"*64}, recheck=True)
+        path = directory / receipt["file"]
+        path.write_bytes(saved[receipt["file"]] + b" ")
+        with self.assertRaisesRegex(rt.AttemptError, "Protected qualification report changed"):
+            host.recover_plan_review(self.number, request, recheck=True)
+        path.write_bytes(saved[receipt["file"]])
+        host.recover_plan_review(self.number, request, recheck=True)
+        with patch.object(host, "app", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            host.poll()
+        self.assertEqual(len(self.calls), 4)
+        host.recover()
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"][str(self.number)][-1]["retry_at"] = 0
+        with patch.object(host, "probe_qualification", side_effect=AssertionError("Repeated probe")):
+            host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "publishing", record.get("reason"))
+        self.assertEqual(record["reviewer_thread"], blocked["reviewer_thread"])
+        self.assertEqual(record["progress"]["corrections"]["plan"], progress["corrections"]["plan"])
+        self.assertEqual(record["progress"]["turns"][3], review)
+        self.assertEqual(record["progress"]["approved_plan_review"], 4)
+        self.assertEqual(saved, {name: (directory / name).read_bytes() for name in saved})
+        hs.workflow.verify_draft(record, host.record_answers(record))
+
+    def test_dispatcher_blocked_proactive_qualification_recheck_fails_closed_once(self):
+        host = self.host
+        blocked = self.proactive_qualification_stop()
+        request = dict(attempt=blocked["id"], review=blocked["progress"]["turns"][-1]["sha256"])
+        with self.assertRaises(rt.AttemptError):
+            host.recover_plan_review(self.number, request | {"selectors": [{"kind": "qualification"}]})
+        self.assertIsNone(host.evidence_recheck(dict(blocked, reason="Unrelated dispatcher failure"), request["review"]))
+        host.recover_plan_review(self.number, request, recheck=True)
+        unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(), checks=[])
+        with patch.object(host, "probe_qualification", return_value=unavailable):
+            host.poll()
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertFalse(Path(blocked["workspace"]).exists())
+        self.assertEqual(len(self.calls), 4)
+        self.assertIsNone(self.inspect_issue()["attempts"][-1]["next_action"])
+        with self.assertRaises(rt.AttemptError):
+            host.recover_plan_review(self.number, request, recheck=True)
+
+    def test_repaired_proactive_qualification_still_requires_independent_approval(self):
+        host = self.host
+        blocked = self.proactive_qualification_stop(self.review("BLOCKED", A=["The plan omits a required test."]))
+        host.recover_plan_review(self.number, dict(attempt=blocked["id"], review=blocked["progress"]["turns"][-1]["sha256"]),
+                                 recheck=True)
+        host.poll()
+        record = self.current()
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(record["status"], "blocked")
+        self.assertEqual(record["progress"]["turns"][-1]["verdict"], "BLOCKED")
+        self.assertNotIn("approved_plan", record["progress"])
+        self.assertFalse(Path(record["workspace"]).exists())
+
+    def test_retained_qualification_recovery_supersedes_failed_proactive_observation(self):
+        host = self.host
+        self.delegated(self.proposal(), self.review("BLOCKED", B=["Verify the qualification runner"]), self.review())
+        unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(), checks=[])
+        with patch.object(host, "probe_qualification", return_value=unavailable):
+            host.poll()
+        before = self.current()
+        host.recover_plan_review(self.number, dict(attempt=before["id"], review=before["progress"]["turns"][-1]["sha256"],
+                                                  selectors=[{"kind": "qualification"}]))
+        with patch.object(host, "start_planned"):
+            host.poll()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        evidence = self.inspect_issue()["attempts"][-1]["evidence"]
+        self.assertEqual([row["results"][0]["applicability"] for row in evidence], ["superseded", "current"])
+
+    def test_request_after_failed_proactive_probe_has_a_bounded_recheck(self):
+        host = self.host
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "qualification"}])
+        self.delegated(self.proposal(), request, self.review())
+        unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(), checks=[])
+        with patch.object(host, "probe_qualification", return_value=unavailable):
+            host.poll()
+        blocked = self.current()
+        self.assertEqual(len(self.calls), 4)
+        self.assertIn("--review-evidence-recheck", self.inspect_issue()["attempts"][-1]["next_action"] or "")
+        host.recover_plan_review(self.number, dict(attempt=blocked["id"], review=blocked["progress"]["turns"][-1]["sha256"]),
+                                 recheck=True)
+        with patch.object(host, "start_planned"):
+            host.poll()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+
+    def test_qualification_supersession_requires_a_compatible_fresh_observation(self):
+        now = 4000
+        binding = dict(subject="current plan", runner="current runner", families=["cargo test"], after_ordinal=4, turn="review")
+
+        def receipt(digest, context, result, observed_at):
+            job = dict(origin="request", binding=context, receipt={"sha256": digest})
+            evidence = dict(selector={"kind": "qualification"}, evidence=dict(result=result, observed_at=observed_at))
+            return job, dict(results=[evidence])
+
+        failed = receipt("first", binding, "unavailable", now - 20)
+        for context, observed_at in (
+            (binding | {"subject": "another plan"}, now - 10),
+            (binding | {"runner": "another runner"}, now - 10),
+            (binding | {"families": ["cargo fmt"]}, now - 10),
+            (binding, now - 1900),
+        ):
+            success = receipt("second", context, "observed", observed_at)
+            self.assertEqual(self.host.failed_evidence_jobs([success, failed], {"review"}, at=now), [failed])
+        success = receipt("second", binding, "observed", now - 10)
+        self.assertEqual(self.host.failed_evidence_jobs([success, failed], {"review"}, at=now), [])
+
+    def test_reopened_prerequisite_supersedes_an_integrated_receipt(self):
+        host = self.host
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "prerequisite", "reference": "Foundation1"}])
+        self.delegated(self.proposal(prerequisites=[41]), request, self.review())
+        self.evidence_dependency()
+        discover = host.discover_prerequisite
+
+        def reopen(*args):
+            result = discover(*args)
+            host.github.items[41]["state"] = "open"
+            return result
+
+        with patch.object(host, "discover_prerequisite", side_effect=reopen):
+            host.poll()
+        record = self.current()
+        self.assertIn("Waiting for prerequisite", record.get("reason", ""))
+        prompt = self.calls[-1].implement.call_args.args[0]
+        self.assertIn('"state": "open"', prompt)
+        self.assertNotIn('"result": "integrated"', prompt)
+        evidence = self.inspect_issue()["attempts"][-1]["evidence"]
+        written = next(row["results"][0] for row in evidence if row["origin"] == "request")
+        self.assertEqual(written["applicability"], "superseded")
+
+    def test_inspect_withholds_credentials_private_keys_and_infrastructure(self):
+        snippets = ["AWS_SECRET_ACCESS_KEY=syntheticAwsValue", "GITHUB_TOKEN=syntheticGitHubValue",
+                    "worker-07.ops.example.net", "-----BEGIN OPENSSH PRIVATE KEY-----\nsyntheticKeyBody\n-----END OPENSSH PRIVATE KEY-----"]
+        review = self.review("BLOCKED", B=["Verify the offline runner.", *snippets], assessment="\n".join(snippets))
+        reference = {"kind": "prerequisite", "reference": snippets[2]}
+        self.delegated(self.proposal(), self.review("REQUEST_EVIDENCE", evidence_requests=[reference]), review)
+        unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(),
+                           checks=[{"check": "qualification environment setup", "status": "failed",
+                                    "reason": "\n".join(snippets)}])
+        with patch.object(self.host, "probe_qualification", return_value=unavailable):
+            self.host.poll()
+        with self.host.ledger.transaction(write=True) as state:
+            state["queue"][str(self.number)] = "Runner failed at " + snippets[2]
+        report = self.inspect_issue()
+        data = json.dumps(report)
+        for value in ("syntheticAwsValue", "syntheticGitHubValue", "worker-07.ops.example.net", "syntheticKeyBody"):
+            self.assertNotIn(value, data)
+        self.assertIn("Verify the offline runner.", data)
+        self.assertIn("workflow-5.json", data)
+        self.assertIn('"written_reference": true', data)
+        self.assertIn("dispatcher-evidence-1-1.json", data)
+
+    def test_inspect_matches_question_at_exhausted_plan(self):
+        revise = self.review("REVISE", B=["Document the fallback."])
+        self.delegated(*([self.proposal(), revise] * 6))
+        self.host.poll()
+        question = self.assert_inspect_owner_question()
+        self.assertEqual(question["binding"]["budgets"]["corrections"]["remaining"], 0)
+        record = self.current()
+        artifact = self.host.evidence_dir(record) / question["binding"]["file"]
+        artifact.write_bytes(artifact.read_bytes() + b" ")
+        with self.assertRaisesRegex(rt.AttemptError, "evidence changed"):
+            self.host.owner_question(self.host.state(), self.number)
+        row = self.inspect_issue()["attempts"][-1]
+        self.assertEqual(row["owner_decision_status"], "unavailable")
+        self.assertIsNone(row["next_action"])
+
+    def test_retained_plan_review_recovers_incident_without_replaying_intake(self):
+        host = self.host
+        host.config.update(implementation_seconds=90, qualification_seconds=75)
+        # Model the completed old runtime response, followed by new independent turns on the same thread.
+        initial = dict(artifact="intake", owner_action="")
+        plan = self.proposal(commands=[["cargo", "test", "--offline"]]) | {"artifact": "Foundation1 is a prerequisite."}
+        blocked = self.review("BLOCKED", B=["Resolve the written prerequisite", "Verify qualification readiness"])
+        revise = self.review("REVISE", B=["Declare the verified prerequisite"], required_prerequisites=[41])
+        replies = [initial, self.review("REVISE", A=["Clarify intake"]),
+                   initial, self.review("REVISE", A=["Confirm intake coverage"]), initial, self.review(),
+                   plan, self.review("REVISE", A=["Correct scope"]), plan, blocked, revise,
+                   self.proposal(prerequisites=[41], commands=plan["scope"]["commands"]), self.review(),
+                   self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL)]
+        self.planning(*replies)
+        self.evidence_dependency()
+        definitions = hs.WORKFLOW
+        current = host.workflow_config()
+        programs = current["programs"] | {"holy-hs5.py": "a"*64}
+        prior = hs.workflow.load(definitions, host.config, previous_programs=programs)
+        with patch.object(hs.workflow, "EVIDENCE_PROTOCOL", 0), patch.object(host, "workflow_config", return_value=prior):
+            self.authorize(self.issue_grant())
+            host.poll()
+        before = self.current()
+        p = before["progress"]
+        self.assertEqual((before["status"], p["turns"][-1]["file"], p["corrections"]),
+                         ("blocked", "workflow-10.json", {"intake": 2, "plan": 1}))
+        folder = host.evidence_dir(before)
+        saved = {path: path.read_bytes() for path in folder.glob("workflow-*.json")}
+        review = p["turns"][-1]["sha256"]
+        revisions = self.root / "revisions"
+        shutil.copytree(definitions, revisions / prior["source"])
+        shutil.copytree(definitions, revisions / current["source"])
+        active = self.root / "active"
+        active.symlink_to(revisions / prior["source"])
+        self.enterContext(patch.multiple(hs, WORKFLOW=active, REVISIONS=revisions))
+        with host.ledger.transaction(write=True) as state:
+            state.update(paused=True, configurations={prior["source"]: prior["revision"]})
+        activation = dict(source=current["source"], rollback=False, previous_programs=programs, plan_review=dict(
+            attempt=before["id"], review=review, record_sha256=rt.sha(rt.json_bytes(before))))
+        with patch.object(host, "workers_stopped", return_value=True):
+            with self.assertRaisesRegex(rt.AttemptError, "changed after validation"):
+                host.activate(activation | {"plan_review": activation["plan_review"] | {"record_sha256": "0"*64}})
+            self.assertEqual(host.activate(activation), current["revision"])
+        bound = self.current()
+        self.assertEqual(bound["status"], "blocked")
+        self.assertEqual(hs.workflow.binding(bound), current["revision"])
+        self.assertEqual(bound["implementation_left"], before["implementation_left"])
+        hs.update_controls(host, SimpleNamespace(action="resume"))
+        recovery = dict(attempt=before["id"], review=review, selectors=[
+            {"kind": "prerequisite", "reference": "Foundation1"}, {"kind": "qualification"}])
+        with self.assertRaisesRegex(rt.AttemptError, "native checkpoint"):
+            host.recover_plan_review(self.number, recovery | {"review": "0"*64})
+        path = folder / "workflow-10.json"
+        path.write_bytes(saved[path] + b" ")
+        with self.assertRaisesRegex(rt.AttemptError, "evidence changed"):
+            host.recover_plan_review(self.number, recovery)
+        path.write_bytes(saved[path])
+        issue = host.github.items[self.number]
+        with (patch.dict(issue, {"body": "Requirements changed since the retained review"}),
+              self.assertRaisesRegex(rt.AttemptError, "requirements changed")):
+            host.recover_plan_review(self.number, recovery)
+        with host.ledger.transaction(write=True) as state:
+            grant = state["approvals"].pop(str(self.number))
+        with self.assertRaisesRegex(rt.AttemptError, "authorization withdrawn"):
+            host.recover_plan_review(self.number, recovery)
+        with host.ledger.transaction(write=True) as state:
+            state["approvals"][str(self.number)] = grant
+        with patch.object(host, "start_planned"):
+            host.recover_plan_review(self.number, recovery)
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "plan-approved", after.get("reason"))
+        for key in ("id", "base", "base_tree", "approved", "authorization_revision", "thread", "reviewer_thread",
+                    "qualification_left"):
+            self.assertEqual(before[key], after[key])
+        for key in ("turns", "inference"):
+            old, new = (before[key], after[key]) if key == "inference" else (p[key], after["progress"][key])
+            self.assertEqual(new[:len(old)], old)
+        self.assertLess(after["implementation_left"], before["implementation_left"])
+        self.assertEqual(after["progress"]["corrections"], {"intake": 2, "plan": 2})
+        self.assertEqual(after["progress"]["approved_intake"], p["approved_intake"])
+        self.assertEqual(after["progress"]["scope"]["prerequisites"], [41])
+        self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+        for call, key in zip(self.calls[10:], ("reviewer_thread", "thread", "reviewer_thread")):
+            self.assertEqual(call.open.call_args.args[0], before[key])
+        self.assertIn('"integration_commit":', self.calls[10].implement.call_args.args[0])
+        host.poll()
+        published = self.current()
+        self.assertEqual(published["status"], "publishing", published.get("reason"))
+        self.assertEqual(published["id"], before["id"])
+        self.assertTrue(published["progress"]["candidate"]["passed"])
+        hs.workflow.verify_draft(published, host.record_answers(published))
+        self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+
+    def test_retained_probe_failure_requires_explicit_bounded_recheck(self):
+        host = self.host
+        self.delegated(self.proposal(), self.review("BLOCKED", B=["Verify readiness"]), self.review())
+        host.poll()  # An older applicable success cannot hide the newer required probe failure.
+        record = self.current()
+        review = record["progress"]["turns"][-1]["sha256"]
+        request = dict(attempt=record["id"], review=review)
+        selectors = [{"kind": "qualification"}]
+        host.recover_plan_review(self.number, request | {"selectors": selectors})
+        unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(),
+                           checks=[{"check": "tool", "status": "failed"}])
+        with patch.object(host, "probe_qualification", return_value=unavailable):
+            host.poll()
+        blocked = self.current()
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(blocked["progress"]["corrections"]["plan"], 0)
+        previous = blocked["progress"]["evidence_jobs"][-1]["receipt"]
+        with self.assertRaises(rt.AttemptError):
+            host.recover_plan_review(self.number, request | {"selectors": selectors})
+        with patch.object(host, "start_planned"):
+            host.recover_plan_review(self.number, request, recheck=True)
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "plan-approved", after.get("reason"))
+        self.assertEqual(after["progress"]["evidence_jobs"][-1]["previous_receipts"], [previous])
+        self.assertEqual(after["progress"]["corrections"]["plan"], 0)
+        with self.assertRaises(rt.AttemptError):
+            host.recover_plan_review(self.number, request, recheck=True)
+
+    def test_structured_evidence_approval_rejects_reordered_and_stale_inputs(self):
+        host = self.host
+        selector = {"kind": "prerequisite", "reference": "Foundation1"}
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[selector])
+        self.delegated(self.proposal(prerequisites=[41]), request, self.review())
+        self.evidence_dependency()
+        with patch.object(host, "start_planned"):
+            host.poll()
+        record = self.current()
+        p = record["progress"]
+        answers = host.answers(p, inference=record["inference"])
+        hs.workflow.verify_decisions(record, answers)
+        self.assertEqual(p["corrections"]["plan"], 0)
+        _, review = hs.workflow.approval_pair(p, "plan")
+        for mutate in (
+            lambda broken: broken["turns"][review].pop("evidence_input"),
+            lambda broken: broken["turns"][review]["evidence_input"].update(receipts=[]),
+            lambda broken: broken["turns"][review]["evidence_input"]["receipts"].reverse(),
+            lambda broken: broken["turns"][review]["evidence_input"].update(at=0),
+            lambda broken: broken["turns"][review-1].update(verdict="BLOCKED"),
+            lambda broken: broken["turns"][review].update(subject="a"*64),
+        ):
+            broken = deepcopy(p)
+            mutate(broken)
+            with self.assertRaises(rt.AttemptError):
+                checked = host.answers(broken, inference=record["inference"])
+                hs.workflow.verify_decisions(record | {"progress": broken}, checked)
+
+    def test_evidence_runner_contention_defers_without_workspace_or_inference(self):
+        host = self.host
+        self.delegated(self.proposal(commands=[["cargo", "fmt", "--", "--check"]]), self.review())
+        peer = copy(self)
+        peer.host, peer.number = copy(host), self.number + 1
+        peer.planning(dict(artifact="unrelated intake", owner_action=""), peer.review(),
+                      dict(artifact="unrelated plan", owner_action=""), peer.review())
+        # Use separate app reply streams while competing for the same worker's next eligible issue.
+        primary_app, peer_app = host.app, peer.host.app
+        with hs.qualification_lock(lambda: None), patch.object(
+            host, "app", side_effect=lambda *a, **k: (primary_app if self.current()["status"] == "running"
+                                                     else peer_app)(*a, **k)
+        ), patch.object(host, "probe_qualification", wraps=host.probe_qualification) as probe:
+            host.poll()
+            self.assertEqual(self.current()["status"], "answered")
+            self.assertIn("runner busy", self.current()["reason"])
+            self.assertEqual(len(self.calls), 3)
+            self.assertEqual(peer.current()["status"], "plan-approved")
+            self.assertFalse((hs.QUALIFICATION / "work" / "source").exists())
+            probe.assert_not_called()
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"][str(self.number)][-1]["retry_at"] = 0
+        with patch.object(host, "start_planned"):
+            host.poll()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 4)
+
+    def test_written_prerequisite_discovery_requires_a_positive_integration(self):
+        hub = self.host.github
+        hub.add(self.number)
+        base = self.host.base
+        other = self.host.git(self.host.canonical, "commit-tree", self.host.tree, "-m", "Unrelated integration")
+        issue = self.evidence_dependency(commit=other)
+        selector = dict(kind="prerequisite", reference="Foundation1")
+
+        def verify():
+            return self.host.discover_prerequisite(issue, base, selector, lambda: None)
+
+        self.assertEqual(verify()["result"], "outside-base")
+        hub.pulls[0].update(merge_commit_sha=base, head={"sha": base}, body="Example\n```text\nCloses #41\n```")
+        self.assertEqual(verify()["result"], "no-linked-merge")
+        hub.pulls[0]["body"] = "Example\n\n    Closes #41"
+        self.assertEqual(verify()["result"], "no-linked-merge")
+        hub.pulls[0]["body"] = "Closes #41"
+        self.assertEqual(verify()["pr"], 141)
+        hub.items[41]["state"] = "open"
+        self.assertEqual(verify()["result"], "open")
+        self.evidence_dependency("open", number=40)
+        self.assertEqual(verify()["result"], "ambiguous-reference")
+        hub.items[40]["pull_request"] = {}
+        self.assertEqual(verify()["issue"], 41)
+        invalid = self.host.discover_prerequisite(issue, base, {"kind": "prerequisite", "issue": 40}, lambda: None)
+        self.assertEqual(invalid["result"], "not-an-issue")
+
+    def test_duplicate_evidence_request_stops_without_another_turn(self):
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "qualification"}])
+        self.delegated(self.proposal(), request)
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        self.assertIn("already supplied", record["reason"])
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(record["progress"]["evidence_jobs"]), 1)
+        self.assertEqual(record["progress"]["corrections"]["plan"], 0)
+        for request in ([{"kind": "shell", "argv": ["uname"]}], [{"kind": "prerequisite", "issue": True}],
+                        [{"kind": "prerequisite", "path": "../private", "reference": "Foundation1"}]):
+            with self.assertRaisesRegex(rt.AttemptError, "Unsupported evidence selector"):
+                hs.workflow.evidence_selectors(request)
+
+    def test_evidence_receipt_survives_interruption_before_ledger_commit(self):
+        host = self.host
+        self.delegated(self.proposal(), self.review())
+        save = hs.save_report
+
+        def interrupted(folder, name, report):
+            save(folder, name, report)
+            if name.startswith("dispatcher-evidence-"):
+                raise KeyboardInterrupt
+
+        with patch.object(hs, "save_report", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            host.poll()
+        before = self.current()
+        self.assertEqual(len(self.calls), 3)
+        folder = host.evidence_dir(before)
+        [path] = list(folder.glob("dispatcher-evidence-*.json"))
+        raw = path.read_bytes()
+        host.recover()
+        self.assertEqual(self.current()["status"], "answered")
+        with host.ledger.transaction(write=True) as state:
+            current = state["attempts"][str(self.number)][-1]
+            current["retry_at"] = 0
+            current["progress"]["evidence_jobs"][0]["attempts"] = 2
+        with (patch.object(host, "probe_qualification", side_effect=AssertionError("Repeated probe")),
+              patch.object(host, "start_planned")):
+            host.poll()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        self.assertEqual(self.current()["id"], before["id"])
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_committed_evidence_is_delivered_after_interruption_before_submission(self):
+        host = self.host
+        self.delegated(self.proposal(), self.review())
+        app = host.app
+
+        def interrupted(*args, **kwargs):
+            if len(self.calls) == 3:
+                raise KeyboardInterrupt
+            return app(*args, **kwargs)
+
+        with patch.object(host, "app", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            host.poll()
+        before = self.current()
+        self.assertTrue(before["progress"]["evidence_delivery"])
+        self.assertFalse(before["progress"]["pending"])
+        receipt = before["progress"]["evidence_jobs"][0]["receipt"]
+        host.recover()
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"][str(self.number)][-1]["retry_at"] = 0
+        with (patch.object(host, "probe_qualification", side_effect=AssertionError("Repeated probe")),
+              patch.object(host, "start_planned")):
+            host.poll()
+        after = self.current()
+        self.assertEqual(after["id"], before["id"])
+        self.assertEqual(after["status"], "plan-approved", after.get("reason"))
+        self.assertEqual(after["inference"][-1]["evidence_input"]["receipts"], [receipt["sha256"]])
+        self.assertNotIn("evidence_delivery", after["progress"])
+
+    def test_qualification_readiness_probes_fixed_tools_and_reports_missing_component(self):
+        host = self.host
+        runner, verify = Mock(), Mock()
+        runner.env = {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": "fixture"}
+        source = self.root / "pinned"
+        working = {"source_tree": host.tree}
+
+        def run(argv, cwd, **options):
+            self.assertEqual(cwd, source)
+            self.assertEqual(argv[0], "sandbox")
+            args = [str(part) for part in argv[1:]]
+            if args[1:] == ["--version"]:
+                return 0, f"{Path(args[0]).name} 1.92.0 fixture".encode()
+            if args[1:3] == ["fmt", "--version"]:
+                return 1, b"private tool output"
+            if args[1:3] == ["clippy", "--version"]:
+                return 0, b"clippy 0.1.92"
+            if len(args) > 1 and args[1] == "metadata":
+                self.assertIn("--locked", args)
+                self.assertIn("--offline", args)
+                self.assertEqual(args[-1], str(source / "Cargo.toml"))
+            return 0, b""
+
+        runner.run.side_effect = run
+        from contextlib import nullcontext
+        with (patch.object(host, "qualification_workspace", return_value=nullcontext((source, runner, verify, "fixture"))) as ws,
+              patch.object(host, "qualification_sandbox", return_value=["sandbox"]),
+              patch.object(host, "check_clippy_environment") as clippy):
+            report = hs.Host.probe_qualification(host, {"base_tree": host.tree}, ["cargo clippy", "cargo fmt"],
+                                                 lambda: 10, lambda: None)
+        ws.assert_called_once()
+        self.assertEqual(ws.call_args.args[1], working)
+        self.assertTrue(ws.call_args.kwargs["pinned"])
+        clippy.assert_called_once()
+        self.assertEqual(report["result"], "unavailable")
+        self.assertIn({"check": "rustfmt", "status": "failed"}, report["checks"])
+        self.assertNotIn("private tool output", json.dumps(report))
+
+    def test_inspect_exposes_blocking_findings_and_sanitizes_review(self):
+        assessment = "Runner observation absent. Authorization: Bearer custom-token\n```\nsecret log\n```"
+        self.delegated(self.proposal(), self.review("BLOCKED", B=["Verify the offline runner at /private/probe"],
+                                                   assessment=assessment))
+        self.host.poll()
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            hs.show(self.host, SimpleNamespace(action="inspect", issue=self.number))
+        record = json.loads(out.getvalue())["attempts"][-1]
+        self.assertEqual(record["status"], "blocked")
+        self.assertEqual(record["review"]["verdict"], "BLOCKED")
+        self.assertFalse(record["owner_decision_required"])
+        self.assertIn("Verify the offline runner", record["review"]["material_uncertainties"][0])
+        self.assertIn("--review-recovery", record["next_action"])
+        self.assertNotIn("custom-token", out.getvalue())
+        self.assertNotIn("secret log", out.getvalue())
+        self.assertNotIn("/private/probe", out.getvalue())
+        self.assertGreater(record["corrections_remaining"]["plan"], 0)
+
     def test_baseline_before_writer_reused_on_correction_and_bound_to_review(self):
         host = self.host
         host.config.update(implementation_seconds=120, qualification_seconds=90)
@@ -3208,8 +3915,10 @@ class HS5Tests(unittest.TestCase):
             self.assertEqual(comparison["request"]["review"], entry[1])
             return self.review()
 
-        with patch.object(host, "workflow_config", return_value=old), patch.object(
-                peer.host, "workflow_config", return_value=old), patch.object(host, "qualify_changes", historical):
+        with (patch.object(host, "workflow_config", return_value=old),
+              patch.object(peer.host, "workflow_config", return_value=old),
+              patch.object(host, "qualify_changes", historical),
+              patch.object(hs.workflow, "EVIDENCE_PROTOCOL", 0)):
             self.delegated(self.proposal(commands=commands), self.review(), self.write_candidate,
                            self.review("BLOCKED", B=["need base executions"]), inspect,
                            self.architecture(), self.review(hs.workflow.FINAL))
@@ -3337,7 +4046,7 @@ class HS5Tests(unittest.TestCase):
         self.planning(*([intake, revise] * 7))
         self.authorize(self.issue_grant())
         self.host.poll()
-        binding = self.host.owner_question(self.host.state(), self.number)["binding"]
+        binding = self.assert_inspect_owner_question()["binding"]
         self.host.answer(self.number, dict(binding=binding, response="Clarify requirement", extend_corrections=1))
         self.host.poll()
         blocked = self.current()
@@ -3544,6 +4253,8 @@ class HS5Tests(unittest.TestCase):
 
         for case, waiting in parked:
             case.host.base, case.host.tree = self.host.base, self.host.tree
+            with case.host.ledger.transaction(write=True) as state:
+                state["attempts"][str(case.number)][-1]["dependency_poll_at"] = 0
             case.host.poll()
             revised = case.current()
             for key in ("id", "approved", "thread", "reviewer_thread", "slot"):
@@ -3576,8 +4287,10 @@ class HS5Tests(unittest.TestCase):
         host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "merged")
         hub.timeline[1] = [{"source": {"issue": {"pull_request": {
             "url": f"https://api.github.com/repos/{TEST_REPO}/pulls/10"}}}}]
-        hub.pulls.append(dict(number=10, state="closed", merged=True, merge_commit_sha=host.base,
+        hub.pulls.append(dict(number=10, state="closed", merged=True, merge_commit_sha=host.base, body="Closes #1",
                               base=dict(ref="master", repo=dict(full_name=TEST_REPO)), head=dict(sha=host.base)))
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"][str(self.number)][-1]["dependency_poll_at"] = 0
         host.poll()
         self.assertIn(host.base, self.calls[4].implement.call_args.args[0])
         self.assertIn('"pr": 10', self.calls[4].implement.call_args.args[0])
@@ -4702,7 +5415,7 @@ class HS5Tests(unittest.TestCase):
         host.poll()
         before = self.current()
         self.assertEqual(before["reason"], hs.workflow.exhausted("plan"))
-        binding = host.owner_question(host.state(), 42)["binding"]
+        binding = self.assert_inspect_owner_question()["binding"]
         decision = dict(binding=binding, response="fixture only", extend_corrections=1,
                         amend_path=path, amend_command=cmd)
         for change in (dict(amend_path="other"), dict(amend_command=["cargo", "build"]),

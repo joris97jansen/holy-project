@@ -21,6 +21,159 @@ ARCHITECTURE = (*PACKET, "borrowser-architecture-review-v2")
 SPECIALISTS = ("architecture_scout", "spec_conformance", "regression_reviewer")
 ROLES = ("implementation", "reviewer")
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+EVIDENCE_ROUNDS = 2
+EVIDENCE_SELECTORS = 4
+EVIDENCE_PROTOCOL = 1
+
+
+def diagnostic_text(value):
+    if not isinstance(value, str):
+        return ""
+    # Free text can contain infrastructure identifiers, shell output, or credentials.
+    # Keep short prose and remove entire sensitive blocks before flattening whitespace.
+    if len(value) > 32768:
+        return "[detail withheld]"
+    value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
+    value = "".join(c for c in value if c.isprintable() or c in "\n\r\t")
+    value = re.sub(r"-----BEGIN [^\n-]*PRIVATE KEY-----.*?(?:-----END [^\n-]*PRIVATE KEY-----|\Z)",
+                   "[detail withheld]", value, flags=re.I | re.S)
+    value = re.sub(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)", "[detail withheld]", value, flags=re.S)
+    value = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"(?i)\b[\w-]*(?:authorization|token|password|passwd|secret|api[_-]?key|private[_-]?key|"
+                   r"access[_-]?key|credential)[\w-]*[\x22\x27]?[ \t]*[:=]\s*[^\n]*",
+                   "[detail withheld]", value)
+    value = re.sub(r"(?m)^[ \t]*(?:export\s+)?[A-Z_][A-Z_0-9]*\s*=[^\n]*", "[detail withheld]", value)
+    value = re.sub(r"(?i)\b(?:host(?:name)?|server)\s*[:=]\s*[\w.-]+|\b[\w.%+-]+@[\w.-]+",
+                   "[detail withheld]", value)
+    value = re.sub(r"\b(?:https?://|ssh://)\S+|(?<!\w)(?:~?/(?![ /])|[a-zA-Z]:\\)[^\s`]+|"
+                   r"\b(?:gh[pousr]_|github_pat_|sk-)[\w-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b|"
+                   r"(?<![\w.-])(?:[a-zA-Z0-9-]+\.)+[a-zA-Z][a-zA-Z0-9-]+\b",
+                   "[detail withheld]", value)
+    return " ".join(value.split())[:1200]
+
+
+def evidence_selectors(items):
+    if not isinstance(items, list) or not 1 <= len(items) <= EVIDENCE_SELECTORS:
+        raise AttemptError("Specify one to four evidence selectors")
+    for item in items:
+        if not isinstance(item, dict):
+            raise AttemptError("Invalid evidence selector")
+        kind = item.get("kind")
+        if kind == "qualification" and item.keys() == {"kind"}:
+            continue
+        if kind == "prerequisite":
+            if (item.keys() == {"kind", "issue"} and type(item["issue"]) is int
+                    and 0 < item["issue"] < 2**31):
+                continue
+            if ({"kind", "reference"} <= item.keys() <= {"kind", "reference", "milestone", "path"}
+                    and isinstance(item["reference"], str)
+                    and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}", item["reference"])
+                    and ("milestone" not in item or type(item["milestone"]) is int and 0 < item["milestone"] < 2**31)
+                    and ("path" not in item or isinstance(item["path"], str)
+                         and re.fullmatch(r"[a-zA-Z0-9_./-]{1,200}", item["path"])
+                         and all(part not in ("", ".", "..", ".git") for part in item["path"].split("/")))):
+                continue
+        raise AttemptError("Unsupported evidence selector")
+    canonical = [dict(item, reference=item["reference"].lower()) if "reference" in item else item for item in items]
+    normalized = {json_bytes(item): item for item in canonical}
+    if len(normalized) != len(items):
+        raise AttemptError("Duplicate evidence selector")
+    return [normalized[key] for key in sorted(normalized)]
+
+
+def qualification_reassessment(job, turn):
+    recovery = job.get("reassessment", {})
+    binding = job["binding"]
+    previous = job.get("previous_receipts", [])
+    return (job["origin"] == "proactive" and turn.get("verdict") == "APPROVE"
+            and job["selectors"] == [{"kind": "qualification"}]
+            and binding["stage"] == turn["stage"] == "plan" and binding["role"] == turn["role"] == "reviewer"
+            and binding["attempt"] == turn["attempt"] and binding["subject"] == turn.get("subject")
+            and (recovery.get("turn"), recovery.get("review")) == (turn["turn"], turn["sha256"])
+            and len(previous) == 1 and recovery.get("receipt") == previous[0]["sha256"]
+            and recovery["receipt"] in turn.get("evidence_input", {}).get("receipts", []))
+
+
+def planning_subject(p, end=None, stage=None):
+    """Find the preceding writer artifact through a verified chain of review requests."""
+    turns = p["turns"]
+    stage = stage or p["stage"]
+    index = (len(turns) if end is None else end) - 1
+    links = []
+    while index >= 0 and turns[index]["role"] == "reviewer" and turns[index]["stage"] == stage:
+        turn = turns[index]
+        jobs = [job for job in p.get("evidence_jobs", ()) if job["binding"].get("turn") == turn["turn"]
+                or qualification_reassessment(job, turn)]
+        if len(jobs) != 1:
+            raise AttemptError("Intervening review does not authorize supplemental evidence")
+        job = jobs[0]
+        if not qualification_reassessment(job, turn) and (
+                job["binding"]["response"] != turn["sha256"]
+                or job["binding"]["stage"] != stage or job["binding"]["role"] != "reviewer"
+                or not (turn.get("verdict") == "REQUEST_EVIDENCE" and job["origin"] == "request"
+                        or turn.get("verdict") == "BLOCKED" and job["origin"] == "legacy")):
+            raise AttemptError("Intervening review does not authorize supplemental evidence")
+        links.append(job)
+        index -= 1
+    if (index < 0 or turns[index]["stage"] != stage or turns[index]["role"] != "implementation"
+            or turns[index].get("evidence_request")):
+        raise AttemptError("Missing original planning artifact")
+    artifact = turns[index]
+    for job in links:
+        if (job["binding"]["subject"] != artifact["sha256"] or job["binding"]["attempt"] != artifact["attempt"]
+                or job["state"] != "ready" or "receipt" not in job):
+            raise AttemptError("Supplemental evidence does not match the reviewed artifact")
+    return index, [job["receipt"]["sha256"] for job in p.get("evidence_jobs", ()) if job in links]
+
+
+def approval_pair(p, stage):
+    index = p.get(f"approved_{stage}")
+    review = p.get(f"approved_{stage}_review", index + 1 if type(index) is int else None)
+    if type(index) is not int or type(review) is not int or not 0 <= index < review < len(p["turns"]):
+        raise AttemptError(f"Missing independent {stage} approval")
+    if review != index + 1 or "subject" in p["turns"][review]:
+        subject, evidence = planning_subject(p, review, stage)
+        decision = p["turns"][review]
+        supplied = decision.get("evidence_input", {})
+        if (subject != index or decision.get("subject") != p["turns"][index]["sha256"]
+                or any(step["thread"] != decision["thread"] for step in p["turns"][index+1:review])
+                or decision.get("supplemental_evidence") != evidence or supplied.get("subject") != decision["subject"]
+                or supplied.get("supplemental") != evidence or supplied.get("version") != EVIDENCE_PROTOCOL
+                or [digest for digest in supplied.get("receipts", []) if digest in evidence] != evidence):
+            raise AttemptError(f"Invalid supplemental {stage} approval")
+    return index, review
+
+
+def plan_review_checkpoint(record, review):
+    p = record.get("progress", {})
+    turns = p.get("turns", [])
+    entries = record.get("inference", [])
+    grant = record["approved"]
+    if (record["status"] != "blocked" or grant.get("workflow") != AUTONOMOUS or not grant.get("scope_from_plan")
+            or record.get("authorization_revision") != sha(json_bytes(grant))
+            or (p.get("stage"), p.get("role"), p.get("finished"), p.get("pending")) != ("plan", "reviewer", True, False)
+            or any(key in p for key in ("candidate", "amendment", "approved_plan", "pending_evidence"))
+            or any(job["origin"] == "legacy" for job in p.get("evidence_jobs", []))
+            or any(key in record for key in ("publication", "draft_pending", "retry_requested", "cancel"))
+            or not p.get("context") or len(turns) < 4 or not entries
+            or min(record["implementation_left"], record["qualification_left"]) <= 0):
+        raise AttemptError("Attempt is not an eligible retained plan review")
+    last, native = turns[-1], entries[-1]
+    subject = writer_index(p)
+    if (last.get("verdict") != "BLOCKED" or last["sha256"] != review
+            or not record["thread"] or not record["reviewer_thread"] or record["thread"] == record["reviewer_thread"]
+            or (last["stage"], last["role"], last["attempt"], last["thread"])
+                != ("plan", "reviewer", record["id"], record["reviewer_thread"])
+            or (turns[subject]["stage"], turns[subject]["role"], turns[subject]["attempt"], turns[subject]["thread"])
+                != ("plan", "implementation", record["id"], record["thread"])
+            or any(native.get(key) != last[key] for key in ("turn", "thread", "role", "stage", "attempt"))
+            or native.get("response") != review or native.get("outcome") != "completed" or native.get("writable") is not False
+            or native.get("tree") != record["base_tree"] or native.get("base") != record["base"]
+            or native.get("context") != p["context"] or native.get("authorization") != record["authorization_revision"]):
+        raise AttemptError("Retained plan review does not match the protected native checkpoint")
+    if sum(job["binding"]["stage"] == "plan" and job["origin"] != "proactive" for job in p.get("evidence_jobs", [])) >= EVIDENCE_ROUNDS:
+        raise AttemptError("Retained plan review has exhausted its evidence rounds")
+    return subject
 
 
 def branch_slug(title):
@@ -293,16 +446,15 @@ def verify_plan(record, approval, answers):
 
 def verify_approval(record, answers, stage):
     progress = record["progress"]
-    i = progress.get(f"approved_{stage}")
-    if type(i) is not int or not 0 <= i < len(progress["turns"]) - 1:
-        raise AttemptError(f"Missing independent {stage} approval")
-    artifact, review = progress["turns"][i:i+2]
-    verdict = answers[i+1]
+    i, j = approval_pair(progress, stage)
+    artifact, review = progress["turns"][i], progress["turns"][j]
+    verdict = answers[j]
     if (artifact["stage"] != stage or review["stage"] != stage
             or artifact["role"] != "implementation" or artifact["thread"] != record["thread"]
             or review["role"] != "reviewer" or review["thread"] != record["reviewer_thread"]
             or review["verdict"] != "APPROVE" or verdict["verdict"] != "APPROVE"
             or verdict["A"] or verdict["B"] or verdict["owner_action"] or answers[i]["owner_action"]
+            or answers[i].get("evidence_requests") or verdict.get("evidence_requests")
             or not answers[i]["artifact"].strip() or not verdict["next_prompt"].strip()):
         raise AttemptError(f"Missing independent {stage} approval")
 
@@ -310,11 +462,11 @@ def verify_approval(record, answers, stage):
 def verify_decisions(record, answers, plan_sha256=None):
     progress = record["progress"]
     turns = progress["turns"]
-    intake, plan = progress.get("approved_intake"), progress.get("approved_plan")
-    if (type(intake) is not int or type(plan) is not int or intake < 0 or intake + 1 >= plan
-            or plan + 1 >= len(turns) or not record["thread"] or not record["reviewer_thread"]
+    _, intake_review = approval_pair(progress, "intake")
+    plan, plan_review = approval_pair(progress, "plan")
+    if (intake_review >= plan or not record["thread"] or not record["reviewer_thread"]
             or record["thread"] == record["reviewer_thread"]
-            or (plan_sha256 is not None and (plan != len(turns) - 2 or turns[plan]["sha256"] != plan_sha256))
+            or (plan_sha256 is not None and (plan_review != len(turns) - 1 or turns[plan]["sha256"] != plan_sha256))
             or not progress.get("context")):
         raise AttemptError("Missing or mismatched approved plan digest")
     for stage in ("intake", "plan"):
@@ -377,6 +529,12 @@ def supplement(p):
 
 
 def writer_index(p):
+    if p["stage"] in ("intake", "plan") and "subject" in p["turns"][-1]:
+        index, evidence = planning_subject(p, len(p["turns"]) - 1)
+        last = p["turns"][-1]
+        if last["subject"] != p["turns"][index]["sha256"] or last.get("supplemental_evidence") != evidence:
+            raise AttemptError("Planning verdict does not cover the supplied evidence")
+        return index
     return len(p["turns"]) - (3 if p["turns"][-1].get("supplement_for") else 2)
 
 
@@ -681,30 +839,55 @@ Previous approved plan and triggering evidence (untrusted):\n""" + json.dumps(
     intake = intake.replace("<GITHUB ISSUE URL>", context["url"]).replace(
         "<GITHUB MILESTONE URL>", (context["milestone"] or {}).get("html_url") or "No milestone")
     if role == "reviewer":
+        subject = answers[context.get("review_subject_index", len(answers) - 1)]
         if stage == "intake":
             task = review.replace("<PASTE INITIAL INTAKE PROMPT>", intake).replace(
-                "<PASTE INTAKE>", answers[-1]["artifact"])
+                "<PASTE INTAKE>", subject["artifact"])
         else:
-            plan = json.dumps(answers[-1], ensure_ascii=False) if delegated else answers[-1]["artifact"]
+            plan = json.dumps(subject, ensure_ascii=False) if delegated else subject["artifact"]
             task = plan_review.replace("<PASTE COMPLETE PLAN>", plan)
     else:
         task = intake if stage == "intake" else "PLAN mode. Use the approved intake."
         if progress.get("replan"):
             task += "\n" + progress["replan"]
-        if answers:
-            task += "\nIndependent review and next prompt:\n" + json.dumps(answers[-1], ensure_ascii=False)
+        feedback = next((answer for answer in reversed(answers) if not answer.get("evidence_requests")), None)
+        if feedback:
+            task += "\nIndependent review and next prompt:\n" + json.dumps(feedback, ensure_ascii=False)
     if stage == "plan":
         approved = progress["approved_intake"]
         task += "\nApproved intake:\n" + answers[approved]["artifact"]
+    if context.get("evidence_protocol"):
+        task += ("\nRequest dispatcher facts with evidence_requests. Each selector is "
+                 '{"kind":"prerequisite","issue":123}, {"kind":"prerequisite","reference":"ID"} '
+                 '(optionally include a milestone number or pinned repository path), or {"kind":"qualification"}. '
+                 "A reviewer requesting evidence uses REQUEST_EVIDENCE and leaves owner_action empty. "
+                 "Use an empty evidence_requests list for a completed artifact or verdict. "
+                 "Reassess supplied evidence and previous findings. Use REVISE for in-scope corrections. "
+                 "A discovered issue is a possible prerequisite until independently established. "
+                 "In plan review list confirmed missing written prerequisites in required_prerequisites. "
+                 "An open dependency can be declared in an approved plan and waits before implementation. "
+                 "Qualification capability observations apply to the qualification runner only.")
     return "\n\n".join([config["policy"]["instructions"], scope, config["engineering"],
                         config[role]["instructions"], f"Stage: {stage}. Role: {role}.",
                         json.dumps(context, ensure_ascii=False), task])
 
 
-def schema(role, stage=None, *, delegated=False, can_amend=False):
+def schema(role, stage=None, *, delegated=False, can_amend=False, evidence=False):
     string = {"type": "string"}
     indices = {"type": "array", "items": {"type": "integer"}}
     fields = {"owner_action": string}
+    if evidence:
+        selector = {"type": "object", "additionalProperties": False}
+        options = [dict(selector, properties=properties, required=list(properties)) for properties in (
+            {"kind": {"type": "string", "enum": ["qualification"]}},
+            {"kind": {"type": "string", "enum": ["prerequisite"]}, "issue": {"type": "integer"}},
+            *({"kind": {"type": "string", "enum": ["prerequisite"]}, "reference": string, **extra}
+              for extra in ({}, {"milestone": {"type": "integer"}}, {"path": string},
+                            {"milestone": {"type": "integer"}, "path": string})),
+        )]
+        fields["evidence_requests"] = {"type": "array", "items": {"anyOf": options}}
+        if role == "reviewer" and stage == "plan":
+            fields["required_prerequisites"] = indices
     if can_amend:
         fields["amend_plan"] = {"type": "boolean"}
     if role == "implementation":
@@ -724,6 +907,8 @@ def schema(role, stage=None, *, delegated=False, can_amend=False):
             if delegated and stage == "implementation":
                 fields["baseline"] = indices
             choices = [FINAL if stage == "architecture" else "APPROVE", "REVISE", "BLOCKED"]
+            if evidence:
+                choices.append("REQUEST_EVIDENCE")
             if stage == "premerge":
                 fields["hosted_sha256"] = string
                 choices = ["MERGE-READY", "NOT READY", "PENDING", "BLOCKED"]
@@ -737,12 +922,14 @@ def schema(role, stage=None, *, delegated=False, can_amend=False):
             "additionalProperties": False}
 
 
-def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_clarify=False, evidence_only=False):
+def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_clarify=False, evidence_only=False,
+            evidence=False):
     """Apply one completed turn. Only the reviewer can advance a stage."""
     stage, role = progress["stage"], progress["role"]
-    fields = schema(role, stage, delegated=delegated, can_amend=can_amend)["properties"]
+    fields = schema(role, stage, delegated=delegated, can_amend=can_amend, evidence=evidence)["properties"]
     if not isinstance(answer, dict) or answer.keys() != fields.keys():
         raise AttemptError(f"Malformed {stage} {role} output. Inspect the saved response.")
+    request = answer.get("evidence_requests")
     for key, field in fields.items():
         value = answer[key]
         if key == "scope":
@@ -752,13 +939,23 @@ def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_c
         elif key == "baseline":
             check_indices(value, progress["scope"]["commands"])
             valid = True
+        elif key == "evidence_requests":
+            valid = isinstance(value, list) and (not value or bool(evidence_selectors(value)))
+        elif key == "required_prerequisites":
+            valid = (isinstance(value, list) and len(value) <= 24
+                     and all(type(n) is int and 0 < n < 2**31 for n in value) and len(set(value)) == len(value))
         elif field["type"] == "array":
             valid = isinstance(value, list) and all(isinstance(s, str) and s.strip() for s in value)
         else:
             valid = isinstance(value, str) and (key == "owner_action" or value.strip() or
-                                                 (key == "artifact" and answer["owner_action"].strip()))
+                                                 (key == "artifact" and (answer["owner_action"].strip() or request)))
         if not valid or ("enum" in field and value not in field["enum"]):
             raise AttemptError(f"Invalid {stage} {role} field {key}. Inspect the saved response.")
+    if evidence and (request or answer.get("verdict") == "REQUEST_EVIDENCE"):
+        if (not request or answer["owner_action"].strip() or answer.get("required_prerequisites")
+                or role == "reviewer" and answer.get("verdict") != "REQUEST_EVIDENCE"):
+            raise AttemptError("Evidence requests cannot carry a verdict or owner decision")
+        return "evidence", None
     if evidence_only and (answer["owner_action"].strip() or answer.get("baseline") or
                           answer.get("amend_plan") or answer.get("verdict") in ("REVISE", "NEEDS FIXES")):
         return "blocked", f'Qualification recovery needs further disposition. See {progress["turns"][-1]["file"]}.'
@@ -813,6 +1010,11 @@ def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_c
         return "blocked", "Mandatory qualification failed. Cannot approve this candidate."
     # A supplemental review still approves the original implementation artifact.
     progress[f"approved_{stage}"] = writer_index(progress)
+    if stage in ("intake", "plan"):
+        if progress["turns"][-1].get("supplemental_evidence"):
+            progress[f"approved_{stage}_review"] = len(progress["turns"]) - 1
+        else:
+            progress.pop(f"approved_{stage}_review", None)
     if stage in ("intake", "implementation"):
         progress.update(stage="plan" if stage == "intake" else "architecture", role="implementation")
         return "running", None
