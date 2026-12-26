@@ -70,6 +70,22 @@
           - holy_hs5_memory_high | default('2304M') | regex_replace('M$', '') | int
             <= holy_hs5_memory_max | default('2816M') | regex_replace('M$', '') | int
 
+    - name: Validate optional workload memory profile keys
+      ansible.builtin.assert:
+        that:
+          - holy_hs5_workload_memory_mib | default({}) is mapping
+          - >-
+            (holy_hs5_workload_memory_mib | default({})).keys()
+            | difference(['agent', 'qualification', 'git']) | length == 0
+
+    - name: Validate optional workload memory profile values
+      ansible.builtin.assert:
+        that:
+          - item.value is integer
+          - item.value >= 640
+          - item.value <= 1048576
+      loop: "{{ holy_hs5_workload_memory_mib | default({}) | dict2items }}"
+
     - name: Verify the IPv4 SSH connection
       ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
 
@@ -579,13 +595,15 @@
       when: holy_hs5_retain_policy is not defined
       no_log: true
       ansible.builtin.copy:
-        content: "{{ holy_hs5_settings | to_nice_json }}
+        content: "{{ holy_hs5_settings | combine(holy_hs5_resource_settings) | to_nice_json }}
 "
         dest: /etc/holy-hs5/settings.json
         owner: root
         group: root
         mode: '0600'
       vars:
+        holy_hs5_resource_settings: >-
+          {{ {'workload_memory_mib': holy_hs5_workload_memory_mib} if holy_hs5_workload_memory_mib is defined else {} }}
         holy_hs5_settings:
           target: "{{ holy_target }}"
           implementation_seconds: "{{ holy_hs5_implementation_seconds | default(36000) | int }}"

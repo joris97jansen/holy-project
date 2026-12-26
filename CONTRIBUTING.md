@@ -16,6 +16,8 @@ python -B scripts/test-hs5.py -v
 
 The dispatcher suite uses disposable Git fixtures, synthetic approvals and simulated external responses. It needs no GitHub credentials or Codex account. For backup changes also run `python3 -B scripts/test-backup-capture.py -v` on Linux with Git, rsync 3 and Restic. It performs a local restore using test data. Report native-only checks separately.
 
+Run `python3 -B scripts/test-hs10-linux.py -v` for deterministic policy and multiprocess admission checks. To include native cgroup v2 validation, pass `--native-root PATH` for an existing isolated, delegated Linux cgroup subtree with the memory controller enabled for its children. The native test creates private nested cgroups and induces memory exhaustion only in a disposable child. Use the supported Ubuntu systemd environment when qualifying service integration and report container kernel results separately. The tests need no network, production service, or external credentials.
+
 Use `./holy config validate` with a private copy of [the target example](inventory/target.example.json) beside your inventory. This is offline validation. Never run provisioning, deployment or workload commands as a substitute for tests.
 
 ## Before opening a PR

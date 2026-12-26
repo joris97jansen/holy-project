@@ -14,6 +14,16 @@ Holy serves **one public GitHub repository per installation**. Use a separate de
 
 The CLI uses `INVENTORY` or `~/.config/holy-server/inventory.yml`. Make requires an exported `INVENTORY`. Both read `target.json` beside that file. SSH always uses `~/.config/holy-server/ssh_config`. Keep real deployment data and credentials out of the checkout, including encrypted copies.
 
+### Host resource policy
+
+`holy_hs5_available_mib` defaults to 3072 and remains the minimum host `MemAvailable` for starting an intensive operation. Separately, the service and its ancestors must have hard headroom for the operation. The shared slice and each service default to a 2304 MiB throttling target and a 2816 MiB hard limit. Linux `memory.high` is an operating target and pressure signal. `memory.max` is the hard constraint.
+
+An unprofiled intensive operation runs without another intensive claim in the shared budget. Its estimate uses the smallest applicable soft target and hard headroom, with a 640 MiB minimum for source handling and process overhead. An operator can supply measured peak growth in the optional `holy_hs5_workload_memory_mib` map for `agent`, `qualification`, and `git`. Use whole MiB and include workspace preparation and source checks in the measurement. Profiles allow overlap if combined claims fit. They remain subject to the host floor, hard limits, and qualification serialization. A workload that is structurally too large remains visibly deferred until the workload or the reviewed settings change.
+
+Bounded publication reserves 640 MiB in addition to the 64 MiB coordination allowance. The estimate budgets two concurrently active subprocesses at the 256 MiB per-process Linux address-space ceiling and two 64 MiB buffers for coordinator-side evidence handling. Bounded Git list output is limited to 2 MiB. Blob size is checked against 4 MiB before reading into the coordinator, allowing for base64 expansion and JSON serialization. GitHub responses are capped at 8 MiB each. Responses over 2 MiB or with more than 65,536 JSON structural separators require a bounded claim before decoding. An operation above the bounded Git envelope needs a separate intensive claim.
+
+The limits enforced on output, individual processes and object sizes are independent of the reservation estimate. The local Ubuntu ARM64 cgroup fixture exercises reconstruction, diff enumeration, blob inspection and encoding, simulated upload and responses, hosted discussion, protected receipt verification, and oversized-blob escalation. Its cgroup peak includes the Python coordinator and Git subprocesses. Target repository shapes, transport behavior, and the production systemd service require separate qualification before treating 640 MiB as an empirically validated aggregate envelope.
+
 ## Identify your target
 
 Use the GitHub API or repository settings to obtain these values. The IDs are integers. Verify them before granting publication authority.

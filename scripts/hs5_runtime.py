@@ -29,6 +29,15 @@ def codex_specialist_args(enabled):
 
 LINE_LIMIT = 4 * 1024 * 1024
 EVIDENCE_LIMIT = 64 * 1024 * 1024
+MIB = 1024 * 1024
+METADATA_BYTES = 8 * MIB
+BOUNDED_LIST = 2 * MIB
+BOUNDED_BLOB = 4 * MIB
+BOUNDED_PROCESS = 256 * MIB
+# A snapshot process, one Git child and the coordinator's bounded buffers.
+BOUNDED_PUBLICATION = 2 * BOUNDED_PROCESS + 2 * EVIDENCE_LIMIT
+COORDINATION_MEMORY = 8 * METADATA_BYTES
+WORKLOAD_CLASSES = {"agent", "qualification", "git"}
 REFERENCE_DOMAINS = ("www.w3.org", "drafts.csswg.org", "whatwg.org", "rfc-editor.org",
                      "datatracker.ietf.org", "tc39.es", "ecma-international.org",
                      "doc.rust-lang.org", "docs.rs", "unicode.org")
@@ -55,6 +64,136 @@ class AttemptError(Exception):
         self.native_terminal = False
         self.classification = None
         self.native_error = None
+
+
+class BoundedLimit(AttemptError):
+    """The operation can be retried under the intensive Git policy."""
+
+
+class ResourceWait(Exception):
+    """A scheduling outcome independent of execution and GitHub retries."""
+
+    def __init__(self, operation, category, code, reason, observation=None, *, scope="worker"):
+        super().__init__(reason)
+        self.details = dict(operation=operation, category=category, code=code, reason=reason,
+                            automatic=code != "configuration", observation=observation or {}, scope=scope)
+
+
+def workload_profiles(value):
+    if (not isinstance(value, dict) or value.keys() - WORKLOAD_CLASSES
+            or any(type(mib) is not int or not BOUNDED_PUBLICATION // MIB <= mib <= 1_048_576
+                   for mib in value.values())):
+        raise ValueError("workload_memory_mib requires agent, qualification or git values in whole MiB (640–1048576)")
+    return value
+
+
+def memory_snapshot(scope=None, root=Path("/sys/fs/cgroup")):
+    sampled = time.monotonic()
+    def counters(path):
+        return {key: int(value) for key, value in (line.split() for line in path.read_text().splitlines())}
+
+    def full_pressure(path):
+        try:
+            match = re.search(r"(?m)^full avg10=(\d+\.\d+)", path.read_text())
+            return float(match[1]) if match else None
+        except OSError:
+            return None
+
+    host = {key: int(value) * 1024 for key, value in re.findall(
+        r"(?m)^(MemAvailable|MemTotal):\s+(\d+) kB$", Path("/proc/meminfo").read_text())}
+    if not 0 <= host["MemAvailable"] <= host["MemTotal"] or not host["MemTotal"]:
+        raise ValueError("Invalid host memory observation")
+    groups = {}
+    if scope is not None:
+        if scope == root or not scope.is_relative_to(root):
+            raise ValueError("Invalid worker cgroup")
+        for group in (scope, *scope.parents):
+            if group == root:
+                break
+
+            def bound(name):
+                value = (group / f"memory.{name}").read_text().strip()
+                return None if value == "max" else int(value)
+
+            current, hard, high = bound("current"), bound("max"), bound("high")
+            stats = counters(group / "memory.stat")
+            anon = stats["anon"]
+            if current is None or min(current, anon, hard if hard is not None else 0,
+                                      high if high is not None else 0) < 0:
+                raise ValueError("Invalid cgroup memory observation")
+            clean = max(0, min(stats.get("file", 0), stats.get("inactive_file", 0))
+                        - sum(stats.get(key, 0) for key in ("shmem", "file_dirty", "file_writeback")))
+            events = counters(group / "memory.events")
+            try:
+                local_events = counters(group / "memory.events.local")
+            except FileNotFoundError:
+                local_events = events if group == scope else {}
+            groups[str(group)] = dict(current=current, hard=hard, high=high, anon=anon,
+                                      clean_cache=min(clean, current), events=events, local_events=local_events,
+                                      pressure=full_pressure(group / "memory.pressure"))
+    return dict(available=host["MemAvailable"], total=host["MemTotal"], groups=groups,
+                sampled=sampled, pressure=full_pressure(Path("/proc/pressure/memory")))
+
+
+def memory_decision(sample, category, operation, floor, profiles, remaining, *,
+                    exclusive=False, pressure=False, local_scope=None):
+    bounded = {"metadata": COORDINATION_MEMORY, "bounded": BOUNDED_PUBLICATION}
+    intensive = category in WORKLOAD_CLASSES
+    observed = {}
+
+    def wait(code, reason, scope="worker"):
+        raise ResourceWait(operation, category, code, reason, observed, scope=scope)
+
+    if (not sample or not 0 <= time.monotonic() - sample["sampled"] <= 5
+            or not 0 <= sample["available"] <= sample["total"]):
+        wait("observation", "Fresh valid memory observations are unavailable")
+    finite = {name: row for name, row in sample["groups"].items() if row["hard"] is not None}
+    reserve = COORDINATION_MEMORY if category != "metadata" else 0
+    capacity = min([sample["total"], *(row["hard"] for row in finite.values())])
+    unprofiled = intensive and category not in profiles
+    if unprofiled:
+        # A single unprofiled operation aims to reach the smallest soft target,
+        # capped by the hard limit with coordination headroom.
+        demand = min([capacity - reserve, floor - reserve, *(
+            min(row["high"] if row["high"] is not None else row["hard"], row["hard"] - reserve)
+            - row["current"] for row in finite.values())])
+        demand = max(BOUNDED_PUBLICATION, demand)
+    else:
+        demand = profiles[category] * MIB if intensive else bounded[category]
+    observed.update(host_available_mib=sample["available"] // MIB,
+                    host_floor_mib=floor // MIB if intensive else None, demand_mib=(demand + MIB - 1) // MIB,
+                    hard_capacity_mib=capacity // MIB, committed_mib=remaining.get(None, 0) // MIB,
+                    hard_headroom_mib=min((row["hard"] - row["current"] for row in finite.values()),
+                                          default=sample["available"]) // MIB)
+    def limiting_scope(limits, needed):
+        if limits[None] < needed:
+            return "host"
+        return "shared" if any(name not in (None, local_scope) and room < needed
+                               for name, room in limits.items()) else "worker"
+
+    capacities = {None: sample["total"], **{name: row["hard"] for name, row in finite.items()}}
+    if intensive and sample["total"] < floor:
+        wait("configuration", "Host capacity is below the intensive admission floor", "host")
+    if capacity < demand + reserve:
+        wait("configuration", "Operation cannot fit worker or host hard capacity. Check the memory profile and limits.",
+             limiting_scope(capacities, demand + reserve))
+    if pressure and category != "metadata":
+        wait("pressure", "Sustained memory pressure or recent memory exhaustion",
+             pressure if isinstance(pressure, str) else "worker")
+    if intensive and sample["available"] < floor:
+        wait("host_memory", "Available host memory is below the intensive admission floor", "host")
+    limits = {None: sample["available"], **{name: row["hard"] - row["current"] for name, row in finite.items()}}
+    # Hard admission uses raw charges. Inactive file cache is diagnostic only.
+    needed = demand + reserve
+    common_needed = BOUNDED_PUBLICATION + reserve if unprofiled else needed
+    if any(room < needed for room in limits.values()):
+        wait("headroom", "Insufficient current memory headroom for this operation",
+             limiting_scope(limits, common_needed))
+    unreserved = {name: room - remaining.get(name, 0) for name, room in limits.items()}
+    if exclusive and intensive or any(room < needed for room in unreserved.values()):
+        wait("reserved", "Memory capacity is reserved by a supervised workload",
+             "shared" if exclusive and intensive else limiting_scope(unreserved, common_needed))
+    return demand, unprofiled
 
 
 def sha(data):
@@ -97,8 +236,11 @@ class Runner:
         self.env = env
         self.identity = {} if uid is None else dict(user=uid, group=gid, extra_groups=[])
         self.members = members
+        self.bounded = False
 
     def start(self, argv, cwd, **options):
+        if self.bounded and os.uname().sysname == "Linux":
+            argv = ["/usr/bin/prlimit", f"--as={BOUNDED_PROCESS}", "--", *argv]
         return subprocess.Popen(
             argv, cwd=cwd, env=self.env, close_fds=True, start_new_session=True,
             **self.identity, **options,
@@ -106,6 +248,8 @@ class Runner:
 
     def run(self, argv, cwd, *, input_data=None, timeout=60, check=True, limit=EVIDENCE_LIMIT,
             tick=lambda: None, merge_stderr=True):
+        if self.bounded:
+            limit = min(limit, BOUNDED_BLOB if limit == BOUNDED_BLOB else BOUNDED_LIST)
         deadline = time.monotonic() + timeout
         # An anonymous file avoids a pipe deadlock before we begin collecting stdout.
         with tempfile.TemporaryFile() as data:
@@ -131,11 +275,16 @@ class Runner:
                             if not chunk:
                                 selector.unregister(key.fileobj)
                             if len(output) > limit:
+                                if self.bounded:
+                                    raise BoundedLimit("Command output exceeds bounded operation envelope")
                                 raise AttemptError(f"{Path(argv[0]).name} exceeded output limit")
                     status = process.wait()
                     if self.members():
                         raise AttemptError("Command left engineering processes running",
                                            "interrupted", True)
+                    if status and self.bounded and re.search(
+                            br"out of memory|cannot allocate memory|failed to mmap", output, re.I):
+                        raise BoundedLimit("Command reached bounded address-space limit")
                     if status and check:
                         raise AttemptError(f"{Path(argv[0]).name} exited with status {status}")
                     return status, bytes(output)
@@ -618,11 +767,14 @@ def git_text(runner, cwd, *args, **kwargs):
 def source_snapshot(workspace, base, extra):
     """Run only as holy-engineer. Read source bytes without filters or symlink traversal."""
     runner = Runner(os.environ)
+    runner.bounded = os.environ.get("HOLY_HS5_BOUNDED") == "1"
     status = lambda *args, **kwargs: git(runner, workspace, *args, **kwargs)
     text = lambda *args: git_text(runner, workspace, *args)
     files = set(status("ls-files", "-z", "--cached", "--others", "--exclude-standard")[1].split(b"\0"))
     files.discard(b"")
     files.update(os.fsencode(name) for name in extra)
+    if runner.bounded and (len(files) > BOUNDED_LIST // 256 or any(len(name) > 4096 for name in files)):
+        raise BoundedLimit("Index path count or width exceeds bounded snapshot envelope")
     known = {}
     for line in status("ls-files", "--stage", "-z")[1].split(b"\0"):
         if not line:
@@ -636,6 +788,7 @@ def source_snapshot(workspace, base, extra):
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as temporary:
         env = os.environ | {"GIT_INDEX_FILE": f"{temporary}/index"}
         index = Runner(env)
+        index.bounded = runner.bounded
         index_git = lambda *args, **kwargs: git(index, workspace, *args, **kwargs)
         index_git("read-tree", "--empty")
         entries = bytearray()
@@ -658,8 +811,11 @@ def source_snapshot(workspace, base, extra):
                     mode = b"100755" if entry.st_mode & stat.S_IXUSR else b"100644"
                     with os.fdopen(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                                            dir_fd=fd), "rb") as stream:
-                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        opened = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(opened.st_mode):
                             raise AttemptError("Source file changed type")
+                        if runner.bounded and opened.st_size > BOUNDED_BLOB:
+                            raise BoundedLimit("Source file exceeds bounded snapshot envelope")
                         data = stream.read(available + 1)
                 elif stat.S_ISDIR(entry.st_mode) and name in known:
                     continue
@@ -675,6 +831,8 @@ def source_snapshot(workspace, base, extra):
                 os.close(fd)
             available -= len(data)
             if available < 0:
+                if runner.bounded:
+                    raise BoundedLimit("Source exceeds bounded snapshot envelope")
                 raise AttemptError("Source exceeds evidence export limit")
             blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest().encode()
             if blob != known.get(name):

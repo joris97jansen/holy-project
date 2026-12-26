@@ -1,13 +1,15 @@
 """Borrowser GitHub operations for WorkflowV2. Only the dispatcher calls these."""
 from base64 import b64encode
+from collections import Counter
 from io import BytesIO
+from itertools import islice
 import json
 import re
 import time
 from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
 
-from hs5_runtime import AttemptError, EVIDENCE_LIMIT, git, sha
+from hs5_runtime import AttemptError, BOUNDED_BLOB, BOUNDED_LIST, BoundedLimit, EVIDENCE_LIMIT, git, sha
 
 PUBLISHING = "publishing"
 CI = "hosted-ci"
@@ -32,6 +34,13 @@ def commit(api, oid, tree=None, parents=None):
 
 
 def integration_tree(host, base, master, tree):
+    if host.worker.bounded:
+        raise BoundedLimit("Integration reconstruction requires intensive Git admission")
+    with host.workload("reconstruct integration", "git"):
+        return _integration_tree(host, base, master, tree)
+
+
+def _integration_tree(host, base, master, tree):
     """Run Git's three-way merge without updating any refs, index or workspace."""
     # Git 2.43 needs a commit, even for an unpublished candidate. Give the
     # exact snapshot its real base without using the moving issue branch.
@@ -46,20 +55,29 @@ def integration_tree(host, base, master, tree):
 
 def create_commit(host, api, record, candidate, parents, policy):
     # Upload only objects in the reviewed tree. Neither Git nor an agent sees the token.
-    def raw(*args):
-        return git(host.worker, record["workspace"], *args)[1]
+    def raw(*args, limit=EVIDENCE_LIMIT):
+        return git(host.worker, record["workspace"], *args, limit=limit)[1]
 
     tree = candidate["source_tree"]
     delta = raw("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z",
                 record["base_tree"], tree).split(b"\0")
+    bounded = host.worker.bounded
+    if bounded and len(delta) > BOUNDED_LIST // 128:
+        raise BoundedLimit("Too many changed paths for bounded publication")
     entries = []
+    changed = []
     for header, name in zip(delta[::2][:-1], delta[1::2], strict=True):
         before, after, _, blob, status = header.decode().lstrip(":").split()
         path = name.decode()
         require(not path.startswith(".github/workflows/") and status in ("A", "M", "D", "T"),
                 "Publication would change workflows or an unsupported Git entry")
+        if bounded and (len(name) > 4096 or status != "D" and int(raw("cat-file", "-s", blob)) > BOUNDED_BLOB):
+            raise BoundedLimit("Changed path or blob exceeds bounded publication envelope")
+        changed.append((path, before, after, blob, status))
+    api.reserve(3 + sum(status != "D" for _, _, _, _, status in changed))
+    for path, before, after, blob, status in changed:
         if status != "D":
-            data = raw("cat-file", "blob", blob)
+            data = raw("cat-file", "blob", blob, limit=BOUNDED_BLOB if bounded else EVIDENCE_LIMIT)
             obj, _ = api.request("POST", "/git/blobs", {"content": b64encode(data).decode(), "encoding": "base64"})
             require(obj["sha"] == blob, "Published blob differs from qualification")
         entries.append(dict(path=path, type="blob", mode=before if status == "D" else after,
@@ -99,6 +117,11 @@ def interrupted_update(record):
             and pub.get("target") and not record["progress"]["pending"])
 
 
+def invalidated_closeout(record):
+    invalidation = record.get("publication", {}).get("readiness_invalidated")
+    return record["status"] == "blocked" and invalidation and not invalidation.get("disposition")
+
+
 def draft(api, pr, value):
     if pr["draft"] == value:
         return
@@ -133,11 +156,14 @@ def publish(host, api, project, record, policy, authorized):
     target = pub.get("target")
     if target is None:
         require(tree != pub.get("tree"), "Correction did not change the failed candidate")
-        authorized()
-        target = create_commit(host, api, record, candidate, parents, policy)
+        def upload():
+            authorized()
+            return create_commit(host, api, record, candidate, parents, policy)
+
+        target = host.bounded_operation("upload approved Git objects", upload)
         pub["target"] = target
         pub.setdefault("commits", []).append(target)
-        host.ledger.update(record, publication=pub)
+        host.publication_checkpoint(record, publication=pub)
     require(pub.get("commits", [])[-1:] == [target], "Published target differs from the reserved commit")
     commit(api, target, tree, parents)
     ref = "/git/ref/heads/" + branch
@@ -156,14 +182,15 @@ def publish(host, api, project, record, policy, authorized):
             authorized()
             if "head_wait" not in pub:
                 pub["head_wait"] = time.time()
-                host.ledger.update(record, publication=pub)
+                host.publication_checkpoint(record, publication=pub)
             require(time.time() - pub["head_wait"] < 60 * policy["ci_timeout_minutes"],
                     "Draft head did not converge with the published ref")
             return False
         verify_pr(pr, project, record, expected)
         return True
 
-    matches = list(api.pages("/pulls?" + urlencode({"head": project["repository"].split("/")[0] + ":" + branch, "state": "all"})))
+    query = urlencode({"head": project["repository"].split("/")[0] + ":" + branch, "state": "all"})
+    matches = list(islice(api.pages("/pulls?" + query), 2))
     require(len(matches) <= 1 and (matches or "pr" not in pub), "Unexpected PR history on the issue branch")
     if matches:
         pr = api.get(f'/pulls/{matches[0]["number"]}')[0]
@@ -179,18 +206,24 @@ def publish(host, api, project, record, policy, authorized):
     if not matches:
         authorized()
         issue = record["issue"]
-        scope = "\n".join(f"- `{path}` (+{plus}/-{minus})" for plus, minus, path in candidate["changed_files"]
-                          if re.fullmatch(r"[a-zA-Z0-9._/-]+", path))
+        scope, available = [], 4000
+        for plus, minus, path in candidate["changed_files"]:
+            if len(path) <= available and re.fullmatch(r"[a-zA-Z0-9._/-]+", path):
+                row = f"- `{path}` (+{plus}/-{minus})"
+                if len(row) >= available:
+                    break
+                scope.append(row)
+                available -= len(row) + 1
         pr, _ = api.request("POST", "/pulls", dict(head=branch, base=project["base_branch"], draft=True,
             title=f'#{issue} {record["approved"]["slug"].replace("-", " ")}',
-            body=f"Closes #{issue}\n\n## Scope\n\n{scope[:4000]}\n\n"
+            body=f"Closes #{issue}\n\n## Scope\n\n" + "\n".join(scope) + "\n\n"
                  f"{marker(record)} Independent source review passed. Hosted CI pending."))
     pr = api.get(f'/pulls/{pr["number"]}')[0]
     if not visible(pr, target):
         return
     require(api.get(ref)[0]["object"]["sha"] == target, "Issue branch moved before checkpoint")
-    if matches:
-        authorized()
+    pub.update(pr=pr["number"], node=pr["node_id"])
+    authorized()
     pub.pop("target")
     pub.pop("head_wait", None)
     pub.pop("integrate_base", None)
@@ -200,20 +233,50 @@ def publish(host, api, project, record, policy, authorized):
     checkpoint = dict(publication=pub, status=CI, reason=None)
     if "resume_status" in record:
         checkpoint["resume_status"] = None
-    host.ledger.update(record, **checkpoint)
+    checkpoint["publication"].pop("observed_ci", None)
+    host.publication_checkpoint(record, **checkpoint)
     progress(api, pr, record, f"Local qualification and independent reviews passed for {target}. Hosted CI pending.")
 
 
-def page(api, path, key):
+def observed_page(api, path, key):
     result, link = api.get(path + ("&" if "?" in path else "?") + "per_page=100")
-    require('rel="next"' not in link and result["total_count"] == len(result[key]),
-            "Incomplete GitHub evidence: " + key)
-    return result[key]
+    rows = result.get(key) if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        return [], False
+    return rows, 'rel="next"' not in link and result.get("total_count") == len(rows)
 
 
-def runs_for_head(api, pr, policy):
+def page(api, path, key):
+    rows, complete = observed_page(api, path, key)
+    require(complete, "Incomplete GitHub evidence: " + key)
+    return rows
+
+
+def runs_for_head(api, pr, policy, *, observation=None):
     head = pr["head"]["sha"]
-    runs = page(api, f"/actions/workflows/{policy['workflow']}/runs?event=pull_request&head_sha={head}", "workflow_runs")
+    runs, complete = observed_page(api, f"/actions/workflows/{policy['workflow']}/runs?event=pull_request&head_sha={head}",
+                                   "workflow_runs")
+    if observation is None:
+        require(complete, "Incomplete GitHub evidence: workflow_runs")
+    else:
+        recognized = []
+        for row in runs:
+            try:
+                valid = (all(type(row[k]) is int and row[k] > 0 for k in
+                             ("id", "run_attempt", "check_suite_id", "workflow_id"))
+                         and all(isinstance(row[k], str) for k in ("head_sha", "head_branch", "path", "event"))
+                         and OID.fullmatch(row["head_sha"])
+                         and all(isinstance(row[k]["full_name"], str) for k in ("repository", "head_repository"))
+                         and isinstance(row["pull_requests"], list)
+                         and all(type(p["number"]) is int and all(isinstance(p[k]["sha"], str)
+                                 and OID.fullmatch(p[k]["sha"]) for k in ("head", "base")) for p in row["pull_requests"])
+                         and row["status"] in ("queued", "in_progress", "completed", "waiting", "requested", "pending"))
+            except (KeyError, TypeError):
+                valid = False
+            if valid:
+                recognized.append(row)
+        observation["complete"] = complete and len(recognized) == len(runs)
+        runs = recognized
     return [r for r in runs if r["head_sha"] == head and r["head_branch"] == pr["head"]["ref"]
             and r["event"] == "pull_request" and r["path"] == ".github/workflows/" + policy["workflow"]
             and r["workflow_id"] == policy["workflow_id"]
@@ -365,27 +428,236 @@ class StaleIntegration(AttemptError):
         self.run = run
 
 
-def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=None):
+def observed_conclusion(item):
+    result = item.get("conclusion")
+    return result if result in ("success", "failure", "cancelled", "neutral", "skipped", "stale",
+                                "timed_out", "action_required", "startup_failure") else None
+
+
+def execution_order(current, previous):
+    if current["run"] == previous["run"]:
+        old = previous.get("attempt")
+        return (current["attempt"] > old) - (current["attempt"] < old) if type(old) is int else 0
+    sequence, old = current.get("run_number"), previous.get("run_number")
+    if type(sequence) is int and type(old) is int:
+        return (sequence > old) - (sequence < old)
+    return None
+
+
+def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=None, metadata_only=False,
+           execution=None, admit_completed=None, reviewed=None, invalidate=None,
+           replacement=None, advance_replacement=None):
     """Return None while pending. Verify the configured workflow and its required checks."""
     head, base = pr["head"]["sha"], pr["base"]["sha"]
-    reference = policy["qualification"] == "borrowser"
-    guard_prefix = "ci-1458-integration-" if reference else "holy-integration-"
     require(pr["base"]["ref"] == policy["base_branch"], "Unexpected qualification branch")
     integration = pr.get("merge_commit_sha")
     require(pr.get("mergeable") is not False, "Resolve the integration conflict with the owner")
-    if not integration or pr.get("mergeable") is None:
+    if (not integration or pr.get("mergeable") is None) and not (reviewed or replacement):
         return None
-    runs = runs_for_head(api, pr, policy)
-    if not runs or runs[0]["id"] in stale_runs or runs[0]["status"] != "completed":
+    observation = {} if reviewed else None
+    runs = runs_for_head(api, pr, policy, observation=observation)
+    if not runs or runs[0]["id"] in stale_runs:
         return None
-    tree = commit(api, integration, parents=[base, head])
     run = runs[0]
-    # GitHub can omit PR links even on a genuine pull_request run. Never
-    # override a conflicting link or fall back to an older successful run.
     links = run["pull_requests"]
     if links and not any(p["number"] == pr["number"] and p["base"]["sha"] == base
                          and p["head"]["sha"] == head for p in links):
         return None
+    current = dict(workflow_id=run["workflow_id"], run=run["id"], attempt=run["run_attempt"],
+                   run_number=run.get("run_number"), check_suite=run["check_suite_id"], head=head, base=base,
+                   integration=integration, status=run["status"], conclusion=observed_conclusion(run))
+    require(all(type(current[k]) is int and current[k] > 0 for k in ("run", "attempt", "check_suite")),
+            "Invalid Actions execution identity")
+    if execution is not None:
+        execution.update(current)
+
+    def compare(prior):
+        order = execution_order(current, prior)
+        if order is not None:
+            return order
+        if any(other["id"] == prior["run"] for other in runs[1:]):
+            return 1  # The workflow's descending run list includes the reviewed run.
+        original, _ = api.get(f'/actions/runs/{prior["run"]}')
+        if original.get("id") != prior["run"] or original.get("workflow_id") != current["workflow_id"]:
+            return None
+        return execution_order(current, dict(prior, run_number=original.get("run_number")))
+
+    if replacement and replacement["head"] == head and replacement["base"] == base:
+        order = compare(replacement)
+        if order is None or order < 0 or order == 0 and replacement.get("require_newer"):
+            return None
+        if order > 0:
+            advance_replacement(current)
+    checks = artifacts = None
+    if reviewed:
+        order = compare(reviewed)
+        if order is None or order < 0:
+            return None
+        if (current["run"] != reviewed["run"] or order > 0 or current["status"] != "completed"
+                or current["conclusion"] not in (None, "success")
+                or "check_suite" in reviewed and current["check_suite"] != reviewed["check_suite"]):
+            invalidate("Hosted CI execution superseded or contradicted readiness", current, replacement=order > 0)
+            return None
+        if current["conclusion"] == "success" and integration and pr.get("mergeable") is not None:
+            contradiction, checks, artifacts = readiness_metadata(api, public, pr, policy, runs, stale_runs, reviewed)
+            if contradiction:
+                invalidate(contradiction, current, retry_ready=contradiction == ARTIFACT_CHANGED)
+                return None
+            if checks is None or artifacts is None:
+                return None
+        if current["conclusion"] is None or not observation["complete"]:
+            return None
+    if (run["status"] != "completed" or not run.get("conclusion") or not integration
+            or pr.get("mergeable") is None):
+        return None
+
+    def finish():
+        report = completed_hosted(api, public, pr, policy, runs, stale_runs, previous, refresh, metadata_only,
+                                  checks=checks, artifacts=artifacts)
+        if report and execution is not None:
+            execution["verified"] = dict(completed_execution(report), run_number=current["run_number"])
+        return report
+
+    return admit_completed("verify completed hosted CI", finish) if admit_completed else finish()
+
+
+def current_checks(public, head, runs, stale_runs, policy, *, reviewed_ids=None):
+    checks, complete = observed_page(public, f"/commits/{head}/check-runs?filter=latest", "check_runs")
+    if reviewed_ids is None:
+        require(complete, "Incomplete GitHub evidence: check_runs")
+        reviewed_ids = set()
+    else:
+        recognized = [row for row in checks if isinstance(row, dict) and type(row.get("id")) is int
+                      and isinstance(row.get("head_sha"), str) and OID.fullmatch(row["head_sha"])
+                      and isinstance(row.get("name"), str)
+                      and isinstance(row.get("app"), dict) and type(row["app"].get("id")) is int
+                      and isinstance(row.get("check_suite"), dict) and type(row["check_suite"].get("id")) is int
+                      and row.get("status") in ("queued", "in_progress", "completed", "waiting", "requested", "pending")]
+        complete = complete and len(recognized) == len(checks)
+        checks = recognized
+    stale_suites = {r["check_suite_id"] for r in runs if r["id"] in stale_runs} - {runs[0]["check_suite_id"]}
+    return [c for c in checks if c["app"]["id"] != policy["actions_app"] or c["id"] in reviewed_ids
+            or c["check_suite"]["id"] not in stale_suites], complete
+
+
+ARTIFACT_CHANGED = "Hosted artifact identity changed after independent review"
+
+
+def observed_artifacts(rows):
+    for row in rows:
+        owner = row.get("workflow_run") if isinstance(row, dict) else None
+        if (isinstance(owner, dict) and type(owner.get("id")) is int
+                and isinstance(owner.get("head_sha"), str) and OID.fullmatch(owner["head_sha"])
+                and row.get("expired") is False and type(row.get("size_in_bytes")) is int and row["size_in_bytes"] > 0
+                and isinstance(row.get("name"), str) and type(row.get("id")) is int and row["id"] >= 0
+                and isinstance(row.get("digest"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", row["digest"])):
+            yield [row["name"], row["id"], row["digest"]], (owner["id"], owner["head_sha"])
+
+
+def applicable_artifact(name, run, integration, reference):
+    attempt = run["run_attempt"]
+    return name.endswith(f"-{integration}-{attempt}") or (
+        reference and name == f'css-instrumented-{run["id"]}-{attempt}-{integration}')
+
+
+def conflicting_artifact(name, run, integration, reference):
+    attempt = run["run_attempt"]
+    return not applicable_artifact(name, run, integration, reference) and (
+        re.search(rf"-[0-9a-f]{{40}}-{attempt}$", name)
+        or reference and name.startswith(f'css-instrumented-{run["id"]}-{attempt}-'))
+
+
+def artifact_identities(rows):
+    # Keep one small fingerprint per row. The original names, IDs and
+    # SHA-256 values remain in the protected hosted report.
+    return [[row[1], sha(json.dumps(row).encode())] for row in rows]
+
+
+def job_identity(name, result):
+    return sha(json.dumps([name, result]).encode())
+
+
+def readiness_identities(report):
+    return dict(artifact_identities=artifact_identities(report.get("artifacts", ())),
+                job_identities=[[job["id"], job_identity(job["name"], job["result"])] for job in report["jobs"]])
+
+
+def readiness_metadata(api, public, pr, policy, runs, stale_runs, reviewed):
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    merge = pr["merge_commit_sha"]
+    if merge != reviewed.get("test_merge", reviewed.get("integration")) and reviewed.get("integration_tree"):
+        obj, _ = api.get("/git/commits/" + merge)
+        if obj["sha"] == merge and ([p["sha"] for p in obj["parents"]] != [base, head]
+                                    or obj["tree"]["sha"] != reviewed["integration_tree"]):
+            return "Hosted integration identity changed after independent review", None, None
+    run = runs[0]
+    required = reviewed.get("required_checks", ())
+    jobs = dict(reviewed.get("job_identities", ()))
+    checks, checks_complete = current_checks(public, head, runs, stale_runs, policy,
+                                             reviewed_ids={job for _, _, job in required} | jobs.keys())
+    for context, app, job in required:
+        found = 0
+        for check in checks:
+            matches = check["head_sha"] == head and check["name"] == context and app in (None, -1, check["app"]["id"])
+            wrong_suite = (context == policy["required_check"] and check["app"]["id"] == policy["actions_app"]
+                           and check["check_suite"]["id"] != run["check_suite_id"])
+            if (check["id"] == job and not matches or matches and (
+                    check["id"] != job or check["status"] != "completed"
+                    or observed_conclusion(check) not in (None, "success") or wrong_suite)):
+                return "Hosted required check changed after independent review", None, None
+            found += matches and check.get("conclusion") == "success"
+        checks_complete = checks_complete and found == 1
+    for check in checks:
+        if check["id"] in jobs:
+            result = observed_conclusion(check)
+            # Completed hosted reports permit success or explicitly allowed skipped
+            # jobs. Either stored outcome can confirm a name when the live result is unavailable.
+            results = (result,) if result is not None else ("success", "skipped")
+            if (check["head_sha"] != head or check["app"]["id"] != policy["actions_app"]
+                    or check["check_suite"]["id"] != run["check_suite_id"] or check["status"] != "completed"
+                    or all(job_identity(check["name"], outcome) != jobs[check["id"]] for outcome in results)):
+                return "Hosted qualification job changed after independent review", None, None
+    rows, complete = observed_page(api, f'/actions/runs/{run["id"]}/artifacts', "artifacts")
+    owner = (run["id"], head)
+    observed = list(observed_artifacts(rows))
+    artifacts = sorted(row for row, bound in observed if bound == owner)
+    expected = Counter(map(tuple, reviewed.get("artifact_identities", ())))
+    reviewed_ids = {row[0] for row in expected}
+    if any(row[1] in reviewed_ids and bound != owner for row, bound in observed):
+        return ARTIFACT_CHANGED, None, None
+    if tested_integration := reviewed.get("integration"):
+        reference = policy["qualification"] == "borrowser"
+        prefix = "ci-1458-integration-" if reference else "holy-integration-"
+        suffix = f'-{run["run_attempt"]}'
+        for name, _, _ in artifacts:
+            if (name.startswith(prefix) and name.endswith(suffix)
+                    and OID.fullmatch(tested := name[len(prefix):-len(suffix)])
+                    and tested != tested_integration):
+                return "Hosted tested integration changed after independent review", None, None
+            if conflicting_artifact(name, run, tested_integration, reference):
+                return ARTIFACT_CHANGED, None, None
+        if "artifact_identities" in reviewed:
+            applicable = (row for row in artifacts if row[1] in reviewed_ids
+                          or applicable_artifact(row[0], run, tested_integration, reference))
+            current = Counter(map(tuple, artifact_identities(applicable)))
+            if current.keys() - expected.keys():
+                return ARTIFACT_CHANGED, None, None
+            if current != expected:
+                # Missing or repeated identical rows give no new identity to
+                # compare. A complete report is still required for new readiness.
+                return None, checks, None
+    return None, checks if checks_complete else None, artifacts if complete else None
+
+
+def completed_hosted(api, public, pr, policy, runs, stale_runs, previous, refresh, metadata_only,
+                     *, checks=None, artifacts=None):
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    integration = pr["merge_commit_sha"]
+    reference = policy["qualification"] == "borrowser"
+    guard_prefix = "ci-1458-integration-" if reference else "holy-integration-"
+    tree = commit(api, integration, parents=[base, head])
+    run = runs[0]
+    links = run["pull_requests"]
     rid, attempt = run["id"], run["run_attempt"]
     jobs = page(api, f"/actions/runs/{rid}/attempts/{attempt}/jobs", "jobs")
     require(jobs and all(j["run_id"] == rid and j["run_attempt"] == attempt and j["head_sha"] == head
@@ -400,12 +672,8 @@ def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=Non
     if not reference:
         report["provenance_job"] = policy["required_check"]
     if not links or run["conclusion"] == "success":
-        checks = page(public, f"/commits/{head}/check-runs?filter=latest", "check_runs")
-        # GitHub can return a latest check per suite for the same unchanged head.
-        # Only discard suites explicitly superseded for this PR and workflow.
-        stale_suites = {r["check_suite_id"] for r in runs if r["id"] in stale_runs} - {run["check_suite_id"]}
-        checks = [c for c in checks if c["app"]["id"] != policy["actions_app"]
-                  or c["check_suite"]["id"] not in stale_suites]
+        if checks is None:
+            checks, _ = current_checks(public, head, runs, stale_runs, policy)
         required = [c for c in checks if c["head_sha"] == head and c["name"] == policy["required_check"]
                     and c["app"]["id"] == policy["actions_app"]]
         if not required or any(c["status"] != "completed" for c in required):
@@ -413,11 +681,9 @@ def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=Non
         require(len(required) == 1 and required[0]["check_suite"]["id"] == run["check_suite_id"]
                 and [j["id"] for j in jobs if j["name"] == policy["required_check"]] == [required[0]["id"]],
                 "Required check belongs to a different Actions suite, job or attempt")
-        rows = page(api, f"/actions/runs/{rid}/artifacts", "artifacts")
-        artifacts = sorted([a["name"], a["id"], a["digest"]] for a in rows
-            if a["workflow_run"]["id"] == rid and a["workflow_run"]["head_sha"] == head
-            and not a["expired"] and a["size_in_bytes"] > 0
-            and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or ""))
+        if artifacts is None:
+            rows = page(api, f"/actions/runs/{rid}/artifacts", "artifacts")
+            artifacts = sorted(row for row, owner in observed_artifacts(rows) if owner == (rid, head))
         # PR links can already show a newer base than the checkout used by Actions.
         guards = [name for name, *_ in artifacts if name.startswith(guard_prefix)
                   and name.endswith(f"-{attempt}")]
@@ -432,12 +698,9 @@ def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=Non
             require(OID.fullmatch(tested), "Invalid tested integration identity")
             if tested != integration:
                 report["integration"] = integration = tested
-        report["artifacts"] = [row for row in artifacts if row[0].endswith(f"-{integration}-{attempt}")
-                               or (reference and row[0] == f"css-instrumented-{rid}-{attempt}-{integration}")]
+        report["artifacts"] = [row for row in artifacts if applicable_artifact(row[0], run, integration, reference)]
         require(report["artifacts"], "Missing integration evidence for this Actions run and attempt")
-        require(not any((re.search(rf"-[0-9a-f]{{40}}-{attempt}$", row[0])
-                         or (reference and row[0].startswith(f"css-instrumented-{rid}-{attempt}-")))
-                        and row not in report["artifacts"] for row in artifacts),
+        require(not any(conflicting_artifact(name, run, integration, reference) for name, _, _ in artifacts),
                 "Conflicting integration evidence for this Actions attempt")
         if integration != pr["merge_commit_sha"]:
             # A reopen can race master before the first hosted report exists.
@@ -495,8 +758,33 @@ def hosted(api, public, pr, policy, *, stale_runs=(), previous=None, refresh=Non
     for prefix in prefixes:
         require(any(name.startswith(prefix) for name, *_ in report["artifacts"]),
                 "Missing integration evidence: " + prefix)
+    if not metadata_only:
+        discussion(api, pr, report)
+    return report
+
+
+def completed_execution(report):
+    verification = {key: report.get(key) for key in ("jobs", "required", "artifacts")}
+    return {key: report[key] for key in ("workflow_id", "run", "attempt", "check_suite", "head", "base",
+                                         "integration", "integration_tree")} | {
+        "verification": sha(json.dumps(verification, sort_keys=True).encode()),
+        "required_checks": [[rule["context"], rule.get("integration_id"), job]
+                            for rule, job in report.get("required", ())],
+    }
+
+
+def discussion(api, pr, report, limit=EVIDENCE_LIMIT):
+    if report["conclusion"] != "success":
+        return
+    available = limit
     for endpoint in ("reviews", "comments", "discussion"):
         path = f'/pulls/{pr["number"]}/{endpoint}' if endpoint != "discussion" else f'/issues/{pr["number"]}/comments'
-        report[endpoint] = [[c["id"], c["user"]["login"], c.get("state"), c.get("path"), c.get("body")]
-                            for c in api.pages(path)]
-    return report
+        rows = []
+        for comment in api.pages(path):
+            row = [comment["id"], comment["user"]["login"], comment.get("state"), comment.get("path"),
+                   comment.get("body")]
+            available -= 128 + sum(len(item) * 4 for item in row if isinstance(item, str))
+            if available < 0:
+                raise BoundedLimit("Hosted discussion exceeds the protected report envelope")
+            rows.append(row)
+        report[endpoint] = rows
