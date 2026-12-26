@@ -18,6 +18,8 @@ Run `./holy --help` from the checkout using Python 3.11 or later. Run `./holy co
 | `./holy resume` | Clear the hold, resume admissions and start the primary service. Check the hold and queue first. |
 | `./holy health` | Inspect infrastructure, backup and repository access. Use stopped idle workers for the account and model probe. |
 
+`status` lists current resource waits in `resources`. `queue` remains a JSON mapping from issue to a short summary. `inspect ISSUE` shows the operation, first and last deferral, count, elapsed time, applicable demand, and next supported action in `resources`. The `next_at` timestamp is the earliest scheduled retry and survives a worker restart. A prolonged wait is flagged after an hour and at least three scheduled denials. A recoverable resource wait retries automatically. An incompatible profile or hard limit is identified as a configuration problem. `health` shows host memory, worker and shared limits where available, and separate infrastructure and workload results.
+
 ## Exceptional decisions
 
 After fixing a qualification environment, use `./holy answer 123 --requalify "$TREE"` with the exact tree shown by `./holy question 123`. This requires a blocked independent implementation review with an owner question, B findings only among mandatory findings, and a failed check. Holy reruns the approved commands once on the same source, keeps earlier logs and requests a read-only implementation report followed by independent review. This uses the remaining time without reserving a correction. Any failed mandatory check still blocks approval.

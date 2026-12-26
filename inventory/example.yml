@@ -16,6 +16,9 @@ all:
     holy_backup_repository: ""
     holy_backup_schedule: false
 
+    # Optional measured peak growth, in MiB, for agent, qualification or git.
+    # holy_hs5_workload_memory_mib: {}
+
     holy_admin_key: ""
     holy_engineer_key: ""
     # Noble OpenSSH 9.6p1 supports this hybrid algorithm.

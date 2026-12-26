@@ -490,6 +490,13 @@ def inspect_state(action, issue):
     queue = {n: workflow.diagnostic_text(state["queue"].get(n, "awaiting eligibility check")) for n in state["approvals"]}
     queue.update({n: r["status"] for n, r in latest.items()
                   if r["status"] != "rejected" or state["approvals"].get(n, {}).get("fresh_after") != r["id"]})
+    waits = state.get("resource_status", {})
+    for number, item in waits.items():
+        if item.get("recovery_at"):
+            continue
+        condition = ("resource configuration incompatible" if not item["automatic"] else
+                     "prolonged resource wait" if item.get("prolonged_at") else "waiting for resources")
+        queue[number] = f'{condition} ({item["operation"]})'
     if action == "queue":
         return display(queue)
     if action == "status":
@@ -498,6 +505,10 @@ def inspect_state(action, issue):
             report["hold"] = workflow.diagnostic_text(report["hold"])
         report.update(issues=queue, workers=ssh("systemctl show holy-hs5.service holy-hs5-peer.service "
                                                 "-p Id -p ActiveState -p SubState").splitlines())
+        if waits:
+            report["resources"] = waits
+        if state.get("coordination_wait"):
+            report["coordination_resources"] = state["coordination_wait"]
         return display(report)
     if str(issue) not in queue:
         raise AttemptError("Issue has no grant or history")
