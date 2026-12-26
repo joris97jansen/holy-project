@@ -194,56 +194,51 @@ class RetainedStagingTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "retained checkpoint"):
                 verify(record)
 
-    def test_plan_review_installer_accepts_only_reviewed_partial_program_copy(self):
-        tasks = yaml.safe_load((ROOT / "playbooks/hs5.yml").read_text())[0]["tasks"]
-        guard = next(task for task in tasks if task["name"] == "Protect workflow state during a program-only continuation")
-        command = guard["block"][-1]["ansible.builtin.command"]["argv"][3]
-        command = command.replace("/etc/holy-hs5/", str(self.root) + "/").replace(
-            "/usr/local/lib/holy-hs5/holy-hs5.py", str(self.root / "holy-hs5.py"))
+    def test_reviewer_only_installation_revalidates_evidence_and_unrelated_grants(self):
+        # The legacy reviewer-only checkpoint still has its own continuation and grant.
+        import runpy
+        helper = runpy.run_path(str(ROOT / "scripts/retained-runtime.py"))
         settings = self.settings()
-        proposed = workflow_v2.load(self.archived, settings)
-        former = proposed["programs"] | {"holy-hs5.py": "a"*64}
-        prior = workflow_v2.load(self.archived, settings, previous_programs=former)
+        program_dir = self.root / "programs"
+        program_dir.mkdir()
+        for name in helper["NAMES"]:
+            shutil.copyfile(ROOT / "scripts" / name, program_dir / name)
+        prior = workflow_v2.load(self.archived, settings)
+        proposed = prior["programs"] | {"holy-hs5.py": "a"*64}
         original_dir = self.revisions / prior["source"]
         self.archived.rename(original_dir)
         self.active.unlink()
         self.active.symlink_to(original_dir)
         review = workflow_v2.json_bytes(dict(verdict="BLOCKED", B=["inspect pinned runner"], A=[], owner_action=""))
         digest = workflow_v2.sha(review)
-        grant = dict(workflow="autonomous", configuration=prior["revision"])
+        grant = dict(workflow="autonomous", configuration=prior["revision"], revision="fixture")
         record = dict(id="42-1-12345678", number=1, status="blocked", approved=grant,
                       progress=dict(stage="plan", role="reviewer", finished=True, pending=False,
                                     turns=[dict(verdict="BLOCKED", sha256=digest, file="workflow-4.json")]))
-        state = dict(paused=True, manual=None, hold=None, configurations={prior["source"]: prior["revision"]},
-                     approvals={"42": grant}, attempts={"42": [record]})
-        request = dict(previous_source=prior["source"], previous_revision=prior["revision"], previous_programs=former,
-                       proposed_programs=proposed["programs"], target=settings["target"], attempt=record["id"],
-                       record_sha256=workflow_v2.sha(workflow_v2.json_bytes(record)), review=digest)
+        state = dict(paused=True, manual=None, hold=None, generation="e"*32,
+                     configurations={prior["source"]: prior["revision"]}, approvals={"42": grant}, attempts={"42": [record]})
+        selected = dict(proposed_programs=proposed, target=settings["target"], attempt=record["id"], review=digest)
 
-        def verify(payload=request, review_bytes=review):
-            def execute(argv, **kwargs):
-                if argv[0].endswith("systemctl"):
-                    return "inactive\n\ninactive\n"
-                if argv[3] == "status":
-                    return workflow_v2.json_bytes(state)
-                self.assertEqual(argv[3:], ["evidence", "42", "1", "workflow-4.json"])
-                return review_bytes
+        state_dir, anchor = self.root / "state", self.root / "anchor"
+        state_dir.mkdir(mode=0o700)
+        anchor.mkdir(mode=0o700)
+        (state_dir / "lock").touch(mode=0o600)
+        (state_dir / "ledger.json").write_bytes(workflow_v2.json_bytes(state))
+        (anchor / "generation").write_text(state["generation"])
 
-            with (patch.object(subprocess, "check_output", side_effect=execute),
-                  patch.object(sys, "path", list(sys.path)),
-                  patch.object(sys, "stdin", io.StringIO(json.dumps(payload)))):
-                exec(compile(command, "review-runtime-preflight", "exec"), {})
+        def verify(review_bytes=review):
+            def read(program, action, *args):
+                if action == "evidence":
+                    self.assertEqual(args, ("42", "1", "workflow-4.json"))
+                    return review_bytes
+                info = dict(eligible=True, configuration=prior["revision"], revision=grant["revision"])
+                return workflow_v2.json_bytes({"status": state, "configuration": prior, "revision": info}[action])
+            return helper["runtime"]("inspect", selected, self.root, program_dir, read, lambda: True, state_dir, anchor)
 
-        verify()
-        with self.assertRaisesRegex(SystemExit, "Protected plan review"):
+        self.assertNotIn("request", verify()["install"])
+        with self.assertRaisesRegex(ValueError, "response digest"):
             verify(review_bytes=review+b" ")
-        with self.assertRaisesRegex(SystemExit, "checkpoint changed"):
-            verify(payload=request | {"record_sha256": "0"*64})
-        with patch.dict(state["approvals"], {"43": grant}), self.assertRaisesRegex(SystemExit, "unrelated unfinished"):
-            verify()
-        installed = self.root / "hs5_runtime.py"
-        installed.write_bytes(b"unexpected program")
-        with self.assertRaisesRegex(SystemExit, "both reviewed program sets"):
+        with patch.dict(state["approvals"], {"43": grant}), self.assertRaisesRegex(ValueError, "unrelated unfinished"):
             verify()
 
     def test_ansible_tasks_keep_local_staging_and_recover_empty_retention(self):
@@ -260,7 +255,10 @@ class RetainedStagingTests(unittest.TestCase):
         argv[0], argv[3], argv[4] = sys.executable, str(self.revisions), str(self.dispatcher)
         retain["ansible.builtin.command"]["stdin"] = retain["ansible.builtin.command"]["stdin"].replace(
             "playbook_dir", repr(str(ROOT / "playbooks")))
-        local_source = workflow_v2.load(ROOT / "workflow", self.settings())["source"]
+        # Both Ansible runs use the same staged host program bytes.
+        installed = {name: workflow_v2.sha((self.root / name).read_bytes())
+                     for name in ("workflow_v2.py", "hs5_runtime.py", "holy-hs5.py", "hs5_publication.py")}
+        local_source = workflow_v2.load(ROOT / "workflow", self.settings(), previous_programs=installed)["source"]
         self.destination.mkdir()
         self.assertEqual(list(self.destination.iterdir()), [])
         playbook = self.root / "fixture.yml"
@@ -281,7 +279,8 @@ class RetainedStagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ok=3    changed=2", result.stdout)
         self.assertEqual(staging.manifest(self.destination), staging.manifest(self.archived))
-        self.assertEqual(workflow_v2.load(self.revisions / local_source, self.settings())["source"], local_source)
+        self.assertEqual(workflow_v2.load(self.revisions / local_source, self.settings(),
+                                          previous_programs=installed)["source"], local_source)
         self.assertEqual(self.active.resolve(), self.archived)
 
 

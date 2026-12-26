@@ -55,15 +55,21 @@ THREAD_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
 class AttemptError(Exception):
-    def __init__(self, reason, status="blocked", systemic=False, retry_at=0):
+    def __init__(self, reason, status="blocked", systemic=False, retry_at=0, *, classification=None):
         super().__init__(reason)
         self.status = status
         self.systemic = systemic
         self.retry_at = retry_at
         self.request_context = None
         self.native_terminal = False
-        self.classification = None
+        self.classification = classification
         self.native_error = None
+
+
+class CheckpointIntegrityError(AttemptError):
+    """Protected evidence contradicts its recorded identity or submission."""
+    def __init__(self, reason):
+        super().__init__(reason, classification="integrity")
 
 
 class BoundedLimit(AttemptError):
@@ -633,16 +639,16 @@ class AppServer:
                 or (prior and (len(recent) != 2 or recent[1]["id"] != prior
                                or recent[1]["status"] != pending["previous_status"]))
                 or (not prior and (len(recent) != 1 or page.get("nextCursor")))):
-            raise AttemptError("Native conversation cursor differs from the pending checkpoint")
+            raise CheckpointIntegrityError("Native conversation cursor differs from the pending checkpoint")
         turn = recent[0]
         if not THREAD_ID.fullmatch(turn["id"]):
-            raise AttemptError("Invalid native turn identity")
+            raise CheckpointIntegrityError("Invalid native turn identity")
         if (turn["status"] == "completed" or not pending.get("prompt_sha256")
                 or not pending["turn"] or pending.get("resolved")):
             full = self.call("thread/turns/list", dict(params, limit=1, itemsView="full"))["data"]
             if (len(full) != 1 or full[0].get("itemsView", "full") != "full"
                     or any(full[0].get(k) != turn.get(k) for k in ("id", "status", "error"))):
-                raise AttemptError("Native history changed during reconciliation")
+                raise CheckpointIntegrityError("Native history changed during reconciliation")
             turn = full[0]
             if self.role:
                 for item in turn["items"]:
@@ -650,9 +656,21 @@ class AppServer:
             messages = [i["content"] for i in turn["items"] if i["type"] == "userMessage"]
             texts = [i["text"] for i in messages[0] if i["type"] == "text"] if len(messages) == 1 else []
             if len(texts) != 1 or (pending.get("prompt_sha256") and sha(texts[0].encode()) != pending["prompt_sha256"]):
-                raise AttemptError("Native input differs from submitted prompt")
+                raise CheckpointIntegrityError("Native input differs from submitted prompt")
             turn["prompt"] = texts[0]
         return turn
+
+    def verify_completed_turn(self, entry):
+        """Check the retained native input, response and cursor before a compatible continuation."""
+        if self.thread != entry["thread"] or not entry.get("prompt_sha256"):
+            raise CheckpointIntegrityError("Cannot verify the original completed conversation")
+        turn = self.history(entry)
+        if turn["status"] != "completed" or turn.get("error"):
+            raise CheckpointIntegrityError("Retained native turn is no longer a completed response")
+        final = [item["text"] for item in turn["items"] if item["type"] == "agentMessage"
+                 and item.get("phase") in (None, "final_answer")]
+        if len(final) != 1 or sha(final[0].encode()) != entry["response"]:
+            raise CheckpointIntegrityError("Retained native final response differs from the protected artifact")
 
     def implement(self, prompt, *, skills=(), schema=None):
         params = {"threadId": self.thread,
