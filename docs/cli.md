@@ -28,7 +28,19 @@ For an eligible completed planning review, use `./holy retry ISSUE --review-reco
 
 The inspection summary labels superseded observations and retains their protected receipt references. It offers `holy question` when the dispatcher verifies the owner decision, including eligible exhausted correction budgets. An unavailable decision status means eligibility could not be verified.
 
-After repairing qualification readiness, use the `--review-evidence-recheck` action shown by `holy inspect` for an eligible dispatcher stop. Holy preserves the prior review and failed receipt, collects fresh runner evidence once, and requires a new independent review before implementation.
+Ordinary expiry before the first writable turn is handled automatically. Inspect shows when Holy will refresh the measurements and seek fresh independent approval. After repairing a failed qualification check or reconciling a changed runner, use the `--review-evidence-recheck` action shown by `holy inspect` for an eligible dispatcher stop. Holy preserves the prior review and failed receipt, collects fresh runner evidence once, and requires a new independent review before implementation.
+
+`inspect` identifies the stage, role and `blocker_class`. For capability requests,
+`requested_capabilities` shows each applicable requirement for the current plan and command families.
+`unresolved_capabilities` lists the ones still missing a verified observation. A replacement plan
+can therefore show an unverified or failed capability alongside a successful historical receipt.
+The evidence list preserves the receipt references and their applicability. Check the review
+findings alongside the measurements.
+`recovery_operation` identifies queued evidence collection or checkpoint continuation.
+`checkpoint_recovery` shows the last recovery outcome and the attempts used within its limit.
+`next_reassessment_at` is the scheduled time when one exists. Resource and prerequisite
+waits use the existing polling workers. Follow `next_action` when Holy reports that an
+operator is required. Only `owner_decision_required` identifies an owner decision.
 
 `./holy withdraw 123` removes the approval. `./holy cancel 123` requests cancellation of active work. Neither is a cleanup command. Keep the candidate and investigate first.
 

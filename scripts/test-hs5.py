@@ -272,9 +272,17 @@ class FixtureHost(hs.Host):
     def baseline(self):
         return self.base, self.tree
 
-    def probe_qualification(self, record, families, remaining, tick):
+    def probe_qualification(self, record, families, remaining, tick, *, capabilities=None, review_capabilities=()):
         tick()
-        return dict(result="observed", families=families, checks=[], observed_at=time.time())
+        required = sorted(set(hs.readiness_capabilities(families, None, False)) | set(review_capabilities))
+        now = time.time()
+        rows = {name: dict(status="verified", observed_at=now,
+                           checks=[dict(check=label, status="observed") for label in sorted(
+                               hs.capability_check_names(name, families, None))]) for name in capabilities or required}
+        checks = [c for row in rows.values() for c in row["checks"]]
+        return dict(result="observed", families=families, checks=checks, observed_at=now,
+                    cargo_lock_sha256=None, runtime_tmp=False, required=required if capabilities is None else [],
+                    observations=rows)
 
     def evidence_dir(self, record, create=False):
         result = hs.STATE / f"attempt-{record['id']}"
@@ -361,8 +369,13 @@ class HS5Tests(unittest.TestCase):
                                     workflow="intake-plan", automatic_reload_disabled=True))
         with self.host.ledger.transaction(write=True) as state:
             state["approvals"][str(self.number)] = approved
+        self.script_replies(*answers)
+        return approved
+
+    def script_replies(self, *answers):
         self.calls = []
         replies = iter(answers)
+        completed = {}
 
         def app(workspace, deadline, tick, intervene, *, role, development):
             if development:
@@ -376,7 +389,11 @@ class HS5Tests(unittest.TestCase):
                     self.assertTrue(list((workspace / "evidence").glob("qualification-*.log")))
                 else:
                     self.assertEqual((workspace / "base.txt").read_text(), "base\n")
-            reply = next(replies)
+            saved = self.current() if completed and not hasattr(self, "native") else {}
+            entry = (saved.get("inference") or [{}])[-1]
+            replay = (saved.get("progress", {}).get("pending") and entry.get("outcome") == "completed"
+                      and entry.get("turn") in completed)
+            reply = self.fail if replay else next(replies)
             if isinstance(reply, BaseException):
                 raise reply
             server = Mock(turn=str(uuid.uuid4()), outcome=None, tick=tick, deadline=deadline)
@@ -386,7 +403,7 @@ class HS5Tests(unittest.TestCase):
                 server.thread = previous or str(uuid.uuid4())
                 save(server.thread)
                 if options.get("pending"):
-                    return self.native
+                    return completed[entry["turn"]] if replay else self.native
             server.open.side_effect = open_thread
             def complete(prompt, *, skills, schema):
                 server.on_started(server.turn)
@@ -399,6 +416,8 @@ class HS5Tests(unittest.TestCase):
                     answer = {"evidence_requests": []} | answer
                 if "required_prerequisites" in schema["properties"]:
                     answer = {"required_prerequisites": []} | answer
+                if "retired_capabilities" in schema["properties"]:
+                    answer = {"retired_capabilities": []} | answer
                 if "reviewed_tree" in schema["properties"]:
                     progress = self.current()["progress"]
                     candidate = progress["candidate"]
@@ -407,13 +426,15 @@ class HS5Tests(unittest.TestCase):
                     if "hosted_sha256" in schema["properties"]:
                         self.assertIn(progress["hosted_sha256"], prompt)
                         answer = {"hosted_sha256": progress["hosted_sha256"]} | answer
-                return json.dumps(answer)
+                response = json.dumps(answer)
+                completed[server.turn] = dict(id=server.turn, status="completed", prompt=prompt,
+                                              items=[dict(type="agentMessage", phase="final_answer", text=response)])
+                return response
 
             server.implement.side_effect = complete
             self.calls.append(server)
             return server
         self.enterContext(patch.object(self.host, "app", side_effect=app))
-        return approved
 
     @staticmethod
     def review(verdict="APPROVE", **fields):
@@ -439,6 +460,271 @@ class HS5Tests(unittest.TestCase):
         with patch.object(time, "time", return_value=wake + 1):
             self.host.poll()
 
+    def test_temporary_github_read_resumes_after_completed_intake_turn(self):
+        self.planning(dict(artifact="intake", owner_action=""), self.review(),
+                      dict(artifact="plan", owner_action=""), self.review())
+        reader = hs.GitHub(TEST_TARGET)
+        reader.client.open = Mock(side_effect=TimeoutError("fixture read outage"))
+        authorize = self.host.authorized_issue
+        other = copy(self)
+        other.number, other.host = self.number + 1, copy(self.host)
+        other.planning(dict(artifact="other intake", owner_action=""), self.review(),
+                       dict(artifact="other plan", owner_action=""), self.review())
+        first_app, other_app = self.host.app, other.host.app
+
+        def verify(grant):
+            if grant["issue"] == self.number and len(self.calls) == 1 and not reader.client.open.called:
+                reader.get("/issues/42")
+            return authorize(grant)
+
+        with (patch.object(self.host, "authorized_issue", side_effect=verify),
+              patch.object(self.host, "app", side_effect=lambda *a, **kw: (
+                  first_app if self.current()["status"] == "running" else other_app)(*a, **kw))):
+            self.host.poll()
+        parked = self.current()
+        self.assertEqual(other.current()["status"], "plan-approved")
+        self.assertEqual(parked["status"], "answered", parked["reason"])
+        self.assertFalse(parked["progress"]["pending"])
+        self.assertEqual(len(parked["progress"]["turns"]), 1)
+        self.after_backoff()
+        finished = self.current()
+        self.assertEqual(finished["status"], "plan-approved", finished.get("reason"))
+        self.assertEqual((finished["id"], finished["thread"]), (parked["id"], parked["thread"]))
+        self.assertEqual(len(finished["inference"]), 4)
+        self.assertEqual(finished["progress"]["corrections"], parked["progress"]["corrections"])
+
+    def interrupt_verdict_gate(self, ordinal):
+        reader = hs.GitHub(TEST_TARGET)
+        reader.client.open = Mock(side_effect=TimeoutError("fixture final authority outage"))
+        authorize = self.host.authorized_issue
+
+        def verify(grant):
+            if len(self.calls) == ordinal and not reader.client.open.called:
+                reader.get(f"/issues/{self.number}")
+            return authorize(grant)
+
+        with patch.object(self.host, "authorized_issue", side_effect=verify):
+            self.host.poll()
+        reader.client.open.assert_called_once()
+        record = self.current()
+        self.assertIn(record["status"], ("answered", hs.publication.CI), record.get("reason"))
+        self.assertTrue(record["progress"]["pending"])
+        self.assertFalse(record["progress"].get("finished"))
+        self.assertEqual(len(record["progress"]["turns"]), ordinal - 1)
+        self.assertEqual(record["inference"][-1]["outcome"], "completed")
+        self.assertEqual(record["checkpoint_recovery"]["turn"], record["inference"][-1]["turn"])
+        return record
+
+    def test_completed_plan_gate_survives_restart_without_a_second_submission(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        self.host.recover()
+        with patch.object(self.host, "start_planned"):
+            self.after_backoff()
+        after = self.current()
+        self.assertEqual((after["status"], after["id"]), ("plan-approved", before["id"]))
+        self.assertEqual((len(after["inference"]), len(after["progress"]["turns"])), (4, 4))
+        self.assertEqual(after["progress"]["turns"][-1]["sha256"], before["inference"][-1]["response"])
+        self.assertEqual(after["progress"]["corrections"], before["progress"]["corrections"])
+        self.assertEqual(after["qualification_left"], before["qualification_left"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+        self.assertEqual(self.calls[-1].open.call_args.args[0], before["reviewer_thread"])
+
+    def test_completed_plan_gate_revoked_while_waiting_does_not_apply_verdict(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        hs.update_controls(self.host, SimpleNamespace(action="withdraw", issue=self.number))
+        self.after_backoff()
+        self.assertEqual(self.current(), before)
+        self.assertNotIn("approved_plan", self.current()["progress"])
+        self.assertEqual(len(self.calls), 4)
+
+    def test_completed_plan_gate_exhaustion_preserves_response_and_correction_budget(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        authorize = self.host.authorized_issue
+
+        def verify(grant):
+            if len(self.calls) > 4:
+                raise rt.AttemptError("Second authority outage", "awaiting", True, time.time()+60,
+                                      classification="temporary_read")
+            return authorize(grant)
+
+        with patch.object(self.host, "authorized_issue", side_effect=verify):
+            self.after_backoff()
+        stopped = self.current()
+        self.assertEqual((stopped["status"], stopped["blocker_class"]), ("blocked", "recovery_exhausted"))
+        self.assertEqual(stopped["checkpoint_recovery_counts"], before["checkpoint_recovery_counts"])
+        self.assertTrue(stopped["progress"]["pending"])
+        self.assertNotIn("approved_plan", stopped["progress"])
+        self.assertEqual(stopped["progress"]["corrections"], before["progress"]["corrections"])
+        self.assertEqual(stopped["qualification_left"], before["qualification_left"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=self.number))
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        self.assertEqual((self.current()["id"], self.current()["status"]), (stopped["id"], "plan-approved"))
+        self.assertEqual(self.current()["checkpoint_recovery_counts"], stopped["checkpoint_recovery_counts"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_plan_gate_rechecks_grant_inside_approval_commit(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        authorize, transaction = self.host.authorized, self.host.ledger.transaction
+        withdraw = False
+
+        def verify(*args, **kwargs):
+            nonlocal withdraw
+            result = authorize(*args, **kwargs)
+            if self.current()["inference"][-1].get("reconciled"):
+                withdraw = True
+            return result
+
+        @contextmanager
+        def interleave(write=False, **kwargs):
+            nonlocal withdraw
+            if write and withdraw:
+                withdraw = False
+                with transaction(write=True) as state:
+                    del state["approvals"][str(self.number)]
+            with transaction(write=write, **kwargs) as state:
+                yield state
+
+        with (patch.object(self.host, "authorized", side_effect=verify),
+              patch.object(self.host.ledger, "transaction", side_effect=interleave)):
+            self.after_backoff()
+        stopped = self.current()
+        self.assertNotIn(str(self.number), self.host.state()["approvals"])
+        self.assertEqual((stopped["status"], stopped["id"]), ("awaiting", before["id"]))
+        self.assertTrue(stopped["progress"]["pending"])
+        self.assertNotIn("approved_plan", stopped["progress"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_plan_gate_rejects_modified_response_before_acceptance(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        (self.host.evidence_dir(before) / "workflow-4.json").write_text(json.dumps(self.review("REVISE")))
+        self.after_backoff()
+        stopped = self.current()
+        self.assertEqual((stopped["status"], stopped["blocker_class"]), ("blocked", "integrity"))
+        self.assertNotIn("approved_plan", stopped["progress"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_plan_gate_keeps_incompatible_runner_receipt_for_inspection(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        self.assertTrue(before["inference"][-1]["evidence_input"]["receipts"])
+        with patch.object(self.host, "capability_environment", return_value="b"*64):
+            self.after_backoff()
+            row = self.inspect_issue()["attempts"][-1]
+        stopped = self.current()
+        self.assertEqual((stopped["status"], stopped["blocker_class"]), ("blocked", "incompatible_evidence"))
+        self.assertEqual(stopped["inference"], before["inference"])
+        self.assertNotIn("approved_plan", stopped["progress"])
+        self.assertIn("holy health", row["next_action"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_plan_gate_rejects_conflicting_native_final(self):
+        self.delegated(self.proposal(), self.review(), self.fail)
+        before = self.interrupt_verdict_gate(4)
+        entry = before["inference"][-1]
+        self.native = dict(id=entry["turn"], status="completed", items=[
+            dict(type="agentMessage", phase="final_answer", text=json.dumps(self.review("REVISE")))])
+        self.after_backoff()
+        stopped = self.current()
+        self.assertEqual((stopped["status"], stopped["blocker_class"]), ("blocked", "integrity"))
+        self.assertEqual(rt.sha((self.host.evidence_dir(stopped) / "workflow-4.json").read_bytes()), entry["response"])
+        self.assertNotIn("approved_plan", stopped["progress"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_legacy_response_digest_precedes_file_write(self):
+        self.delegated(self.proposal(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        path = self.host.evidence_dir(before) / "workflow-4.json"
+        original = path.read_bytes()
+        with self.host.ledger.transaction(write=True) as state:
+            record = state["attempts"][str(self.number)][-1]
+            record["inference"][-1].pop("response_saved")
+        path.unlink()  # Legacy digest-first interruption before the response file was written.
+        with patch.object(self.host, "start_planned"):
+            self.after_backoff()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_plan_gate_keeps_source_after_input_expires(self):
+        self.delegated(self.proposal(), self.review(), self.review())
+        before = self.interrupt_verdict_gate(4)
+        with patch.object(time, "time", return_value=before["retry_at"] + 1801):
+            self.host.poll()
+            queued = self.current()
+            self.assertEqual(queued["status"], "answered", queued.get("reason"))
+            self.assertIn("pending_evidence", queued["progress"])
+            self.assertNotIn("approved_plan", queued["progress"])
+            self.assertEqual(queued["inference"][-1]["response"], before["inference"][-1]["response"])
+            self.assertEqual(queued["inference"][-1]["turn"], before["inference"][-1]["turn"])
+            self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            self.assertEqual(fresh["progress"]["turns"][:-1], queued["progress"]["turns"])
+            self.assertEqual(len(fresh["inference"]), 5)
+            hs.workflow.verify_decisions(fresh, self.host.record_answers(fresh))
+
+    def test_native_response_artifact_precedes_ledger_completion(self):
+        self.delegated(self.proposal(), self.review(), self.fail)
+        update = self.host.ledger.update
+
+        def stop(record, **changes):
+            entry = (changes.get("inference") or [{}])[-1]
+            if entry.get("response_saved") and entry["number"] == 4:
+                path = self.host.evidence_dir(record) / "workflow-4.json"
+                self.assertEqual(rt.sha(path.read_bytes()), entry["response"])
+                self.native = dict(id=entry["turn"], status="completed",
+                                   items=[dict(type="agentMessage", phase="final_answer", text=path.read_text())])
+                raise KeyboardInterrupt
+            return update(record, **changes)
+
+        with patch.object(self.host.ledger, "update", side_effect=stop), self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.assertEqual(self.current()["inference"][-1]["outcome"], "submitted")
+        self.host.recover()
+        with patch.object(self.host, "start_planned"):
+            self.after_backoff()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 4)
+
+    def test_completed_draft_gate_rechecks_authority_before_writing_packet(self):
+        grant = self.continuation(self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        self.authorize(grant)
+        before = self.interrupt_verdict_gate(8)
+        packet = self.host.evidence_dir(before) / "review.json"
+        self.assertFalse(packet.exists())
+        self.after_backoff()
+        after = self.current()
+        self.assertEqual((after["status"], after["id"]), (hs.workflow.DRAFT, before["id"]))
+        self.assertEqual(after["qualification"], before["qualification"])
+        self.assertEqual(after["qualification_left"], before["qualification_left"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 8)
+        self.assertTrue(packet.exists())
+
+    def test_completed_premerge_gate_keeps_draft_until_reconciliation(self):
+        self.publication(self.review("MERGE-READY"))
+        self.host.poll()
+        self.hosted()
+        before = self.interrupt_verdict_gate(9)
+        self.assertEqual(before["status"], hs.publication.CI)
+        self.assertTrue(self.pr["draft"])
+        self.assertNotIn("/graphql", self.writes)
+        self.after_backoff()
+        after = self.current()
+        self.assertEqual((after["status"], after["id"]), (hs.workflow.READY, before["id"]))
+        self.assertEqual(after["progress"]["hosted_sha256"], before["progress"]["hosted_sha256"])
+        self.assertEqual(after["progress"]["corrections"], before["progress"]["corrections"])
+        self.assertEqual(sum(call.implement.call_count for call in self.calls), 9)
+        self.assertEqual([self.writes.count(path) for path in ("/pulls", "/git/commits", "/graphql")], [1, 1, 1])
+
     def test_native_transient_reviewer_retries_once(self):
         self.planning(dict(artifact="intake", owner_action=""), self.fail_native("serverOverloaded"),
                       self.review(), dict(artifact="plan", owner_action=""), self.review())
@@ -457,6 +743,305 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual(before["progress"]["corrections"], after["progress"]["corrections"])
         self.assertLess(after["implementation_left"], before["implementation_left"])
         self.assertEqual(len(after["progress"]["turns"]), 4)
+
+    def test_completed_checkpoint_restart_without_progress_exhausts_recovery(self):
+        self.planning(dict(artifact="intake", owner_action=""), KeyboardInterrupt(), KeyboardInterrupt(), KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        parked = self.current()
+        self.assertEqual(parked["status"], "answered", parked["reason"])
+        with patch.object(time, "time", return_value=parked["retry_at"] + 1):
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            self.host.recover()
+        stopped = self.current()
+        self.assertEqual(stopped["id"], parked["id"])
+        self.assertEqual(stopped["status"], "blocked")
+        self.assertEqual(stopped["blocker_class"], "recovery_exhausted")
+        self.assertEqual(stopped["inference"], parked["inference"])
+        self.assertEqual(stopped["progress"]["corrections"], parked["progress"]["corrections"])
+        diagnostic = self.inspect_issue()["attempts"][-1]
+        self.assertEqual(diagnostic["recovery"], "eligible")
+        self.assertEqual(diagnostic["checkpoint_recovery"]["attempts"], 1)
+        self.assertIn("holy retry", diagnostic["next_action"])
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=self.number))
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        after = self.current()
+        self.assertEqual(after["id"], stopped["id"])
+        self.assertEqual(after["checkpoint_recovery_counts"], stopped["checkpoint_recovery_counts"])
+        self.assertEqual(after["inference"], stopped["inference"])
+        with self.assertRaisesRegex(rt.AttemptError, "explicit retry allowance"):
+            hs.update_controls(self.host, SimpleNamespace(action="retry", issue=self.number))
+        self.assertNotIn("holy retry", self.inspect_issue()["attempts"][-1]["next_action"])
+
+    def test_github_unavailable_mutation_is_not_a_retryable_read(self):
+        api = hs.GitHub(TEST_TARGET, token="fixture")
+        api.client.open = Mock(side_effect=TimeoutError("fixture lost reply"))
+        with self.assertRaises(rt.AttemptError) as error:
+            api.request("POST", "/pulls", {})
+        self.assertNotEqual(error.exception.classification, "temporary_read")
+
+    def test_issue_notice_is_private_bounded_and_at_most_once_after_lost_reply(self):
+        private = "private runner details"
+        self.delegated(self.proposal(), self.review("BLOCKED", B=[private]))
+        self.host.poll()
+        record = self.current()
+        self.host.github.token = "fixture"
+        comments = [{"body": "unrelated"}] * 101
+        lost = rt.AttemptError("Uncertain comment submission", "awaiting", True, time.time() + 60)
+        with (patch.object(self.host.github, "pages", return_value=comments),
+              patch.object(self.host.github, "request", create=True, side_effect=lost) as post):
+            self.host.issue_notice(record)
+            post.assert_not_called()
+            comments.clear()
+            self.host.issue_notice(record)
+            self.host.issue_notice(self.current())
+            post.assert_called_once()
+            self.assertNotIn(private, post.call_args.args[2]["body"])
+        self.assertTrue(hs.GitHub.consequential_mutation("POST", "/issues/42/comments"))
+
+    def test_recovery_read_outage_during_readmission_spends_no_waiting_time(self):
+        self.planning(dict(artifact="intake", owner_action=""), KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        parked = self.current()
+        denied = rt.AttemptError("Read unavailable", "awaiting", True, parked["retry_at"] + 600,
+                                 classification="temporary_read")
+        with (patch.object(time, "time", return_value=parked["retry_at"] + 1),
+              patch.object(self.host, "authorized", side_effect=denied)):
+            self.host.poll()
+        stopped = self.current()
+        self.assertEqual(stopped["blocker_class"], "recovery_exhausted")
+        self.assertEqual(stopped["implementation_left"], parked["implementation_left"])
+        self.assertEqual(stopped["qualification_left"], parked["qualification_left"])
+        self.assertEqual(stopped["inference"], parked["inference"])
+
+    def test_reserved_prerequisite_read_and_delivery_share_one_recovery(self):
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "prerequisite", "issue": 41}])
+        self.delegated(self.proposal(), request, self.review())
+        self.evidence_dependency()
+        outage = rt.AttemptError("Fixture GitHub GET unavailable", "awaiting", True, time.time() + 60,
+                                 classification="temporary_read")
+        with patch.object(self.host, "discover_prerequisite", side_effect=outage):
+            self.host.poll()
+        waiting = self.current()
+        self.assertEqual(waiting["status"], "answered", waiting.get("reason"))
+        index = waiting["progress"]["pending_evidence"]
+        self.assertEqual(waiting["progress"]["evidence_jobs"][index]["attempts"], 0)
+        authorize = self.host.authorized_issue
+
+        def verify(grant):
+            current = self.current()
+            if (current["status"] == "running" and current["progress"].get("evidence_delivery")
+                    and current["progress"]["evidence_jobs"][index]["state"] == "ready"):
+                raise outage
+            return authorize(grant)
+
+        with patch.object(self.host, "authorized_issue", side_effect=verify):
+            self.after_backoff()
+        stopped = self.current()
+        self.assertEqual((stopped["status"], stopped["blocker_class"]), ("blocked", "recovery_exhausted"))
+        self.assertEqual(stopped["checkpoint_recovery"]["subject"], waiting["checkpoint_recovery"]["subject"])
+        self.assertEqual(stopped["checkpoint_recovery"]["attempts"], 1)
+        self.assertGreaterEqual(waiting["implementation_left"], stopped["implementation_left"])
+        self.assertEqual(stopped["inference"], waiting["inference"])
+        self.assertEqual(stopped["progress"]["corrections"], waiting["progress"]["corrections"])
+        self.assertEqual(stopped["progress"]["evidence_jobs"][index]["attempts"], 1)
+        self.host.recover()
+        self.host.poll()
+        self.assertEqual(self.current(), stopped)
+        row = self.inspect_issue()["attempts"][-1]
+        self.assertIn("holy retry", row["next_action"])
+        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=self.number))
+        with (patch.object(self.host, "discover_prerequisite", side_effect=AssertionError("Repeated collection")),
+              patch.object(self.host, "start_planned")):
+            self.host.poll()
+        resumed = self.current()
+        self.assertEqual((resumed["status"], resumed["id"]), ("plan-approved", stopped["id"]))
+        self.assertEqual(resumed["checkpoint_recovery_counts"], stopped["checkpoint_recovery_counts"])
+
+    def test_amendment_evidence_recovery_preserves_candidate_and_resource_budgets(self):
+        requirement = self.review("REQUEST_EVIDENCE", evidence_requests=[
+            {"kind": "qualification", "capabilities": ["ipv4_loopback"]}])
+        amendment = self.proposal(paths=[self.candidate_path, "also.txt"])
+        self.delegated(self.proposal(), requirement, self.review(), self.write_candidate,
+                       self.review("REVISE", A=["Extend the scope"], amend_plan=True), amendment, self.review(),
+                       amendments=True)
+        authorize = self.host.authorized_issue
+
+        def verify(grant):
+            history = self.host.state()["attempts"].get(str(self.number), [])
+            p = history[-1]["progress"] if history else {}
+            if "amendment" in p and "pending_evidence" in p:
+                raise rt.AttemptError("Transient amendment evidence read", "awaiting", True, time.time()+60,
+                                      classification="temporary_read")
+            return authorize(grant)
+
+        with patch.object(self.host, "authorized_issue", side_effect=verify):
+            self.host.poll()
+        parked = self.current()
+        p = parked["progress"]
+        index = p["pending_evidence"]
+        self.assertEqual(parked["status"], "answered", parked.get("reason"))
+        self.assertEqual(p["evidence_jobs"][index]["attempts"], 0)
+        self.assertNotEqual(p["candidate"]["source_tree"], parked["base_tree"])
+        self.assertTrue(self.host.completed_read_checkpoint(parked))
+        damaged = deepcopy(parked)
+        damaged["inference"][-1]["manifest"] = "0"*64
+        self.assertFalse(self.host.completed_read_checkpoint(damaged))
+        for field in ("publication", "writer_output"):
+            self.assertFalse(self.host.completed_read_checkpoint(parked | {field: {}}))
+        with hs.qualification_lock(lambda: None):
+            self.after_backoff()
+        denied = self.current()
+        self.assertEqual(denied["status"], "answered", denied.get("reason"))
+        self.assertEqual(denied["progress"]["evidence_jobs"][index]["attempts"], 0)
+        self.assertEqual(denied["checkpoint_recovery_counts"], parked["checkpoint_recovery_counts"])
+        wake = hs.resource_wait_view(self.host.state(), str(self.number))["next_at"]
+        with patch.object(time, "time", return_value=wake + 1), patch.object(self.host, "start_planned"):
+            self.host.poll()
+        after = self.current()
+        self.assertEqual((after["status"], after["id"]), ("plan-approved", parked["id"]))
+        self.assertEqual(after["progress"]["candidate"], p["candidate"])
+        self.assertEqual(after["progress"]["corrections"], p["corrections"])
+        self.assertEqual(after["qualification_left"], parked["qualification_left"])
+        self.assertEqual(after["progress"]["evidence_jobs"][index]["attempts"], 1)
+        self.assertEqual(len(after["inference"]), len(parked["inference"]) + 1)
+
+    def test_amendment_on_new_tree_can_use_remaining_supplemental_round(self):
+        selectors = [{"kind": "qualification", "capabilities": ["command_resolution"]}]
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=selectors)
+        amendment = self.proposal(paths=[self.candidate_path, "also.txt"])
+        self.delegated(self.proposal(), request, self.review(), self.write_candidate,
+                       self.review("REVISE", A=["Extend the scope"], amend_plan=True), amendment, request,
+                       self.review(), amendments=True)
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        p = record["progress"]
+        requests = [j for j in p["evidence_jobs"] if j["origin"] == "request"]
+        self.assertNotEqual(record["base_tree"], p["candidate"]["source_tree"])
+        self.assertEqual([j["binding"]["tree"] for j in requests], [record["base_tree"], p["candidate"]["source_tree"]])
+        self.assertEqual(requests[0]["progress_key"], requests[1]["progress_key"])
+        self.assertEqual(p["corrections"]["plan"], 1)
+        with self.assertRaisesRegex(rt.AttemptError, "Supplemental evidence rounds exhausted"):
+            self.host.evidence_job(record, selectors, ["python3"], "request")
+
+    def test_evidence_quota_wait_and_stale_admission_cannot_consume_or_rearm_outage(self):
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "prerequisite", "issue": 41}])
+        self.delegated(self.proposal(), request)
+        self.evidence_dependency()
+        reset = time.time() + 600
+        quota = rt.AttemptError("Quota reset pending", "awaiting", True, reset, classification="github_quota")
+        with patch.object(self.host, "discover_prerequisite", side_effect=quota), self.assertRaises(rt.AttemptError):
+            self.host.poll()
+        waiting = self.current()
+        self.assertEqual(waiting["retry_at"], reset)
+        self.assertEqual(waiting["checkpoint_recovery"]["attempts"], 0)
+        failure = rt.AttemptError("Unable to read issue", "awaiting", True, reset + 600, classification="temporary_read")
+        with (patch.object(self.host, "authorized", side_effect=failure),
+              patch.object(time, "time", return_value=reset + 1)):
+            self.host.poll()
+        deferred = self.current()
+        self.assertEqual(deferred["checkpoint_recovery"]["attempts"], 1)
+        self.assertEqual(deferred["implementation_left"], waiting["implementation_left"])
+        self.assertTrue(self.host.record_error(waiting, failure))
+        self.assertEqual(self.current(), deferred)
+        with (patch.object(self.host, "authorized", side_effect=failure),
+              patch.object(time, "time", return_value=deferred["retry_at"] + 1)):
+            self.host.poll()
+        self.assertEqual(self.current()["status"], "blocked")
+        self.assertEqual(self.current()["implementation_left"], waiting["implementation_left"])
+
+    def test_delivery_input_assembled_before_outage_recovers_from_saved_receipt(self):
+        self.delegated(self.proposal(), self.review())
+        app = self.host.app
+
+        def preflight(*args, **kw):
+            if len(self.calls) == 3:
+                raise rt.AttemptError("Temporary read before submission", "awaiting", True, time.time() + 60,
+                                      classification="temporary_read")
+            return app(*args, **kw)
+
+        with patch.object(self.host, "app", side_effect=preflight):
+            self.host.poll()
+        parked = self.current()
+        self.assertEqual(parked["status"], "answered", parked.get("reason"))
+        self.assertNotIn("evidence_input", parked["progress"])
+        self.assertFalse(parked["progress"]["pending"])
+        self.assertEqual(self.inspect_issue()["attempts"][-1]["recovery_operation"], "deliver_evidence")
+        historical = deepcopy(parked)
+        p = historical["progress"]
+        p["evidence_delivery"] = True
+        self.assertEqual(hs.checkpoint_subject(historical), hs.checkpoint_subject(parked))
+        p["evidence_jobs"].append(deepcopy(p["evidence_jobs"][-1]))
+        self.assertFalse(self.host.completed_read_checkpoint(historical))
+        with (patch.object(self.host, "probe_qualification", side_effect=AssertionError("Repeated probe")),
+              patch.object(self.host, "start_planned")):
+            self.after_backoff()
+        self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
+        self.assertEqual(len(self.calls), 4)
+
+    def test_equivalent_turn_in_same_scope_keeps_completed_checkpoint_limit(self):
+        artifact = dict(artifact="intake", owner_action="")
+        self.planning(artifact, KeyboardInterrupt(), self.review("REVISE", A=["Correct the intake"]),
+                      artifact, KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        parked = self.current()
+        with patch.object(time, "time", return_value=parked["retry_at"] + 1):
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            self.host.recover()
+        stopped = self.current()
+        self.assertNotEqual(parked["progress"]["turns"][-1]["turn"], stopped["progress"]["turns"][-1]["turn"])
+        self.assertEqual(stopped["checkpoint_recovery"]["subject"], parked["checkpoint_recovery"]["subject"])
+        self.assertEqual(stopped["blocker_class"], "recovery_exhausted")
+        self.assertEqual(stopped["progress"]["corrections"]["intake"], 1)
+
+    def test_independent_workers_reserve_only_the_original_completed_checkpoint(self):
+        self.planning(dict(artifact="intake", owner_action=""), KeyboardInterrupt(), self.review(),
+                      dict(artifact="plan", owner_action=""), self.review())
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        observed = self.current()
+        ctx = multiprocessing.get_context("fork")
+        rendezvous = ctx.Barrier(2)
+
+        def recover(slot):
+            worker = copy(self.host)
+            worker.slot = slot
+            rendezvous.wait(10)
+            worker.recover()
+
+        workers = [ctx.Process(target=recover, args=(slot,)) for slot in (0, 1)]
+        for worker in workers:
+            worker.start()
+        try:
+            for worker in workers:
+                worker.join(10)
+                self.assertEqual(worker.exitcode, 0)
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join()
+        reserved = self.current()
+        self.assertEqual(reserved["status"], "answered")
+        self.assertEqual(reserved["id"], observed["id"])
+        self.assertEqual(reserved["checkpoint_recovery"]["attempts"], 1)
+        self.assertEqual(reserved["inference"], observed["inference"])
+        # A stale observer from even the owning worker cannot replace its own handoff.
+        self.host.record_error(observed, rt.AttemptError("Stopped", "interrupted"), recovering=True)
+        self.assertEqual(self.current(), reserved)
+        self.after_backoff()
+        self.assertEqual(self.current()["status"], "plan-approved")
+        self.assertEqual(len(self.calls), 4)
 
     def test_native_allowance_wait_before_first_submission(self):
         def wait(previous, save, **options):
@@ -959,13 +1544,13 @@ class HS5Tests(unittest.TestCase):
             self.host.poll()
         self.host.recover()
         first = self.host.state()["attempts"]["42"][0]
-        self.assertEqual(first["status"], "interrupted")
+        self.assertEqual(first["status"], "answered")
         self.assertNotIn("approved_plan", first["progress"])
-        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
-        self.host.poll()
+        self.after_backoff()
         last = self.host.state()["attempts"]["42"][-1]
         self.assertEqual(last["status"], "plan-approved", last)
         self.assertEqual(last["thread"], first["thread"])
+        self.assertEqual(last["id"], first["id"])
         self.assertEqual(self.calls[-1].open.call_args.args[0], first["reviewer_thread"])
         self.assertIn("review this plan", self.calls[-1].implement.call_args.args[0])
         self.assertEqual(len(self.calls), 4)
@@ -1169,8 +1754,7 @@ class HS5Tests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.host.poll()
         self.host.recover()
-        hs.update_controls(self.host, SimpleNamespace(action="retry", issue=42))
-        self.host.poll()
+        self.after_backoff()
         record = self.host.state()["attempts"]["42"][-1]
         self.assertEqual(record["status"], "draft-ready", record.get("reason"))
         self.assertEqual(len(self.calls), 8)
@@ -1217,13 +1801,13 @@ class HS5Tests(unittest.TestCase):
         return grant
 
     def publication(self, *answers, budget=1, automatic=False, capacity=1, reopen=True, delegated=False,
-                    amendments=False, prerequisites=None, commands=None):
+                    amendments=False, prerequisites=None, commands=None, plan_reads=()):
         steps = (self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL), *answers)
-        host, hub = self.host, self.host.github
+        host = self.host
         host.config["backlog"] = capacity
         if delegated:
             automatic = True
-            self.delegated(self.proposal(), self.review(), *steps, amendments=amendments)
+            self.delegated(self.proposal(), *plan_reads, self.review(), *steps, amendments=amendments)
         elif automatic:
             self.planning(dict(artifact="intake", owner_action=""), self.review(),
                           dict(artifact="plan", owner_action=""), self.review(), *steps)
@@ -1250,6 +1834,10 @@ class HS5Tests(unittest.TestCase):
             self.authorize(dict(grant, candidate_sha256="b"*64))
         if not automatic:
             self.authorize(grant)
+        self.simulate_github_publication(self.draft["branch"])
+
+    def simulate_github_publication(self, branch):
+        host, hub = self.host, self.host.github
         host.publisher = lambda: hub
         self.ref = None
         self.crash = None
@@ -1257,7 +1845,6 @@ class HS5Tests(unittest.TestCase):
         self.transitions = []
         self.pr = None
         hub.details["/commits/master"] = {"sha": host.base}
-        branch = self.draft["branch"]
         pull = f"/pulls/{self.pr_number}"
 
         def request(method, path, body=None, **options):
@@ -3261,9 +3848,463 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual(self.current()["status"], "blocked")
         self.assertFalse(Path(blocked["workspace"]).exists())
         self.assertEqual(len(self.calls), 4)
-        self.assertIsNone(self.inspect_issue()["attempts"][-1]["next_action"])
+        row = self.inspect_issue()["attempts"][-1]
+        self.assertEqual(row["recovery"], "operator_required")
+        self.assertIn("holy health", row["next_action"])
+        self.assertNotIn("--review-evidence-recheck", row["next_action"])
         with self.assertRaises(rt.AttemptError):
             host.recover_plan_review(self.number, request, recheck=True)
+
+    def test_failed_restored_candidate_has_one_bound_recheck_and_fresh_independent_review(self):
+        entered = []
+        def sentinel(workspace):
+            entered.append(workspace)
+            raise KeyboardInterrupt
+        self.restored_command_fixture(self.review(), sentinel)
+        blocked = self.current()
+        self.assertEqual(blocked["reason"], hs.PLAN_QUALIFICATION_UNAVAILABLE)
+        p = blocked["progress"]
+        review, job = p["turns"][-1], p["evidence_jobs"][-1]
+        request = dict(attempt=blocked["id"], review=review["sha256"])
+        self.assertEqual(self.inspect_issue()["attempts"][-1]["recovery"], "evidence-recheck")
+        path = Path(blocked["workspace"]) / self.candidate_path
+        original = path.read_bytes()
+        path.write_bytes(original + b"drift")
+        with self.assertRaisesRegex(rt.AttemptError, "Source or index changed"):
+            self.host.recover_plan_review(self.number, request, recheck=True)
+        path.write_bytes(original)
+        self.assertEqual(self.current(), blocked)
+        with patch.object(self.host, "capability_environment", return_value="b"*64):
+            self.host.recover_plan_review(self.number, request, recheck=True)
+            with self.assertRaises(rt.AttemptError):
+                self.host.recover_plan_review(self.number, request, recheck=True)
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            after = fresh["progress"]
+            self.assertEqual(after["candidate"], p["candidate"])
+            self.assertEqual(after["corrections"], p["corrections"])
+            self.assertEqual(after["turns"][-2], review)
+            self.assertEqual(after["turns"][-1]["thread"], blocked["reviewer_thread"])
+            self.assertEqual(after["turns"][-1]["evidence_input"]["coverage"]["ipv4_loopback"]["status"], "verified")
+            self.assertEqual(after["evidence_jobs"][-1]["previous_receipts"], [job["receipt"]])
+            self.assertEqual(len(fresh["inference"]), len(blocked["inference"]) + 1)
+            self.assertEqual(fresh["qualification_left"], blocked["qualification_left"])
+            hs.workflow.verify_decisions(fresh, self.host.record_answers(fresh))
+            self.assertFalse(entered)
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            self.assertEqual(entered, [Path(blocked["workspace"])])
+
+    def waiting_plan(self, *following, named=True):
+        self.host.config.update(implementation_seconds=180, qualification_seconds=120)
+        plan = self.proposal(commands=[["python3", "-I", "network_test.py"]])
+        responses = [plan]
+        if named:
+            request = dict(kind="qualification", capabilities=["ipv4_loopback"])
+            responses += [self.review("REVISE", A=["Correct scope"], B=["Verify the runner"]),
+                          plan | {"evidence_requests": [request]}, plan | {"artifact": "Corrected plan"}]
+        self.delegated(*responses, self.review(), *following)
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        accepted = self.current()
+        self.assertEqual(accepted["status"], "plan-approved", accepted.get("reason"))
+        return accepted
+
+    def assert_automatic_refresh_reserved(self, accepted):
+        current = self.current()
+        p = current["progress"]
+        review = accepted["progress"]["turns"][-1]
+        self.assertEqual(current["status"], "answered", current.get("reason"))
+        job = p["evidence_jobs"][p["pending_evidence"]]
+        self.assertEqual((job["state"], job["reassessment"]["turn"]), ("queued", review["turn"]))
+        self.assertIn(job["previous_receipts"][0]["sha256"], review["evidence_input"]["receipts"])
+        self.assertEqual(len(job["previous_receipts"]), 1)
+        self.assertEqual(len(p["evidence_jobs"]), len(accepted["progress"]["evidence_jobs"]))
+        self.assertEqual(p["turns"], accepted["progress"]["turns"])
+        self.assertEqual(current["inference"], accepted["inference"])
+        self.assertEqual(current["approved"], accepted["approved"])
+        self.assertEqual((current["thread"], current["reviewer_thread"]), (accepted["thread"], accepted["reviewer_thread"]))
+        self.assertLessEqual(current["implementation_left"], accepted["implementation_left"])
+        row = self.inspect_issue()["attempts"][-1]
+        self.assertEqual(row["recovery"], "automatic", row.get("next_action"))
+        self.assertEqual(row["recovery_operation"], "collect_evidence")
+        self.assertFalse(row["owner_decision_required"])
+        return current
+
+    def test_restored_measurement_expiry_at_admission_uses_the_same_recheck(self):
+        self.restored_command_fixture(self.review(), available=True)
+        accepted = self.current()
+        p = accepted["progress"]
+        review = p["turns"][-1]
+        with patch.object(time, "time", return_value=review["evidence_input"]["at"] + 1801):
+            self.host.poll()
+            queued = self.assert_automatic_refresh_reserved(accepted)
+            self.assertEqual(queued["progress"]["candidate"], p["candidate"])
+            self.host.recover()
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+        fresh = self.current()
+        self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+        self.assertEqual(fresh["progress"]["turns"][-1]["subject"], review["subject"])
+        self.assertEqual(fresh["progress"]["turns"][-1]["thread"], accepted["reviewer_thread"])
+        self.assertEqual(fresh["progress"]["corrections"], p["corrections"])
+
+    def test_continuous_requirement_expires_and_is_refreshed_once_on_the_original_worker(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        accepted = self.waiting_plan(self.review(), writable)
+        p = accepted["progress"]
+        decision = p["turns"][-1]
+        now = decision["evidence_input"]["at"] + 1801
+        with patch.object(time, "time", return_value=now):
+            row = self.inspect_issue()["attempts"][-1]
+            self.assertEqual(row["requested_capabilities"]["ipv4_loopback"], "expired")
+            self.assertEqual(row["recovery"], "automatic")
+            with patch.object(self.host, "slot", 1):
+                self.host.poll()
+            self.assertEqual(self.current(), accepted)
+            self.host.poll()
+            queued = self.assert_automatic_refresh_reserved(accepted)
+            with self.assertRaises(rt.AttemptError):
+                self.host.start_planned(deepcopy(accepted), self.host.evidence_dir(accepted))
+            self.assertEqual(self.current(), queued)
+            self.host.recover()
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            review = fresh["progress"]["turns"][-1]
+            self.assertEqual(review["evidence_input"]["coverage"]["ipv4_loopback"]["observed_at"], now)
+            self.assertNotEqual(review["turn"], decision["turn"])
+            self.assertEqual(review["subject"], decision["subject"])
+            self.assertEqual(fresh["progress"]["turns"][:-1], p["turns"])
+            self.assertEqual(fresh["progress"]["corrections"], p["corrections"])
+            hs.workflow.verify_decisions(fresh, self.host.record_answers(fresh))
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            writable.assert_called_once_with(Path(accepted["workspace"]))
+
+    def test_second_expiry_of_reassessed_readiness_requires_intervention(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        accepted = self.waiting_plan(self.review(), writable, named=False)
+        now = accepted["progress"]["turns"][-1]["evidence_input"]["at"] + 1801
+        with patch.object(time, "time", return_value=now):
+            self.host.poll()
+            self.assert_automatic_refresh_reserved(accepted)
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+        refreshed = self.current()
+        self.assertEqual(refreshed["status"], "plan-approved", refreshed.get("reason"))
+        with patch.object(time, "time", return_value=now + 1801):
+            self.host.poll()
+            self.host.recover()
+            self.host.poll()
+            stopped = self.current()
+            self.assertEqual((stopped["status"], stopped["blocker_class"]), ("blocked", "recovery_exhausted"))
+            self.assertEqual(stopped["inference"], refreshed["inference"])
+            self.assertEqual(stopped["progress"]["evidence_jobs"], refreshed["progress"]["evidence_jobs"])
+            row = self.inspect_issue()["attempts"][-1]
+            self.assertEqual(row["recovery"], "operator_required")
+            self.assertNotIn("--review-evidence-recheck", row["next_action"])
+            writable.assert_not_called()
+
+    def test_expired_review_request_preserves_original_and_refreshed_supplemental_inputs(self):
+        names = ["ipv4_loopback", "local_socketpair"]
+        requests = [self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])])
+                    for name in names]
+        writable = Mock(side_effect=KeyboardInterrupt)
+        self.host.config.update(implementation_seconds=180, qualification_seconds=120)
+        self.delegated(self.proposal(), *requests, self.review(), self.review(), writable)
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        accepted = self.current()
+        self.assertEqual(accepted["status"], "plan-approved", accepted.get("reason"))
+        p = accepted["progress"]
+        decision = p["turns"][-1]
+        self.assertEqual(len(decision["supplemental_evidence"]), len(requests))
+        now = decision["evidence_input"]["at"] + 1801
+        with patch.object(time, "time", return_value=now):
+            self.host.poll()
+            self.assert_automatic_refresh_reserved(accepted)
+            self.host.recover()
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            after = fresh["progress"]
+            self.assertEqual(after["turns"][:-1], p["turns"])
+            self.assertEqual(after["turns"][-1]["subject"], decision["subject"])
+            for name in names:
+                self.assertEqual(after["turns"][-1]["evidence_input"]["coverage"][name]["observed_at"], now)
+            answers = self.host.record_answers(fresh)
+            hs.workflow.verify_decisions(fresh, answers)
+            replay = deepcopy(fresh)
+            replay["progress"]["approved_plan_review"] = p["approved_plan_review"]
+            hs.workflow.verify_decisions(replay, answers)
+            invalid = deepcopy(fresh)
+            invalid["progress"]["turns"][-1]["evidence_input"]["receipts"].reverse()
+            with self.assertRaises(rt.AttemptError):
+                hs.workflow.verify_decisions(invalid, answers)
+            self.assertEqual(len(fresh["inference"]), len(accepted["inference"]) + 1)
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+            writable.assert_called_once_with(Path(accepted["workspace"]))
+
+    def test_consumed_explicit_receipt_prevents_an_unusable_refresh(self):
+        name, host = "ipv4_loopback", self.host
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])])
+        self.delegated(self.proposal(), request, self.review(), self.fail)
+        probe = host.probe_qualification
+        def unavailable(*args, **kwargs):
+            if name in (kwargs.get("capabilities") or ()):
+                return dict(result="unavailable", families=["python3"], observed_at=time.time(), checks=[])
+            return probe(*args, **kwargs)
+        with patch.object(host, "probe_qualification", side_effect=unavailable):
+            host.poll()
+        stopped = self.current()
+        self.assertEqual(stopped["status"], "blocked")
+        host.recover_plan_review(self.number, dict(attempt=stopped["id"], review=stopped["progress"]["turns"][-1]["sha256"]),
+                                 recheck=True)
+        with patch.object(host, "start_planned"):
+            host.poll()
+        accepted = self.current()
+        self.assertEqual(accepted["status"], "plan-approved", accepted.get("reason"))
+        with patch.object(time, "time", return_value=accepted["progress"]["turns"][-1]["evidence_input"]["at"] + 1801):
+            with patch.object(host, "probe_qualification", side_effect=self.fail):
+                host.poll()
+                host.recover()
+                host.poll()
+            exhausted = self.current()
+            self.assertEqual(exhausted["blocker_class"], "recovery_exhausted")
+            self.assertEqual(exhausted["progress"]["evidence_jobs"], accepted["progress"]["evidence_jobs"])
+            self.assertEqual(exhausted["inference"], accepted["inference"])
+
+    def test_expiry_refresh_that_measures_failure_stops_before_review_or_write(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        accepted = self.waiting_plan(writable)
+        with patch.object(time, "time", return_value=accepted["progress"]["turns"][-1]["evidence_input"]["at"] + 1801):
+            self.host.poll()
+            self.assert_automatic_refresh_reserved(accepted)
+            unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(), checks=[])
+            with patch.object(self.host, "probe_qualification", return_value=unavailable) as probe:
+                self.host.poll()
+                self.host.recover()
+                self.host.poll()
+                probe.assert_called_once()
+            stopped = self.current()
+            self.assertEqual(stopped["status"], "blocked")
+            self.assertEqual(stopped["inference"], accepted["inference"])
+            row = self.inspect_issue()["attempts"][-1]
+            self.assertEqual(row["recovery"], "operator_required")
+            self.assertIn("ipv4_loopback", row["unresolved_capabilities"])
+            writable.assert_not_called()
+
+    def test_expiry_reservation_cannot_outlive_its_grant(self):
+        accepted = self.waiting_plan(self.fail)
+        with patch.object(time, "time", return_value=accepted["progress"]["turns"][-1]["evidence_input"]["at"] + 1801):
+            self.host.poll()
+            queued = self.assert_automatic_refresh_reserved(accepted)
+            with self.host.ledger.transaction(write=True) as state:
+                del state["approvals"][str(self.number)]
+            with patch.object(self.host, "probe_qualification", side_effect=self.fail):
+                self.host.recover()
+                self.host.poll()
+                self.host.poll()
+            retained = self.current()
+            self.assertEqual(retained["inference"], queued["inference"])
+            self.assertEqual(retained["progress"]["evidence_jobs"], queued["progress"]["evidence_jobs"])
+            row = self.inspect_issue()["attempts"][-1]
+            self.assertEqual(row["blocker_class"], "authorization")
+            self.assertNotEqual(row["recovery"], "automatic")
+
+    def test_expired_hosted_amendment_gets_fresh_review_without_republishing(self):
+        self.host.config.update(implementation_seconds=300, qualification_seconds=300)
+        name = "ipv4_loopback"
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])])
+        original = self.proposal()["scope"]
+        amended = self.proposal(paths=original["paths"] + ["fixture.snap"], commands=original["commands"] + [["make", "check"]])
+        writable = Mock(side_effect=KeyboardInterrupt)
+        self.publication(self.review("NOT READY", A=["Add snapshot"], amend_plan=True), amended,
+                         self.review(), self.review(), writable, delegated=True, amendments=True, plan_reads=[request])
+        self.host.poll()
+        self.hosted("failure")
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        accepted = self.current()
+        self.assertEqual(accepted["status"], "plan-approved", accepted.get("reason"))
+        writes = list(self.writes)
+        p = accepted["progress"]
+        now = p["turns"][-1]["evidence_input"]["at"] + 1801
+        with patch.object(time, "time", return_value=now):
+            self.host.poll()
+            queued = self.assert_automatic_refresh_reserved(accepted)
+            self.assertEqual(queued["publication"], accepted["publication"])
+            self.host.recover()
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            self.assertEqual(fresh["progress"]["candidate"], p["candidate"])
+            self.assertEqual(fresh["progress"]["corrections"], p["corrections"])
+            self.assertEqual(fresh["progress"]["turns"][-1]["evidence_input"]["coverage"][name]["observed_at"], now)
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+        self.assertEqual(self.writes, writes)
+        writable.assert_called_once_with(Path(accepted["workspace"]))
+
+    def test_restored_runner_change_after_receipt_selection_requires_fresh_review(self):
+        self.restored_command_fixture(self.review(), available=True)
+        accepted = self.current()
+        decision = accepted["progress"]["turns"][-1]
+        original_context, reports = self.host.evidence_context, self.host.evidence_reports
+        changed = False
+
+        def select(record, folder):
+            nonlocal changed
+            result = reports(record, folder)
+            changed = True
+            return result
+
+        def context(record):
+            value = original_context(record)
+            return value | {"runner": "b"*64} if changed else value
+
+        with patch.object(self.host, "evidence_context", side_effect=context), patch.object(self.host, "evidence_reports", side_effect=select):
+            self.host.poll()
+            stopped = self.current()
+            self.assertEqual(stopped["reason"], hs.PLAN_QUALIFICATION_UNAVAILABLE)
+            self.assertEqual(stopped["inference"], accepted["inference"])
+            self.host.recover_plan_review(self.number, dict(attempt=accepted["id"], review=decision["sha256"]), recheck=True)
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            proof = fresh["progress"]["turns"][-1]["evidence_input"]
+            self.assertEqual(proof["runner"], "b"*64)
+            self.assertEqual(proof["environment"], decision["evidence_input"]["environment"])
+            self.assertEqual(proof["coverage"]["ipv4_loopback"]["status"], "verified")
+            self.assertEqual(len(fresh["inference"]), len(accepted["inference"]) + 1)
+            hs.workflow.verify_decisions(fresh, self.host.record_answers(fresh))
+
+    def assert_deferred_restored_writer_rechecks(self, writable, *, amendment):
+        host, accepted = self.host, self.current()
+        p = accepted["progress"]
+        review = p["turns"][-1]
+        workload = host.workload
+
+        def pressure(op, category, **options):
+            if op == "implementation writer" and not options.get("check_only"):
+                raise rt.ResourceWait(op, category, "pressure", "Deferred actual writer")
+            return workload(op, category, **options)
+
+        with patch.object(host, "workload", side_effect=pressure):
+            host.poll()
+        parked = self.current()
+        self.assertEqual((parked["status"], parked["progress"]["stage"]), ("answered", "implementation"), parked.get("reason"))
+        self.assertTrue(parked["parked_writer"])
+        self.assertEqual(parked["inference"], accepted["inference"])
+        workspace = Path(parked["workspace"])
+        inode = workspace.stat().st_ino
+        host.recover()
+        with patch.object(time, "time", return_value=review["evidence_input"]["at"] + 1802):
+            host.poll()
+            queued = self.assert_automatic_refresh_reserved(parked)
+            self.assertEqual(queued["progress"].get("amendment"), p.get("amendment"))
+            self.assertEqual(queued["progress"].get("candidate"), p.get("candidate"))
+            writable.assert_not_called()
+            if not amendment:
+                # The expired check was reserved before the ordinary workspace changed.
+                # Revalidate ownership and content before any read-only recovery work.
+                unreviewed = workspace / "unexpected.txt"
+                unreviewed.write_text("changed")
+                with self.assertRaisesRegex(rt.AttemptError, "workspace source or index"):
+                    host.run_workflow(queued, host.authorized_issue(queued["approved"]), queued["dependencies"],
+                                      host.evidence_dir(queued), True)
+                self.assertEqual(self.current()["inference"], queued["inference"])
+                unreviewed.unlink()
+            with patch.object(host, "start_planned"):
+                host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            self.assertEqual(fresh["progress"]["turns"][-1]["subject"], review["subject"])
+            self.assertEqual(fresh["progress"]["corrections"], parked["progress"]["corrections"])
+            self.assertEqual(fresh["qualification_left"], accepted["qualification_left"])
+            self.assertEqual(fresh["approved"], accepted["approved"])
+            writable.assert_not_called()
+            with self.assertRaises(KeyboardInterrupt):
+                host.poll()
+            writable.assert_called_once_with(workspace)
+            self.assertEqual(workspace.stat().st_ino, inode)
+
+    def test_amended_first_writer_rechecks_after_resource_deferral_and_restart(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        self.restored_command_fixture(self.review(), writable, available=True)
+        self.assert_deferred_restored_writer_rechecks(writable, amendment=True)
+
+    def test_replanned_first_writer_reuses_only_verified_unstarted_workspace_after_recheck(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        self.prerequisite_replan_fixture(self.review(), writable)
+        self.assert_deferred_restored_writer_rechecks(writable, amendment=False)
+
+    def test_restored_runner_drift_during_native_open_cannot_submit_writer(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        self.restored_command_fixture(writable, available=True)
+        accepted = self.current()
+        host, changed = self.host, False
+        app, context = host.app, host.evidence_context
+
+        def launch(*args, **kwargs):
+            server = app(*args, **kwargs)
+            if kwargs["development"]:
+                open_thread = server.open.side_effect
+                def change_runner(*args, **kwargs):
+                    nonlocal changed
+                    result = open_thread(*args, **kwargs)
+                    changed = True
+                    return result
+                server.open.side_effect = change_runner
+            return server
+
+        def runner(record):
+            original = context(record)
+            return original | {"runner": "b"*64} if changed else original
+
+        with patch.object(host, "app", side_effect=launch), patch.object(host, "evidence_context", side_effect=runner):
+            host.poll()
+            stopped = self.current()
+            self.assertTrue(changed)
+            self.assertEqual(stopped["reason"], hs.PLAN_QUALIFICATION_UNAVAILABLE)
+            self.assertFalse(stopped["progress"]["pending"])
+            self.assertEqual(stopped["inference"], accepted["inference"])
+            self.assertEqual(stopped["progress"]["corrections"], accepted["progress"]["corrections"])
+            self.assertIsNotNone(host.evidence_recheck(stopped, accepted["progress"]["turns"][-1]["sha256"]))
+            writable.assert_not_called()
+
+    def test_submitted_restored_writer_reconciles_after_measurement_expiry(self):
+        def finish_interrupted(workspace):
+            self.calls[-1].finish.side_effect = KeyboardInterrupt
+            return self.write_candidate(workspace)
+        self.restored_command_fixture(finish_interrupted, self.fail, self.review("BLOCKED", A=["Further work required"]),
+                                      available=True)
+        accepted = self.current()
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        pending = self.current()
+        native = pending["inference"][-1]
+        self.assertTrue(pending["progress"]["pending"])
+        self.assertTrue(native["writable"])
+        self.assertEqual(native["outcome"], "completed")
+        filename = f"workflow-{native['number']}.json"
+        result = (self.host.evidence_dir(pending) / filename).read_text()
+        self.native = dict(id=native["turn"], status="completed", items=[dict(type="agentMessage", phase="final_answer", text=result)])
+        self.host.recover()
+        with patch.object(time, "time", return_value=accepted["progress"]["turns"][-1]["evidence_input"]["at"] + 1802):
+            self.host.poll()
+        after = self.current()
+        self.assertEqual(after["status"], "blocked", after.get("reason"))
+        self.assertEqual(after["progress"]["turns"][-2]["turn"], native["turn"])
+        self.assertEqual(after["progress"]["turns"][-1]["verdict"], "BLOCKED")
+        self.calls[-2].implement.assert_not_called()
 
     def test_repaired_proactive_qualification_still_requires_independent_approval(self):
         host = self.host
@@ -3280,7 +4321,7 @@ class HS5Tests(unittest.TestCase):
 
     def test_retained_qualification_recovery_supersedes_failed_proactive_observation(self):
         host = self.host
-        self.delegated(self.proposal(), self.review("BLOCKED", B=["Verify the qualification runner"]), self.review())
+        self.delegated(self.proposal(), self.review("BLOCKED", B=["Verify the qualification runner"]), self.review(), self.review())
         unavailable = dict(result="unavailable", families=["python3"], observed_at=time.time(), checks=[])
         with patch.object(host, "probe_qualification", return_value=unavailable):
             host.poll()
@@ -3292,6 +4333,17 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual(self.current()["status"], "plan-approved", self.current().get("reason"))
         evidence = self.inspect_issue()["attempts"][-1]["evidence"]
         self.assertEqual([row["results"][0]["applicability"] for row in evidence], ["superseded", "current"])
+        accepted = self.current()
+        decision = accepted["progress"]["turns"][-1]
+        with patch.object(time, "time", return_value=decision["evidence_input"]["at"] + 1801):
+            host.poll()
+            self.assert_automatic_refresh_reserved(accepted)
+            with patch.object(host, "start_planned"):
+                host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            self.assertEqual(fresh["progress"]["turns"][:-1], accepted["progress"]["turns"])
+            hs.workflow.verify_decisions(fresh, host.record_answers(fresh))
 
     def test_request_after_failed_proactive_probe_has_a_bounded_recheck(self):
         host = self.host
@@ -3388,7 +4440,8 @@ class HS5Tests(unittest.TestCase):
             self.host.owner_question(self.host.state(), self.number)
         row = self.inspect_issue()["attempts"][-1]
         self.assertEqual(row["owner_decision_status"], "unavailable")
-        self.assertIsNone(row["next_action"])
+        self.assertIn("holy logs", row["next_action"])
+        self.assertNotIn("holy question", row["next_action"])
 
     def test_retained_plan_review_recovers_incident_without_replaying_intake(self):
         host = self.host
@@ -3597,18 +4650,639 @@ class HS5Tests(unittest.TestCase):
         invalid = self.host.discover_prerequisite(issue, base, {"kind": "prerequisite", "issue": 40}, lambda: None)
         self.assertEqual(invalid["result"], "not-an-issue")
 
-    def test_duplicate_evidence_request_stops_without_another_turn(self):
-        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "qualification"}])
-        self.delegated(self.proposal(), request)
+    def test_mixed_plan_review_writer_reconciles_missing_loopback(self):
+        plan = self.proposal()
+        current = {"kind": "qualification"}
+        loopback = dict(current, capabilities=["ipv4_loopback"])
+        review = self.review("REVISE", A=["Correct media query matching", "Preserve element styles"],
+                             B=["Verify isolated IPv4 loopback communication"])
+        self.delegated(plan, review, plan | {"evidence_requests": [current]},
+                       plan | {"evidence_requests": [loopback]}, plan | {"artifact": "independently revised scope"}, self.review())
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        self.assertEqual(record["progress"]["corrections"]["plan"], 1)
+        self.assertEqual(len(self.calls), 8)
+        for index in (4, 5, 6):
+            self.assertIn("Correct media query matching", self.calls[index].implement.call_args.args[0])
+            self.assertEqual(self.calls[index].open.call_args.args[0], record["thread"])
+        self.assertIn("ipv4_loopback", self.calls[6].implement.call_args.args[0])
+        self.assertEqual(self.calls[7].open.call_args.args[0], record["reviewer_thread"])
+        self.assertEqual(record["inference"][7]["evidence_input"]["coverage"]["ipv4_loopback"]["status"], "verified")
+        self.host.record_answers(record)
+
+    def test_capability_obligation_survives_two_independent_corrections(self):
+        plan = self.proposal()
+        name = "ipv4_loopback"
+        request = plan | {"evidence_requests": [dict(kind="qualification", capabilities=[name])]}
+        self.delegated(plan, self.review("REVISE", A=["Correct matching"], B=["Verify loopback"]), request,
+                       plan | {"artifact": "Second plan"}, self.review("REVISE", A=["Preserve styles"]),
+                       plan | {"artifact": "Third plan"}, self.review())
+        probe = self.host.probe_qualification
+        seen = []
+        def observe(*args, **kwargs):
+            result = probe(*args, **kwargs)
+            if row := result["observations"].get(name):
+                if seen:
+                    row.update(status="failed", checks=[dict(check=name, status="failed")])
+                    result.update(result="unavailable", checks=[c for r in result["observations"].values() for c in r["checks"]])
+                seen.append(row["status"])
+            return result
+        with patch.object(self.host, "probe_qualification", side_effect=observe), patch.object(self.host, "start_planned") as launch:
+            self.host.poll()
+        record = self.current()
+        p = record["progress"]
+        self.assertEqual(seen, ["verified", "failed", "failed"])
+        self.assertEqual(record["status"], "blocked")
+        self.assertNotIn("approved_plan", p)
+        self.assertEqual(p["corrections"]["plan"], 2)
+        launch.assert_not_called()
+        self.assertEqual(p["turns"][-1]["evidence_input"]["coverage"][name]["status"], "failed")
+        answers = self.host.record_answers(record)
+        p["approved_plan"] = len(p["turns"])-2
+        p["scope"] = answers[p["approved_plan"]]["scope"]
+        with self.assertRaisesRegex(rt.AttemptError, "complete capability evidence"):
+            hs.workflow.verify_decisions(record, answers)
+        with self.assertRaisesRegex(rt.AttemptError, "complete capability evidence"):
+            self.host.record_answers(record)
+
+    def test_expired_retained_observation_does_not_override_new_review_at_admission(self):
+        plan = self.proposal()
+        name = "ipv4_loopback"
+        self.delegated(plan, self.review("BLOCKED", B=["Verify the runner"]),
+                       self.review("REVISE", A=["Correct qualification coverage"]), plan | {"artifact": "Corrected coverage"},
+                       self.review(), self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        self.host.poll()
+        before = self.current()
+        self.host.recover_plan_review(self.number, dict(attempt=before["id"], review=before["progress"]["turns"][-1]["sha256"],
+                                                       selectors=[dict(kind="qualification", capabilities=[name])]))
+        app = self.host.app
+        def stop_after_review(*args, **kwargs):
+            if len(self.calls) == 5:
+                raise KeyboardInterrupt
+            return app(*args, **kwargs)
+        with patch.object(self.host, "app", side_effect=stop_after_review), self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        self.host.recover()
+        with patch.object(time, "time", return_value=time.time()+1801):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "publishing", record.get("reason"))
+        p = record["progress"]
+        final = p["turns"][hs.workflow.approval_pair(p, "plan")[1]]["evidence_input"]
+        self.assertEqual(final["coverage"][name]["status"], "verified")
+        self.assertEqual(final["required_capabilities"], [name])
+        self.assertEqual(p["corrections"]["plan"], 1)
+        hs.workflow.verify_draft(record, self.host.record_answers(record))
+
+    def test_writer_requests_capability_before_first_plan_review(self):
+        name = "ipv4_loopback"
+        original = self.proposal(commands=[["python3", "-I", "network_test.py"]])
+        successor = self.proposal(commands=[["make", "check"]])
+        self.delegated(original | {"evidence_requests": [dict(kind="qualification", capabilities=[name])]},
+                       original, self.review("REVISE", B=["Change the test commands"]), successor, self.review())
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        p = record["progress"]
+        for index, families in ((3, ["python3"]), (4, ["python3"]), (6, ["make"])):
+            step = p["turns"][index]
+            evidence = step["evidence_input"]
+            self.assertEqual(evidence["required_capabilities"], [name])
+            self.assertEqual(evidence["families"], families)
+            self.assertEqual(evidence["coverage"][name]["status"], "verified")
+            self.assertEqual(evidence["capability_subject"], None if index == 3 else p["turns"][index-1]["sha256"])
+        self.host.record_answers(record)
+        job = next(j for j in p["evidence_jobs"] if j["origin"] == "request")
+        job["binding"]["after_ordinal"] += 1
+        with self.assertRaisesRegex(rt.AttemptError, "does not match the saved request"):
+            self.host.record_answers(record)
+        p["evidence_jobs"].remove(job)
+        with self.assertRaises(rt.AttemptError):
+            self.host.record_answers(record)
+
+    def test_writer_delivery_uses_request_command_family_and_preserves_review_scope(self):
+        old = self.proposal(commands=[["python3", "-I", "network_test.py"]])
+        proposed = self.proposal(commands=[["make", "check"]])
+        name = "ipv4_loopback"
+        request = proposed | {"evidence_requests": [dict(kind="qualification", capabilities=[name])]}
+        self.delegated(old, self.review("REVISE", A=["Repair missing coverage"]), request,
+                       old | {"artifact": "Revised without changing the checks"}, self.review(retired_capabilities=[name]))
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        self.assertIn("retirement", record["reason"])
+        p = record["progress"]
+        proof = p["turns"][-2]["evidence_input"]
+        self.assertEqual(proof["families"], ["make"])
+        self.assertEqual(proof["coverage"][name]["status"], "verified")
+        self.assertEqual(proof["capability_subject"], p["turns"][2]["sha256"])
+        self.host.record_answers(record)
+        proof["families"] = ["python3"]
+        with self.assertRaisesRegex(rt.AttemptError, "submitted qualification scope|submitted observations|measurements"):
+            self.host.answers(p)
+
+    def test_rejected_plan_cannot_record_a_historical_capability_retirement(self):
+        name = "ipv4_loopback"
+        source = self.proposal(commands=[["python3", "-I", "network_test.py"]])
+        revised = self.proposal(commands=[["make", "check"]])
+        self.delegated(source, self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])]),
+                       self.review("REVISE", A=["Replace unsuitable tests"]), revised,
+                       self.review(retired_capabilities=[name], required_prerequisites=[37]))
         self.host.poll()
         record = self.current()
         self.assertEqual(record["status"], "blocked")
-        self.assertIn("already supplied", record["reason"])
-        self.assertEqual(len(self.calls), 4)
-        self.assertEqual(len(record["progress"]["evidence_jobs"]), 1)
+        self.assertIn("unverified prerequisite", record["reason"])
+        p = record["progress"]
+        self.assertNotIn("approved_plan", p)
+        answers = self.host.record_answers(record)
+        self.assertEqual(hs.planning_capabilities(p, len(p["turns"]), answers), [name])
+        p["turns"][-1]["retired_capabilities"] = [name]
+        with self.assertRaisesRegex(rt.AttemptError, "Missing admitted independent plan decision"):
+            self.host.record_answers(record)
+
+    def test_amendment_keeps_surviving_obligations_and_accepted_retirement(self):
+        names = ["ipv4_loopback", "local_socketpair"]
+        plan = self.proposal(commands=[["python3", "-I", "-c", "print('socket')"]])
+        replacement = self.proposal()
+        amendment = self.proposal(paths=[self.candidate_path, "also.txt"])
+        self.delegated(plan, self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=names)]),
+                       self.review("REVISE", A=["Replace missing test"]), replacement,
+                       self.review(retired_capabilities=[names[1]]), self.write_candidate,
+                       self.review("REVISE", A=["Extend the scope"], amend_plan=True), amendment, self.review(), amendments=True)
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        p = record["progress"]
+        self.assertIn("amendment", p)
+        proof = p["turns"][-1]["evidence_input"]
+        self.assertEqual(proof["tree"], p["candidate"]["source_tree"])
+        self.assertEqual(proof["required_capabilities"], [names[0]])
+        self.assertEqual(proof["coverage"][names[0]]["status"], "verified")
+        self.assertNotIn(names[1], proof["coverage"])
+        hs.workflow.verify_decisions(record, self.host.record_answers(record))
+
+    def restored_command_fixture(self, *following, surviving=False, restore=True, available=False, revise=False):
+        self.host.config.update(implementation_seconds=180, qualification_seconds=120)
+        name = "ipv4_loopback"
+        original = ["python3", "-I", "network_test.py"]
+        replacement = self.proposal()
+        names = [name, "local_socketpair"] if surviving else [name]
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=names)])
+        amend = self.review("REVISE", A=["Append the new test"], amend_plan=True)
+        commands = replacement["scope"]["commands"] + [original if restore else ["python3", "-I", "static_test.py"]]
+        amended = self.proposal(commands=commands)
+        revisions = ([self.review("REVISE", A=["Clarify the amended plan"]), amended | {"artifact": "Clarified"}]
+                     if revise else [])
+        self.delegated(self.proposal(commands=[original]), request, self.review("REVISE", A=["Remove network test"]),
+                       replacement, self.review(retired_capabilities=[name]), self.write_candidate, amend, amended,
+                       *revisions, self.review(), *following, amendments=True)
+        probe = self.host.probe_qualification
+        measurements = []
+
+        def measure(*args, **kwargs):
+            report = probe(*args, **kwargs)
+            if row := report["observations"].get(name):
+                if measurements and not (available and "amendment" in args[0]["progress"]):
+                    row.update(status="failed", checks=[dict(check=name, status="failed")])
+                    report.update(result="unavailable", checks=[c for obs in report["observations"].values() for c in obs["checks"]])
+                measurements.append(row["status"])
+            return report
+
+        with patch.object(self.host, "probe_qualification", side_effect=measure):
+            self.host.poll()
+        self.assertEqual(measurements[:2], ["verified", "failed"])
+        self.assertTrue(any(name in t.get("retired_capabilities", ()) for t in self.current()["progress"]["turns"]))
+        return measurements
+
+    def assert_restored_amendment_blocked(self, surviving):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        measured = self.restored_command_fixture(writable, surviving=surviving)
+        record = self.current()
+        p = record["progress"]
+        review = p["turns"][-1]
+        proof = review["evidence_input"]
+        self.assertEqual(proof["tree"], p["candidate"]["source_tree"])
+        self.assertEqual(proof["required_capabilities"], ["ipv4_loopback", "local_socketpair"] if surviving else ["ipv4_loopback"])
+        self.assertEqual(record["status"], "blocked", record.get("reason"))
+        self.assertEqual(measured, ["verified", "failed", "failed"])
+        self.assertEqual(self.inspect_issue()["attempts"][-1]["unresolved_capabilities"], ["ipv4_loopback"])
+        self.assertNotIn("approved_plan", p)
+        self.host.poll()
+        writable.assert_not_called()
+        answers = self.host.record_answers(record)
+        # Even a pointer to this reviewer response cannot admit the failed scope.
+        p.update(approved_plan=len(answers)-2, approved_plan_review=len(answers)-1, scope=answers[-2]["scope"])
+        with self.assertRaisesRegex(rt.AttemptError, "complete capability evidence"):
+            hs.workflow.verify_decisions(record, answers)
+        review.pop("evidence_input")
+        review.pop("subject")
+        with self.assertRaisesRegex(rt.AttemptError, "lack a submitted measurement"):
+            hs.workflow.verify_decisions(record, answers)
+
+    def test_restoring_last_retired_capability_blocks_amended_writer(self):
+        self.assert_restored_amendment_blocked(surviving=False)
+
+    def test_restoring_one_retired_capability_preserves_other_requirements(self):
+        self.assert_restored_amendment_blocked(surviving=True)
+
+    def test_unrelated_append_keeps_last_capability_retired(self):
+        measured = self.restored_command_fixture(restore=False)
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        self.assertEqual(measured, ["verified", "failed"])
+        self.assertNotIn("ipv4_loopback", self.inspect_issue()["attempts"][-1].get("requested_capabilities", {}))
+        hs.workflow.verify_decisions(record, self.host.record_answers(record))
+
+    def prerequisite_replan_fixture(self, *following, delay=0):
+        name, host = "ipv4_loopback", self.host
+        host.config.update(implementation_seconds=180, qualification_seconds=120)
+        original = self.proposal(commands=[["python3", "-I", "network_test.py"]], prerequisites=[41])
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])])
+        self.delegated(original, request, self.review("REVISE", A=["Replace check"]), self.proposal(prerequisites=[41]),
+                       self.review(retired_capabilities=[name]), original, self.review(), *following)
+        self.evidence_dependency("open")
+        host.poll()
+        parked = self.current()
+        self.assertIn("Waiting for prerequisite issues [41]", parked["reason"])
+        self.assertNotIn(name, self.inspect_issue()["attempts"][-1].get("requested_capabilities", {}))
+        host.base = host.git(host.canonical, "commit-tree", host.tree, "-p", host.base, "-m", "Merge foundation")
+        self.evidence_dependency(commit=host.base)
+        with host.ledger.transaction(write=True) as state:
+            state["attempts"][str(self.number)][-1]["dependency_poll_at"] = 0
+        with patch.object(time, "time", return_value=time.time() + delay):
+            host.poll()
+        return parked
+
+    def test_prerequisite_replan_remeasures_restored_command_on_new_base(self):
+        name, host = "ipv4_loopback", self.host
+        parked = self.prerequisite_replan_fixture(delay=1801)
+        record = self.current()
+        self.assertEqual((record["id"], record["status"]), (parked["id"], "plan-approved"), record.get("reason"))
+        proof = record["progress"]["turns"][-1]["evidence_input"]
+        self.assertEqual(proof["base"], host.base)
+        self.assertEqual(proof["required_capabilities"], [name])
+        self.assertEqual(proof["coverage"][name]["status"], "verified")
+        self.assertFalse(any(job.get("reassessment") for job in record["progress"]["evidence_jobs"]))
+        self.assertFalse(Path(record["workspace"]).exists())
+        hs.workflow.verify_decisions(record, host.record_answers(record))
+
+    def test_verified_restored_command_survives_revision_restart_and_next_amendment(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        second_commands = self.proposal()["scope"]["commands"] + [["python3", "-I", "network_test.py"], ["make", "check"]]
+        measured = self.restored_command_fixture(self.write_candidate,
+                    self.review("REVISE", A=["Append the new test"], amend_plan=True),
+                    self.proposal(commands=second_commands), self.review(), writable, available=True, revise=True)
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        self.assertEqual(measured[2:], ["verified", "verified"])
+        self.assertEqual(self.inspect_issue()["attempts"][-1]["requested_capabilities"], {"ipv4_loopback": "verified"})
+        hs.workflow.verify_decisions(record, self.host.record_answers(record))
+        self.host.recover()
+        self.host.poll()
+        second = self.current()
+        self.assertEqual((second["id"], second["status"]), (record["id"], "plan-approved"), second.get("reason"))
+        self.assertEqual(second["progress"]["turns"][-1]["evidence_input"]["required_capabilities"], ["ipv4_loopback"])
+        hs.workflow.verify_decisions(second, self.host.record_answers(second))
+        lost = deepcopy(second)
+        old_review = lost["progress"]["turns"][len(record["progress"]["turns"])-1]
+        old_review.pop("evidence_input")
+        native = next(entry for entry in lost["inference"] if entry["turn"] == old_review["turn"])
+        native.pop("evidence_input")
+        with self.assertRaisesRegex(rt.AttemptError, "Admitted plan lacks submitted capability measurements"):
+            self.host.record_answers(lost)
+        with self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        writable.assert_called_once()
+
+    def test_only_independently_reviewed_replacement_commands_retire_a_requirement(self):
+        name = "ipv4_loopback"
+        source = self.proposal(commands=[["python3", "-I", "network_test.py"], ["make", "test"]])
+        revised = self.proposal(commands=[["python3", "-I", "static_test.py"]])
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])])
+        self.delegated(source, request, self.review("REVISE", B=["Replace unsuitable qualification scope"]),
+                       revised, self.review(retired_capabilities=[name]), self.review())
+        probe = self.host.probe_qualification
+        def removed_test(*args, **kwargs):
+            result = probe(*args, **kwargs)
+            if kwargs.get("review_capabilities") == [name]:
+                result["observations"][name].update(status="failed", checks=[dict(check=name, status="failed")])
+                result.update(result="unavailable", checks=[c for r in result["observations"].values() for c in r["checks"]])
+            return result
+        with patch.object(self.host, "probe_qualification", side_effect=removed_test), patch.object(self.host, "start_planned"):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        p = record["progress"]
+        answers = self.host.record_answers(record)
+        end = len(p["turns"])-1
+        self.assertEqual(hs.planning_capabilities(p, end, answers), [name])
+        self.assertEqual(hs.planning_capabilities(p, end+1, answers), [])
+        self.assertEqual(p["turns"][-1]["retired_capabilities"], [name])
+        self.assertEqual(p["turns"][-1]["evidence_input"]["coverage"][name]["status"], "failed")
+        old = source["scope"]["commands"]
+        for unchanged in (old, list(reversed(old)), old+old, [old[0], ["make", "lint"]]):
+            self.assertEqual(hs.retirable_capabilities(p, end, unchanged, answers), [])
+        self.assertEqual(hs.retirable_capabilities(p, end, revised["scope"]["commands"], answers), [name])
+        with patch.object(time, "time", return_value=p["turns"][-1]["evidence_input"]["at"] + 1801):
+            self.host.poll()
+            with patch.object(self.host, "probe_qualification", side_effect=removed_test), patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            self.assertNotIn(name, self.inspect_issue()["attempts"][-1].get("requested_capabilities", {}))
+            hs.workflow.verify_decisions(fresh, self.host.record_answers(fresh))
+        p["turns"][-3]["retired_capabilities"] = [name]
+        with self.assertRaisesRegex(rt.AttemptError, "differs from its independent decision"):
+            self.host.record_answers(record)
+
+    def test_unscoped_intake_requirement_waits_for_a_reviewed_scope(self):
+        name = "ipv4_loopback"
+        intake = dict(artifact="intake", owner_action="")
+        request = dict(kind="qualification", capabilities=[name])
+        original = self.proposal(commands=[["python3", "-I", "test_network.py"]])
+        revised = self.proposal(commands=[["python3", "-I", "test_static.py"]])
+        self.planning(intake | {"evidence_requests": [request]}, intake, self.review(), original,
+                      self.review("REVISE", A=["Use a static offline test"]), revised, self.review(retired_capabilities=[name]))
+        self.authorize(self.issue_grant())
+        with patch.object(self.host, "start_planned"):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        p = record["progress"]
+        answers = self.host.record_answers(record)
+        self.assertEqual(hs.retirable_capabilities(p, 4, revised["scope"]["commands"], answers), [])
+        self.assertEqual(p["turns"][-1]["retired_capabilities"], [name])
+        self.assertEqual(hs.planning_capabilities(p, len(p["turns"]), answers), [])
+
+    def test_explicit_capability_selector_is_canonical_and_bounded(self):
+        names = ["writable_outputs", "ipv4_loopback"]
+        selector = {"kind": "qualification", "capabilities": names}
+        self.assertEqual(hs.workflow.evidence_selectors([selector]),
+                         [{"kind": "qualification", "capabilities": sorted(names)}])
+        for invalid in ([], ["ipv4_loopback", "ipv4_loopback"], [True], ["http://outside"], "ipv4_loopback"):
+            with self.assertRaises(rt.AttemptError):
+                hs.workflow.evidence_selectors([dict(selector, capabilities=invalid)])
+
+    def test_partial_capability_request_reuses_original_measurement(self):
+        names = ["writable_outputs", "ipv4_loopback"]
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "qualification", "capabilities": names}])
+        self.delegated(self.proposal(), request, self.review())
+        with (patch.object(self.host, "probe_qualification", wraps=self.host.probe_qualification) as probe,
+              patch.object(self.host, "start_planned")):
+            self.host.poll()
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(probe.call_args.kwargs["capabilities"], ["ipv4_loopback"])
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        first, second = self.host.evidence_reports(record, self.host.evidence_dir(record))
+        old = first[1]["results"][0]["evidence"]["observations"]["writable_outputs"]
+        fresh = second[1]["results"][0]["evidence"]["observations"]
+        self.assertEqual(fresh["writable_outputs"], dict(old, source=[first[0]["receipt"]["sha256"], 0]))
+        self.assertNotIn("source", fresh["ipv4_loopback"])
+        proof = record["progress"]["turns"][-1]["evidence_input"]
+        self.assertEqual(proof["coverage"]["writable_outputs"], fresh["writable_outputs"])
+        self.assertEqual(proof["coverage"]["ipv4_loopback"]["status"], "verified")
+        # A rehashed row, a new observation time, or a different probe binding cannot manufacture provenance.
+        index = {first[0]["receipt"]["sha256"]: first}
+        for mutate in (lambda r: r["writable_outputs"].update(observed_at=old["observed_at"]+0.001),
+                       lambda r: r["writable_outputs"].update(source=["0"*64, 0]),
+                       lambda r: r.pop("ipv4_loopback"),
+                       lambda r: r["ipv4_loopback"].update(checks=[dict(check="wrong", status="observed")])):
+            report = deepcopy(second[1])
+            mutate(report["results"][0]["evidence"]["observations"])
+            with self.assertRaises(rt.AttemptError):
+                hs.verify_capability_report(second[0], report, index)
+        forged = deepcopy(first)
+        forged[0]["binding"]["environment"] = "0"*64
+        with self.assertRaises(rt.AttemptError):
+            hs.verify_capability_report(second[0], second[1], {next(iter(index)): forged})
+        for field in ("sequence", "collected_at", "collected_after"):
+            future = deepcopy(first)
+            future[1][field] = second[1][field]+1
+            with self.assertRaises(hs.CheckpointIntegrityError):
+                hs.verify_capability_report(second[0], second[1], {next(iter(index)): future})
+        # A reference to this same collection cannot be made valid by list reordering.
+        circular = deepcopy(second)
+        circular[1]["results"][0]["evidence"]["observations"]["writable_outputs"]["source"] = [second[0]["receipt"]["sha256"], 0]
+        with self.assertRaises(hs.CheckpointIntegrityError):
+            hs.verify_capability_report(*circular, {second[0]["receipt"]["sha256"]: circular})
+        reordered = deepcopy(record)
+        reordered["progress"]["evidence_jobs"].reverse()
+        self.assertEqual(self.host.record_answers(reordered), self.host.record_answers(record))
+        for entry in (reordered["progress"]["turns"][-1], reordered["inference"][-1]):
+            entry["evidence_input"] = deepcopy(entry["evidence_input"])
+            entry["evidence_input"]["receipts"].reverse()
+        with self.assertRaisesRegex(hs.CheckpointIntegrityError, "order"):
+            self.host.record_answers(reordered)
+        with patch.object(self.host, "capability_environment", return_value="1"*64):
+            self.assertEqual(self.host.evidence_reports(record, self.host.evidence_dir(record)), [])
+        seed = hs.QUALIFICATION / "vendor-lock.sha256"
+        seed.write_text("a"*64)
+        seed.chmod(0o600)
+        self.assertEqual(self.host.evidence_reports(record, self.host.evidence_dir(record)), [])
+        first_seed = self.host.capability_environment()
+        seed.write_text("b"*64)
+        self.assertNotEqual(first_seed, self.host.capability_environment())
+        seed.chmod(0o666)
+        with self.assertRaises(rt.AttemptError):
+            self.host.capability_environment()
+        # Freshness now and correctness of a completed native input are distinct.
+        with patch.object(time, "time", return_value=proof["at"]+1900):
+            self.host.record_answers(record)
+            coverage = hs.capability_coverage([first, second], proof["capability_subject"], proof["families"], time.time())
+            self.assertEqual(coverage["ipv4_loopback"]["status"], "expired")
+        changed = deepcopy(record)
+        last = changed["progress"]["turns"][-1]
+        for copy_of_input in (last["evidence_input"], changed["inference"][-1]["evidence_input"]):
+            copy_of_input.update(coverage={})
+        with self.assertRaisesRegex(rt.AttemptError, "coverage"):
+            self.host.record_answers(changed)
+        # Inspect uses the same verifier even when the file digest and reservation agree.
+        seed.unlink()
+        job = record["progress"]["evidence_jobs"][-1]
+        forged_report = deepcopy(second[1])
+        forged_report["results"][0]["evidence"]["observations"]["writable_outputs"]["source"] = ["0"*64, 0]
+        raw = rt.json_bytes(forged_report)
+        (self.host.evidence_dir(record) / job["receipt"]["file"]).write_bytes(raw)
+        job["receipt"]["sha256"] = rt.sha(raw)
+        record.update(status="blocked", blocker_class="engineering_findings")
+        diagnostic = hs.inspect_attempt(self.host, record, True, self.host.workflow_config())
+        self.assertEqual(diagnostic["blocker_class"], "integrity")
+        self.assertEqual(diagnostic["recovery"], "operator_required")
+        self.assertFalse(diagnostic["owner_decision_required"])
+        self.assertNotIn("verified", diagnostic["requested_capabilities"].values())
+        self.assertNotIn("retry", diagnostic["next_action"])
+
+    def test_conflicting_measurements_require_direct_reconciliation(self):
+        def result(ref, t, status, **links):
+            row = dict(status=status, observed_at=t, checks=[dict(check="ipv4_loopback",
+                       status="observed" if status == "verified" else "failed")], **links)
+            return (dict(binding=dict(subject="subject", families=[]), receipt={"sha256": ref}),
+                    dict(results=[dict(evidence=dict(observations={"ipv4_loopback": row}))]))
+        records = [result("a", 100, "verified"), result("b", 101, "failed")]
+        def state(now=200):
+            return hs.capability_coverage(records, "subject", [], now)["ipv4_loopback"]["status"]
+        self.assertEqual(state(), "contradictory")
+        records.append(result("c", 102, "verified", source=["a", 0]))
+        self.assertEqual(state(), "contradictory")
+        records.append(result("d", 103, "verified", supersedes=[["a", 0], ["b", 0]]))
+        self.assertEqual(state(), "verified")
+        self.assertEqual(state(2000), "expired")
+
+    def test_selected_ipv4_probe_exercises_one_complete_checks_session(self):
+        from contextlib import nullcontext
+        from unittest.mock import MagicMock
+        host, source = self.host, self.root / "source"
+        runner, verify = Mock(), Mock()
+        runner.env = {}
+        listener, client, peer = (MagicMock() for _ in range(3))
+        for endpoint in (listener, client, peer):
+            endpoint.__enter__.return_value = endpoint
+            endpoint.fileno.return_value = -1
+        listener.getsockname.return_value = ("127.0.0.1", 10999)
+        client.getsockname.return_value = ("127.0.0.1", 11000)
+        listener.accept.return_value = (peer, client.getsockname.return_value)
+        client.recv.side_effect, peer.recv.side_effect = [b"a", b""], [b"q", b""]
+        sockets = Mock()
+        sockets.socket.side_effect = [listener, client]
+
+        def execute(argv, cwd, **options):
+            self.assertEqual(cwd, source)
+            self.assertEqual(argv[:-1], ["checks-sandbox", hs.PYTHON, "-I", "-c"])
+            self.assertEqual(options["timeout"], 10)
+            with patch.dict(sys.modules, socket=sockets):
+                exec(argv[-1], {"__name__": "__main__"})
+            return 0, b""
+
+        runner.run.side_effect = execute
+        with (patch.object(host, "qualification_workspace", return_value=nullcontext((source, runner, verify, None))),
+              patch.object(host, "qualification_sandbox", return_value=["checks-sandbox"])):
+            report = hs.Host.probe_qualification(host, {"base_tree": host.tree}, [], lambda: 10, lambda: None,
+                                                 capabilities=["ipv4_loopback"])
+        self.assertEqual(report["observations"]["ipv4_loopback"]["status"], "verified")
+        verify.assert_called_once()
+        listener.bind.assert_called_once_with(("127.0.0.1", 0))
+        listener.listen.assert_called_once_with(1)
+        client.connect.assert_called_once_with(listener.getsockname.return_value)
+        listener.accept.assert_called_once_with()
+        client.sendall.assert_called_once_with(b"q")
+        peer.sendall.assert_called_once_with(b"a")
+        for endpoint in (client, peer):
+            self.assertEqual(endpoint.recv.call_count, 2)
+            endpoint.shutdown.assert_called_once_with(sockets.SHUT_WR)
+        for endpoint in (listener, client, peer):
+            endpoint.__exit__.assert_called_once()
+            endpoint.fileno.assert_called_once()
+
+    def test_expired_copied_observation_refreshes_before_writer_delivery(self):
+        names = ["ipv4_loopback", "writable_outputs"]
+        request = self.proposal() | {"evidence_requests": [dict(kind="qualification", capabilities=names)]}
+        self.delegated(self.proposal(), self.review("REVISE", A=["Correct semantics"], B=["Verify loopback"]),
+                       request, self.proposal(), self.review())
+        probe, app = self.host.probe_qualification, self.host.app
+
+        def measure(*args, **kwargs):
+            report = probe(*args, **kwargs)
+            if not kwargs:
+                report["observations"]["writable_outputs"]["observed_at"] -= 1500
+            return report
+
+        def interrupt(*args, **kwargs):
+            if len(self.calls) == 5:
+                raise KeyboardInterrupt
+            return app(*args, **kwargs)
+
+        with patch.object(self.host, "probe_qualification", side_effect=measure), patch.object(
+                self.host, "app", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        before = self.current()
+        original = before["progress"]["evidence_jobs"][-1]["receipt"]
+        self.assertTrue(before["progress"]["evidence_delivery"])
+        self.host.recover()
+        with (patch.object(time, "time", return_value=time.time()+360),
+              patch.object(self.host, "start_planned")):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        job = next(j for j in record["progress"]["evidence_jobs"] if j["origin"] == "request")
+        self.assertEqual(job["previous_receipts"], [original])
+        self.assertEqual(record["progress"]["corrections"]["plan"], 1)
+        self.assertEqual(len(record["inference"]), 7)
+        self.assertEqual(record["inference"][5]["evidence_input"]["coverage"]["writable_outputs"]["status"], "verified")
+        self.host.record_answers(record)
+
+    def test_worker_environment_change_remeasures_completed_writer_request(self):
+        names = ["ipv4_loopback"]
+        request = self.proposal() | {"evidence_requests": [dict(kind="qualification", capabilities=names)]}
+        self.delegated(self.proposal(), self.review("REVISE", A=["Correct semantics"], B=["Verify loopback"]),
+                       request, self.proposal(), self.review())
+        app = self.host.app
+
+        def interrupt(*args, **kwargs):
+            if len(self.calls) == 5:
+                raise KeyboardInterrupt
+            return app(*args, **kwargs)
+
+        with patch.object(self.host, "app", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.host.poll()
+        before = self.current()
+        original_job = before["progress"]["evidence_jobs"][-1]
+        self.host.recover()
+        with (patch.object(self.host, "capability_environment", return_value="b"*64),
+              patch.object(time, "time", return_value=self.current()["retry_at"] + 1),
+              patch.object(self.host, "start_planned")):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "plan-approved", record.get("reason"))
+        job = next(j for j in record["progress"]["evidence_jobs"] if j["origin"] == "request")
+        self.assertEqual(job["previous_receipts"], [original_job["receipt"]])
+        self.assertEqual(job["prior_environment"]["environment"], original_job["binding"]["environment"])
+        self.assertEqual(job["binding"]["environment"], "b"*64)
+        next_input = record["inference"][5]["evidence_input"]
+        self.assertEqual(next_input["coverage"]["ipv4_loopback"]["source"], [job["receipt"]["sha256"], 0])
+        self.assertNotIn(original_job["receipt"]["sha256"], next_input["receipts"])
+        self.assertEqual(record["inference"][:5], before["inference"])
+        self.host.record_answers(record)
+
+    def test_unavailable_socket_capability_preserves_findings_and_no_plan_approval(self):
+        names = ["ipv4_loopback"]
+        self.delegated(self.proposal(), self.review("REVISE", A=["Correct semantics"], B=["Verify runner"]),
+                       self.proposal() | {"evidence_requests": [dict(kind="qualification", capabilities=names)]})
+        probe = self.host.probe_qualification
+        def unavailable(*a, **kwargs):
+            result = probe(*a, **kwargs)
+            if kwargs.get("capabilities") == names:
+                result["result"] = "unavailable"
+                row = result["observations"]["ipv4_loopback"]
+                row.update(status="failed", checks=[dict(check="ipv4_loopback", status="failed")])
+            return result
+        with patch.object(self.host, "probe_qualification", side_effect=unavailable):
+            self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        self.assertEqual(record["blocker_class"], "unavailable_capability")
+        self.assertNotIn("approved_plan", record["progress"])
+        self.assertEqual(self.host.record_answers(record)[-2]["A"], ["Correct semantics"])
+        self.assertEqual(self.inspect_issue()["attempts"][-1]["requested_capabilities"], {"ipv4_loopback": "failed"})
+
+    def test_answered_evidence_request_gets_one_reassessment(self):
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[{"kind": "qualification"}])
+        self.delegated(self.proposal(), request, request)
+        self.host.poll()
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        self.assertIn("progress", record["reason"])
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(len(record["progress"]["evidence_jobs"]), 2)
         self.assertEqual(record["progress"]["corrections"]["plan"], 0)
         for request in ([{"kind": "shell", "argv": ["uname"]}], [{"kind": "prerequisite", "issue": True}],
-                        [{"kind": "prerequisite", "path": "../private", "reference": "Foundation1"}]):
+                        [{"kind": "prerequisite", "path": "../private", "reference": "Foundation1"}],
+                        [{"kind": "qualification", "capabilities": ["execute_shell"]}],
+                        [{"kind": "qualification", "capabilities": ["ipv4_loopback"], "argv": ["uname"]}]):
             with self.assertRaisesRegex(rt.AttemptError, "Unsupported evidence selector"):
                 hs.workflow.evidence_selectors(request)
 
@@ -3709,6 +5383,79 @@ class HS5Tests(unittest.TestCase):
         self.assertIn({"check": "rustfmt", "status": "failed"}, report["checks"])
         self.assertNotIn("private tool output", json.dumps(report))
 
+    def test_inspect_inherited_requirements_follow_the_current_review_subject(self):
+        names = ["ipv4_loopback", "writable_outputs"]
+        plan = self.proposal()
+        request = plan | {"evidence_requests": [dict(kind="qualification", capabilities=names)]}
+        self.delegated(plan, self.review("REVISE", A=["Correct matching"], B=["Check local sockets"]),
+                       request, plan | {"artifact": "Corrected plan with unchanged tests"}, self.review())
+        probe = self.host.probe_qualification
+        pending = []
+
+        def remeasure(*args, **kwargs):
+            report = probe(*args, **kwargs)
+            if "ipv4_loopback" in report["observations"] and not kwargs.get("capabilities"):
+                pending.append(self.current())
+                report["observations"]["ipv4_loopback"].update(
+                    status="failed", checks=[dict(check="ipv4_loopback", status="failed")])
+                report["result"] = "unavailable"
+                report["checks"] = [c for obs in report["observations"].values() for c in obs["checks"]]
+            return report
+
+        with patch.object(self.host, "probe_qualification", side_effect=remeasure):
+            self.host.poll()
+        self.assertEqual(len(pending), 1)
+
+        def inspect(record):
+            return hs.inspect_attempt(self.host, record, True, self.host.workflow_config())
+
+        # A submitted replacement already has its own subject before the next review.
+        self.assertEqual(inspect(pending[0])["requested_capabilities"], dict.fromkeys(names, "unverified"))
+        record = self.current()
+        self.assertEqual(record["status"], "blocked")
+        proof = record["progress"]["turns"][-1]["evidence_input"]
+        row = inspect(record)
+        self.assertEqual(row["requested_capabilities"], {n: proof["coverage"][n]["status"] for n in names})
+        self.assertEqual(row["unresolved_capabilities"], ["ipv4_loopback"])
+        historical = [v for job in row["evidence"] for v in job["results"] if v["applicability"] == "historical"]
+        self.assertTrue(any(v.get("observations", {}).get("ipv4_loopback", {}).get("status") == "verified"
+                            for v in historical))
+        with patch.object(time, "time", return_value=proof["at"] + 1801):
+            self.assertEqual(inspect(record)["requested_capabilities"], dict.fromkeys(names, "expired"))
+        with patch.object(self.host, "capability_environment", return_value="0" * 64):
+            self.assertEqual(inspect(record)["requested_capabilities"], dict.fromkeys(names, "incompatible"))
+        self.assertEqual(hs.inspect_attempt(self.host, record, True, None)["requested_capabilities"],
+                         dict.fromkeys(names, "incompatible"))
+        damaged = deepcopy(record)
+        del damaged["progress"]["evidence_jobs"][-1]["binding"]
+        row = inspect(damaged)
+        self.assertEqual(row["blocker_class"], "integrity")
+        self.assertEqual(row["recovery"], "operator_required")
+        self.assertIn("evidence_availability", row)
+
+    def test_inspect_distinguishes_unavailable_and_conflicting_measurements(self):
+        names = ["ipv4_loopback"]
+        bound = dict(subject="plan", families=["make"], protocol=2, after_ordinal=4, review_capabilities=names)
+        def receipt(digest, **data):
+            job = dict(binding=bound.copy(), receipt={"sha256": digest})
+            evidence = dict(observed_at=100, result="unavailable") | data
+            return job, dict(results=[dict(selector=dict(kind="qualification"), evidence=evidence)])
+        def state(*pairs):
+            entries = {job["receipt"]["sha256"]: (job, report) for job, report in pairs}
+            applicability = hs.current_evidence(pairs, subject="plan", families=["make"], at=200)
+            return hs.inspect_capabilities(names, pairs, entries, lambda b: True, "plan", ["make"],
+                                           applicability, 200)["ipv4_loopback"]
+        self.assertEqual(state(receipt("setup")), "unavailable")
+        def measurement(status):
+            observed = status == "verified"
+            row = dict(observed_at=100, status=status,
+                       checks=[dict(check="ipv4_loopback", status="observed" if observed else "failed")])
+            return receipt(status, result="observed" if observed else "unavailable", observations={"ipv4_loopback": row})
+        self.assertEqual(state(measurement("failed"), measurement("verified")), "contradictory")
+        legacy = measurement("verified")
+        del legacy[0]["binding"]["protocol"]
+        self.assertEqual(state(legacy), "unverified")
+
     def test_inspect_exposes_blocking_findings_and_sanitizes_review(self):
         assessment = "Runner observation absent. Authorization: Bearer custom-token\n```\nsecret log\n```"
         self.delegated(self.proposal(), self.review("BLOCKED", B=["Verify the offline runner at /private/probe"],
@@ -3767,18 +5514,17 @@ class HS5Tests(unittest.TestCase):
         with self.assertRaisesRegex(rt.AttemptError, "evidence changed"):
             host.check_source(record)
 
-    def test_blocked_plan_inventory_recollects_before_original_writer(self):
+    def activate_blocked_plan_inventory(self, *following, review_requests=()):
         host = self.host
         host.config.update(implementation_seconds=120, qualification_seconds=90)
         current = host.workflow_config()
         programs = dict(current["programs"], **{"holy-hs5.py": "a"*64})
         old = hs.workflow.load(hs.WORKFLOW, host.config, previous_programs=programs)
         commands = [["cargo", "test", "--lib", "-p", "css", "--", "--test-threads=1", "--nocapture"]]
-        reason = "Incomplete or contradictory test inventory in baseline-4-1.log"
+        reason = f"Incomplete or contradictory test inventory in baseline-{4+len(review_requests)}-1.log"
         with patch.object(host, "workflow_config", return_value=old), patch.object(
                 hs, "test_inventory", side_effect=rt.AttemptError(reason)):
-            self.delegated(self.proposal(commands=commands, baseline=[0]), self.review(), self.write_candidate,
-                           self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+            self.delegated(self.proposal(commands=commands, baseline=[0]), *review_requests, self.review(), *following)
             host.poll()
         before = self.current()
         self.assertEqual((before["status"], before["reason"]), ("blocked", reason))
@@ -3799,7 +5545,13 @@ class HS5Tests(unittest.TestCase):
         for key in ("implementation_left", "qualification_left", "authorization_revision", "approved"):
             self.assertEqual(activated[key], before[key])
         hs.update_controls(host, SimpleNamespace(action="resume"))
-        host.poll()
+        return before, saved
+
+    def test_blocked_plan_inventory_recollects_before_original_writer(self):
+        before, saved = self.activate_blocked_plan_inventory(
+            self.write_candidate, self.review(), self.architecture(), self.review(hs.workflow.FINAL))
+        p, folder = before["progress"], self.host.evidence_dir(before)
+        self.host.poll()
         after = self.current()
         self.assertEqual(after["status"], "publishing", after.get("reason"))
         for key in ("id", "thread", "reviewer_thread", "approved"):
@@ -3812,6 +5564,49 @@ class HS5Tests(unittest.TestCase):
         self.assertEqual((q["log"], q["inventory"]["passed"]), ("baseline-4-retry-1.log", 23))
         self.assertEqual(self.calls[4].open.call_args.args[0], before["thread"])
         self.assertEqual(self.calls[5].open.call_args.args[0], before["reviewer_thread"])
+
+    def test_recollected_inventory_cannot_admit_an_expired_review(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        name = "ipv4_loopback"
+        request = self.review("REQUEST_EVIDENCE", evidence_requests=[dict(kind="qualification", capabilities=[name])])
+        before, saved = self.activate_blocked_plan_inventory(self.review(), writable, review_requests=[request])
+        review = before["progress"]["turns"][-1]
+        now = review["evidence_input"]["at"] + 1801
+        with patch.object(time, "time", return_value=now), patch.object(
+                self.host, "probe_qualification", wraps=self.host.probe_qualification) as probe:
+            self.host.poll()
+            self.assert_automatic_refresh_reserved(before)
+            self.assertEqual(self.inspect_issue()["attempts"][-1]["requested_capabilities"][name], "expired")
+            self.host.recover()
+            with patch.object(self.host, "start_planned"):
+                self.host.poll()
+            fresh = self.current()
+            self.assertEqual(fresh["status"], "plan-approved", fresh.get("reason"))
+            decision = fresh["progress"]["turns"][-1]
+            self.assertEqual(fresh["progress"]["turns"][-2], review)
+            self.assertEqual((decision["thread"], decision["subject"]), (before["reviewer_thread"], review["subject"]))
+            self.assertEqual(decision["evidence_input"]["configuration"], hs.workflow.binding(fresh))
+            self.assertNotEqual(review["evidence_input"]["configuration"], hs.workflow.binding(fresh))
+            self.assertEqual(decision["evidence_input"]["coverage"][name]["observed_at"], now)
+            self.assertEqual(len(review["supplemental_evidence"]), 1)
+            self.assertNotEqual(decision["supplemental_evidence"], review["supplemental_evidence"])
+            self.assertEqual(fresh["progress"]["corrections"], before["progress"]["corrections"])
+            hs.workflow.verify_decisions(fresh, self.host.record_answers(fresh))
+            self.assertEqual(saved, {path: path.read_bytes() for path in saved})
+            self.assertTrue(probe.called)
+            with self.assertRaises(KeyboardInterrupt):
+                self.host.poll()
+        writable.assert_called_once_with(Path(before["workspace"]))
+
+    def test_recollected_inventory_rejects_changed_qualification_environment(self):
+        writable = Mock(side_effect=KeyboardInterrupt)
+        before, _ = self.activate_blocked_plan_inventory(writable)
+        with patch.object(self.host, "capability_environment", return_value="b"*64):
+            self.host.poll()
+        stopped = self.current()
+        self.assertEqual(stopped["status"], "blocked")
+        self.assertEqual(stopped["inference"], before["inference"])
+        writable.assert_not_called()
 
     def test_baseline_selection_environment_and_base_invalidation(self):
         host = self.host

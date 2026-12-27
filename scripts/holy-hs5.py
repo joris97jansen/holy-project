@@ -26,10 +26,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 # Isolated Python deliberately excludes the script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workflow_v2 as workflow
-from workflow_v2 import diagnostic_text
+from workflow_v2 import diagnostic_text, planning_capabilities, receipt_position, retirable_capabilities
 import hs5_publication as publication
 from hs5_runtime import (
-    AppServer, AttemptError, BOUNDED_LIST, BoundedLimit, CODEX_STANDARD_SPEED_ARGS, COORDINATION_MEMORY,
+    AppServer, AttemptError, BOUNDED_LIST, BoundedLimit, CheckpointIntegrityError, CODEX_STANDARD_SPEED_ARGS, COORDINATION_MEMORY,
     EVIDENCE_LIMIT, METADATA_BYTES, MIB,
     REFERENCE_DOMAINS, ResourceWait, THREAD_ID, WORKLOAD_CLASSES, Runner, git, codex_specialist_args, git_text,
     json_bytes, materialize_tree, memory_decision, memory_snapshot, sha, source_snapshot, verify_materialized,
@@ -65,27 +65,62 @@ if (root.resolve() != root or len(os.fsencode(root)) > 38
     raise SystemExit("Unsafe qualification runtime temporary directory")
 with tempfile.TemporaryFile(dir=root):
     pass
+with tempfile.TemporaryDirectory(dir=root) as directory:
+    executable = Path(directory) / "probe"
+    executable.write_bytes(b"#!/bin/sh\\nexit 0\\n")
+    executable.chmod(0o700)
+    import subprocess
+    subprocess.run([executable], timeout=2, check=True)
 """
-RECOVERY_PROBE = """
+IPV4_PROBE = """
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    listener.settimeout(2)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        client.settimeout(2)
+        client.connect(listener.getsockname())
+        peer, address = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            assert address == client.getsockname()
+            client.sendall(b"q")
+            client.shutdown(socket.SHUT_WR)
+            assert peer.recv(1) == b"q" and peer.recv(1) == b""
+            peer.sendall(b"a")
+            peer.shutdown(socket.SHUT_WR)
+            assert client.recv(1) == b"a" and client.recv(1) == b""
+assert listener.fileno() == client.fileno() == peer.fileno() == -1
+"""
+LOCAL_SOCKET_PROBE = """
+import socket
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.settimeout(2)
+    writer.settimeout(2)
+    writer.sendall(b"x")
+    assert reader.recv(1) == b"x"
+"""
+FILESYSTEM_PROBE = """
+import errno
+from pathlib import Path
+import tempfile
+try:
+    with tempfile.TemporaryFile(dir=Path.cwd()):
+        raise RuntimeError("Qualification source is writable")
+except OSError as error:
+    if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+        raise
+"""
+RECOVERY_PROBE = IPV4_PROBE + LOCAL_SOCKET_PROBE + """
 import os
 from pathlib import Path
-import socket
 import stat
 import subprocess
 import sys
 import tempfile
-
-# These are the capabilities stateful local fixtures need under holy-checks.
-with socket.socket() as listener:
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    with socket.create_connection(listener.getsockname(), timeout=2):
-        pass
-reader, writer = socket.socketpair()
-with reader, writer:
-    reader.settimeout(2)
-    writer.sendall(b"x")
-    assert reader.recv(1) == b"x"
 
 fixture = next(path for path in Path.cwd().rglob("*")
                if stat.S_ISREG(path.lstat().st_mode))
@@ -134,6 +169,7 @@ OID = re.compile(r"[0-9a-f]{40}")
 ACTIVE = {"creating", "running", "qualifying", "stopping"}
 RETRIABLE = {"awaiting", "failed", "blocked", "cancelled", "interrupted"}
 PLAN_QUALIFICATION_UNAVAILABLE = "Planned qualification capability is unavailable"
+PLAN_EVIDENCE_REFRESH = "Approved qualification evidence expired. Refresh queued for independent review."
 REVIEW_PACKET_STATES = {workflow.DRAFT, workflow.READY, "review-ready", "accepted", "superseded", "rejected"}
 STOP = False
 AUTHORITY_UID = 0
@@ -325,7 +361,7 @@ class GitHub:
     def reserve(self, count):
         if self.remaining is not None and time.time() < self.reset and self.remaining < count:
             raise AttemptError("GitHub read quota cannot cover the required checks", "awaiting", True,
-                               self.reset + 1)
+                               self.reset + 1, classification="github_quota")
 
     def observe_quota(self, headers):
         remaining, reset = headers.get("X-RateLimit-Remaining", ""), headers.get("X-RateLimit-Reset", "")
@@ -335,18 +371,23 @@ class GitHub:
     def get(self, suffix):
         return self.request("GET", suffix)
 
+    @staticmethod
+    def consequential_mutation(method, suffix):
+        return method != "GET" and (suffix in ("/pulls", "/graphql", "/git/refs")
+                                    or suffix.startswith(("/pulls/", "/git/refs/"))
+                                    or re.fullmatch(r"/issues/[1-9]\d*/comments", suffix) is not None)
+
     def request(self, method, suffix, body=None, *, missing=False, log=False, archive=False):
         operation = "download hosted evidence" if log or archive else "read or update GitHub metadata"
         category = "git" if log or archive else "metadata"
-        mutation = self.verify_mutation and method != "GET" and (
-            suffix in ("/pulls", "/graphql", "/git/refs") or suffix.startswith(("/pulls/", "/git/refs/")))
-        if mutation:
+        if self.verify_mutation and self.consequential_mutation(method, suffix):
             self.verify_mutation()
         with self.admission(operation, category) if self.admission else nullcontext():
             return self._request(method, suffix, body, missing=missing, log=log, archive=archive)
 
     def _request(self, method, suffix, body, *, missing, log, archive):
         self.reserve(1)
+        outage = "temporary_read" if method == "GET" else "uncertain_external_operation"
         url = ("https://api.github.com/graphql" if suffix == "/graphql"
                else f"https://api.github.com/repos/{self.repo}{suffix}")
         if method != "GET" and not self.token:
@@ -359,8 +400,7 @@ class GitHub:
                                        "User-Agent": "holy-hs5"})
             if self.token:
                 request.add_unredirected_header("Authorization", "Bearer " + self.token)
-            if self.verify_mutation and method != "GET" and (
-                    suffix in ("/pulls", "/graphql", "/git/refs") or suffix.startswith(("/pulls/", "/git/refs/"))):
+            if self.verify_mutation and self.consequential_mutation(method, suffix):
                 self.verify_mutation(final=True)
             with self.client.open(request, timeout=12) as response:
                 self.observe_quota(response.headers)
@@ -390,7 +430,8 @@ class GitHub:
                         raise AttemptError("Actions download exceeds evidence limit")
                     return (data if archive else data.decode("utf-8", "replace")), ""
                 except (URLError, OSError, ValueError) as failure:
-                    raise AttemptError("Actions evidence unavailable", "awaiting", True, time.time()+300) from failure
+                    raise AttemptError("Actions evidence unavailable", "awaiting", True, time.time()+300,
+                                       classification=outage) from failure
             if error.code == 429 or (error.code == 403 and (
                     error.headers.get("Retry-After") or error.headers.get("X-RateLimit-Remaining") == "0")):
                 now = int(time.time())
@@ -398,18 +439,23 @@ class GitHub:
                 reset = error.headers.get("X-RateLimit-Reset", "")
                 until = max(now + 300, now + int(retry) if retry.isdecimal() else 0,
                             int(reset) if reset.isdecimal() else 0)
-                raise AttemptError("GitHub quota reached", "awaiting", True, until) from error
+                raise AttemptError("GitHub quota reached", "awaiting", True, until,
+                                   classification="github_quota" if method == "GET" else outage) from error
             if self.token and method == "GET" and suffix.startswith("/issues") and error.code == 403:
                 # Preserve the existing public reader for endpoints outside the PR token's scope.
                 return GitHub(self.target, admission=self.admission).get(suffix)
             if error.code in (401, 403, 404) or 300 <= error.code < 400:
                 raise AttemptError(f"GitHub repository access returned HTTP {error.code}",
-                                   "awaiting", True) from error
+                                   "awaiting", True, classification="authorization") from error
             raise AttemptError(f"GitHub {method} returned HTTP {error.code}", "awaiting", True,
-                               int(time.time()) + 600 if error.code >= 500 else 0) from error
-        except (URLError, OSError, ValueError) as error:
+                               int(time.time()) + 600 if error.code >= 500 else 0,
+                               classification=outage if error.code >= 500 else None) from error
+        except (URLError, OSError) as error:
             raise AttemptError("GitHub temporarily unavailable", "awaiting", True,
-                               int(time.time()) + 600) from error
+                               int(time.time()) + 600, classification=outage) from error
+        except ValueError as error:
+            raise AttemptError("GitHub response could not be verified", "awaiting", True,
+                               classification="unverified_response") from error
 
     def pages(self, path):
         separator = "&" if "?" in path else "?"
@@ -584,6 +630,267 @@ def qualification_evidence_key(binding):
     return binding["subject"], tuple(binding["families"]), binding.get("runner")
 
 
+def readiness_capabilities(families, lock, runtime_tmp):
+    required = {"command_resolution", "writable_outputs"}
+    if families or lock:
+        required.add("toolchain_versions")
+    if lock or any(f.startswith("cargo ") for f in families):
+        required.add("offline_dependencies")
+    if "cargo clippy" in families:
+        required.add("clippy_startup")
+    if runtime_tmp:
+        required.add("runtime_temp")
+    return sorted(required)
+
+
+def capability_check_names(name, families, lock):
+    if name == "toolchain_versions":
+        tools = {family.split()[0] for family in families}
+        if "cargo" in tools or lock:
+            tools.update(("cargo", "rustc", "rustdoc"))
+        if "cargo fmt" in families:
+            tools.add("rustfmt")
+        if "cargo clippy" in families:
+            tools.add("clippy")
+        return tools
+    labels = {"command_resolution": "command resolution", "writable_outputs": "writable build outputs",
+              "offline_dependencies": "locked offline Cargo dependency resolution",
+              "runtime_temp": "test temporary output", "clippy_startup": "Clippy driver startup"}
+    return {labels.get(name, name)}
+
+
+def capability_coverage(reports, subject, families, at):
+    """Resolve immutable measurements. A copied measurement cannot refresh or outvote its source."""
+    measurements = {}
+    for job, report in reports:
+        binding = job["binding"]
+        if binding.get("subject") != subject or binding["families"] != families:
+            continue
+        for index, result in enumerate(report["results"]):
+            for name, row in result["evidence"].get("observations", {}).items():
+                if "source" in row:
+                    continue
+                ref = (job["receipt"]["sha256"], index)
+                measurements.setdefault(name, []).append((ref, row))
+    selected = {}
+    for name, history in measurements.items():
+        fresh = [(ref, row) for ref, row in history if 0 <= at - row["observed_at"] < 1800]
+        if not fresh:
+            selected[name] = {"status": "expired"}
+            continue
+        # A new direct measurement explicitly reconciles the observations it supersedes.
+        superseded = {tuple(ref) for _, row in fresh for ref in row.get("supersedes", [])}
+        current = [(ref, row) for ref, row in fresh if ref not in superseded]
+        variants = {json_bytes([row["status"], sorted(row["checks"], key=lambda c: c["check"])]) for _, row in current}
+        if len(variants) != 1:
+            selected[name] = {"status": "contradictory", "sources": [list(ref) for ref, _ in current]}
+        else:
+            ref, row = max(current, key=lambda pair: pair[1]["observed_at"])
+            selected[name] = {key: row[key] for key in ("status", "checks", "observed_at")} | {"source": list(ref)}
+    return selected
+
+
+def readiness_observed(job, item, coverage):
+    if item["selector"] != {"kind": "qualification"} or item["evidence"]["result"] != "observed":
+        return False
+    data = item["evidence"]
+    if "protocol" not in job["binding"]:
+        return True  # Historic aggregate readiness assertion, valid only in its original binding.
+    required = data.get("required", [])
+    return bool(required) and all(coverage.get(name, {}).get("status") == "verified" for name in required)
+
+
+def submission_order(pair):
+    job, _ = pair
+    return (job["binding"]["after_ordinal"], *receipt_position(job["receipt"]))
+
+
+def writer_evidence_scope(progress, end, stage):
+    if stage != "plan":
+        return None, []
+    turns = progress["turns"][:end]
+    if turns and turns[-1]["stage"] == stage and turns[-1]["role"] == "implementation" and turns[-1].get("evidence_request"):
+        for job in progress.get("evidence_jobs", ()):
+            if job["binding"].get("turn") == turns[-1]["turn"]:
+                return job["binding"]["subject"], job["binding"]["families"]
+    previous = next((t for t in reversed(turns) if t["role"] == "reviewer" and t["stage"] == stage), {})
+    return previous.get("subject"), previous.get("evidence_input", {}).get("families", [])
+
+
+def plan_readiness(reports, decisions, coverage, required, retired=()):
+    if not workflow.named_capabilities_verified(coverage, required, retired):
+        return False
+    for job, report in reports:
+        for index, item in enumerate(report["results"]):
+            if item["selector"] != {"kind": "qualification"} or decisions[job["receipt"]["sha256"], index] != "current":
+                continue
+            data = item["evidence"]
+            if readiness_observed(job, item, coverage):
+                return True
+            # A complete readiness probe can also include explicit requirements. Only
+            # the independently retired extras may account for an unavailable result.
+            ignored = set(retired) | set(refreshed_retirements(job))
+            if ignored and data.get("required"):
+                baseline = readiness_capabilities(job["binding"]["families"], data.get("cargo_lock_sha256"), data.get("runtime_tmp"))
+                still_required = set(baseline) | (set(data["required"]) - ignored)
+                if all(coverage.get(name, {}).get("status") == "verified" for name in still_required):
+                    return True
+    return False
+
+
+def refreshed_retirements(job):
+    recovery = job.get("reassessment", {})
+    return recovery.get("retired", ()) if job["receipt"]["sha256"] != recovery.get("receipt") else ()
+
+
+def required_plan_observations(step, data):
+    proof = step["evidence_input"]
+    baseline = readiness_capabilities(proof["families"], data.get("cargo_lock_sha256"), data.get("runtime_tmp"))
+    return set(baseline) | (set(proof.get("required_capabilities", ())) - set(step.get("retired_capabilities", ())))
+
+
+PLAN_EVIDENCE_SCOPE = ("attempt", "authorization", "configuration", "base", "tree", "context", "subject", "families")
+
+
+def expired_plan_observation(step, reports, at):
+    """Locate the originally applicable full readiness result, including its selector index."""
+    proof = step.get("evidence_input", {})
+    if proof.get("version") != 2 or not proof.get("families") or at < proof["at"]:
+        return None
+    dispositions = dict(zip(proof["receipts"], proof["applicability"]))
+    for job, report in reports:
+        digest = job["receipt"]["sha256"]
+        if any(job["binding"].get(k) != proof.get(k) for k in (*PLAN_EVIDENCE_SCOPE, "environment", "runner", "slot", "policy")):
+            continue
+        for index, (item, status) in enumerate(zip(report["results"], dispositions.get(digest, ()))):
+            if item["selector"] != {"kind": "qualification"} or status != "current":
+                continue
+            data = item["evidence"]
+            needed = required_plan_observations(step, data)
+            coverage = proof["coverage"]
+            if (not data.get("required") or any(coverage.get(n, {}).get("status") != "verified" for n in needed)
+                    or not plan_readiness([(job, report)], {(digest, i): v for i, v in enumerate(dispositions[digest])},
+                                          coverage, proof.get("required_capabilities", ()), step.get("retired_capabilities", ()))):
+                return None
+            if at - data["observed_at"] >= 1800 or any(at - coverage[n]["observed_at"] >= 1800 for n in needed):
+                return [digest, index], needed
+    return None
+
+
+def plan_refresh_used(progress, step, reports, at):
+    proof = step.get("evidence_input", {})
+    if any(job.get("reassessment") and all(job["binding"].get(k) == proof.get(k) for k in PLAN_EVIDENCE_SCOPE)
+           for job in progress.get("evidence_jobs", ())):
+        return True
+    supplements = set(proof.get("supplemental", ()))
+    # A new reviewer must receive every supplemental receipt in its original
+    # request chain. Do not spend the general probe when a necessary link cannot renew.
+    for job, report in reports:
+        if not job.get("previous_receipts") or job["receipt"]["sha256"] not in supplements:
+            continue
+        if (not evidence_fresh(report, at) or any(
+                result["selector"].get("capabilities") and any(at-row["observed_at"] >= 1800
+                    for row in result["evidence"].get("observations", {}).values()) for result in report["results"])):
+            return True
+    return False
+
+
+def plan_refresh_allowed(record):
+    p = record["progress"]
+    pub = record.get("publication", {})
+    return (min(record["implementation_left"], record["qualification_left"]) > 0 and not record.get("cancel")
+            and not record.get("retry_requested") and not record.get("draft_pending") and "reconciling" not in p
+            and not any(pub.get(key) for key in ("target", "refresh", "readiness_invalidated", "supplement"))
+            and record.get("resume_status") not in (publication.PUBLISHING, publication.CI))
+
+
+def inventory_revision_link(link, step, revision):
+    proof = step.get("evidence_input", {})
+    return (link.get("inventory_log") and link.get("revision") == revision != proof.get("configuration")
+            and link.get("previous") == proof.get("configuration") and len(link.get("baseline", ())) == 4
+            and link["baseline"][:3] == [step["attempt"], step["sha256"], proof.get("tree")]
+            and step["stage"] == "plan" and step["role"] == "reviewer" and step.get("verdict") == "APPROVE")
+
+
+def plan_expiry_job(progress, step, reports, at):
+    """Select the original submitted reservation, once per qualification scope."""
+    proof = step.get("evidence_input", {})
+    if (proof.get("version") != 2 or not proof.get("families") or step.get("verdict") != "APPROVE"
+            or plan_refresh_used(progress, step, reports, at)):
+        return None
+    matching = [(j, r) for j, r in reports if all(j["binding"].get(k) == proof.get(k)
+                for k in (*PLAN_EVIDENCE_SCOPE, "environment", "runner", "slot", "policy"))]
+    current = capability_coverage(matching, step["subject"], proof["families"], at)
+    supplemental = set(proof.get("supplemental", ()))
+    if not supplemental <= {j["receipt"]["sha256"] for j, _ in matching}:
+        return None
+    observation = expired_plan_observation(step, matching, at)
+    if not observation:
+        return None
+    source, needed = observation
+    if (any(current.get(name, {}).get("status") not in ("verified", "expired") for name in needed)
+            or any(other["receipt"]["sha256"] not in proof["receipts"] and report["collected_at"] >= proof["at"]
+                   and any(item["selector"] == {"kind": "qualification"} or
+                           needed.intersection(item["selector"].get("capabilities", ())) for item in report["results"])
+                   for other, report in matching)):
+        return None
+    # The current full result may belong to a later reviewer request. Retain the
+    # original proactive reservation as the link for one new independent review.
+    return next(((job, source) for job, _ in matching if job["origin"] == "proactive" and not job.get("previous_receipts")
+                 and job["receipt"]["sha256"] in proof["receipts"] and job["selectors"] == [{"kind": "qualification"}]), None)
+
+
+def verify_capability_report(job, report, receipts):
+    """Verify coverage and the original measurement behind every claimed reuse."""
+    bound = job["binding"]
+    if (type(report.get("sequence")) is not int or report["sequence"] < 1
+            or type(report.get("collected_after")) is not int or report["collected_after"] < bound["after_ordinal"]):
+        raise CheckpointIntegrityError("Invalid capability measurement capture order")
+    if [r["selector"] for r in report["results"]] != job["selectors"]:
+        raise CheckpointIntegrityError("Capability receipt does not cover its ordered selectors")
+    for result in report["results"]:
+        if result["selector"]["kind"] != "qualification":
+            continue
+        data = result["evidence"]
+        rows = data.get("observations", {})
+        if "observations" not in data and data["result"] == "unavailable":
+            continue  # Environment setup failed before any measurement.
+        required = sorted(set(readiness_capabilities(bound["families"], data.get("cargo_lock_sha256"),
+                                                     data.get("runtime_tmp"))) | set(bound.get("review_capabilities", [])))
+        explicit = result["selector"].get("capabilities")
+        if (set(rows) != set(explicit or required) or data["required"] != ([] if explicit else required)
+                or data["families"] != bound["families"] or data["result"] != (
+                    "observed" if all(row["status"] == "verified" for row in rows.values()) else "unavailable")):
+            raise CheckpointIntegrityError("Capability receipt coverage differs from its reservation")
+        for name, row in rows.items():
+            checks, status = row["checks"], row["status"]
+            labels = [c["check"] for c in checks]
+            if (status not in ("verified", "unsupported", "unverified", "failed")
+                    or not 0 <= row["observed_at"] <= data["observed_at"] <= report["collected_at"]
+                    or status == "verified" and (not checks or any(c["status"] != "observed" for c in checks)
+                        or len(labels) != len(set(labels))
+                        or set(labels) != capability_check_names(name, bound["families"], data.get("cargo_lock_sha256")))):
+                raise CheckpointIntegrityError("Invalid capability measurement")
+            for ref in ([row["source"]] if "source" in row else []) + row.get("supersedes", []):
+                if (not isinstance(ref, list) or len(ref) != 2 or ref[0] not in receipts or type(ref[1]) is not int):
+                    raise CheckpointIntegrityError("Missing or reordered capability measurement provenance")
+                prior, previous_report = receipts[ref[0]]
+                if (not 0 <= ref[1] < len(previous_report["results"])
+                        or prior["binding"].get("protocol") != 2 or type(previous_report.get("sequence")) is not int
+                        or previous_report["sequence"] >= report["sequence"]
+                        or previous_report["collected_after"] > report["collected_after"]
+                        or previous_report["collected_at"] > report["collected_at"]
+                        or any(prior["binding"].get(k) != bound.get(k) for k in (
+                            "attempt", "base", "tree", "configuration", "authorization", "context", "runner", "slot",
+                            "policy", "environment", "protocol", "subject", "families"))):
+                    raise CheckpointIntegrityError("Incompatible capability measurement provenance")
+                previous = previous_report["results"][ref[1]]["evidence"].get("observations", {}).get(name)
+                if (not previous or "source" in previous or previous["observed_at"] > row["observed_at"]
+                        or "source" in row and (row.get("supersedes")
+                            or any(row[k] != previous[k] for k in ("status", "checks", "observed_at")))):
+                    raise CheckpointIntegrityError("Capability measurement differs from its source")
+
+
 def current_evidence(reports, *, subject=None, families=None, dependencies=(), at):
     """Classify individual observations without rewriting or dropping receipt provenance."""
     decisions = {item["issue"]: item for item in dependencies}
@@ -598,7 +905,7 @@ def current_evidence(reports, *, subject=None, families=None, dependencies=(), a
             entries[ref] = "historical"
             if qualification and families is not None and (subject != binding["subject"] or families != binding["families"]):
                 continue
-            key = (("qualification", qualification_evidence_key(binding)) if qualification
+            key = (("qualification", qualification_evidence_key(binding), tuple(item["selector"].get("capabilities", []))) if qualification
                    else ("prerequisite", json_bytes(item["selector"])))
             observed = evidence.get("observed_at", report.get("collected_at", 0))
             rank = (observed, binding["after_ordinal"], digest)
@@ -649,10 +956,65 @@ def owner_decision_checkpoint(record):
     return None
 
 
+def explicit_retries_used(history, record):
+    same_grant = [item for item in history if item["approved"] == record["approved"]]
+    return len(same_grant) - 1 + sum(item.get("completed_checkpoint_retries", 0) for item in same_grant)
+
+
+def evidence_source_tree(record):
+    p = record["progress"]
+    return p["candidate"]["source_tree"] if "amendment" in p and "candidate" in p else record["base_tree"]
+
+
+def evidence_checkpoint_job(record):
+    p = record["progress"]
+    jobs = p.get("evidence_jobs", [])
+    delivery = p.get("evidence_delivery")
+    collecting = "pending_evidence" in p
+    if collecting:
+        index = p["pending_evidence"]
+    elif isinstance(delivery, dict):
+        index = delivery.get("job")
+    elif delivery is True:
+        # Older runtimes marked delivery without identifying the job. Continue only
+        # when the reservation at this native cursor identifies a single receipt.
+        matches = [i for i, job in enumerate(jobs) if job.get("receipt") and
+                   job["binding"].get("after_ordinal") == len(p["turns"])]
+        if len(matches) != 1:
+            return None
+        index = matches[0]
+    else:
+        return None
+    if type(index) is not int or not 0 <= index < len(jobs):
+        return None
+    job = jobs[index]
+    expected = dict(attempt=record["id"], base=record["base"], tree=evidence_source_tree(record),
+                    authorization=record["authorization_revision"], configuration=workflow.binding(record),
+                    stage=p["stage"], role=p["role"], context=p.get("context"), slot=record.get("slot", 0))
+    if (job["state"] != ("queued" if collecting else "ready") or (not collecting and not job.get("receipt"))
+            or any(job["binding"].get(k) != v for k, v in expected.items())):
+        return None
+    return index
+
+
+def checkpoint_subject(record):
+    p = record["progress"]
+    if (job := evidence_checkpoint_job(record)) is not None:
+        # Refreshes, new receipt timestamps and the transition to delivery all keep
+        # the same reservation in this attempt's append-only, bounded list.
+        return sha(json_bytes(["dispatcher-evidence", job]))
+    scope = p.get("scope")
+    if scope:
+        scope = dict(scope, paths=sorted(set(scope["paths"])), prerequisites=sorted(set(scope["prerequisites"])),
+                     baseline=sorted(scope.get("baseline", [])))
+    return sha(json_bytes([p["stage"], p["role"], record["base_tree"],
+                           p.get("candidate", {}).get("source_tree"), scope]))
+
+
 def test_inventory(receipt, output):
     """Compare named Rust results with libtest's own totals, never declarations."""
     if sha(output) != receipt["sha256"]:
-        raise AttemptError("Qualification log digest changed")
+        raise CheckpointIntegrityError("Qualification log digest changed")
     text = output.decode(errors="replace")
     # With uncaptured output libtest can print diagnostics between the name
     # and a standalone result. Never pair a result across tests or suites.
@@ -700,7 +1062,7 @@ def save_report(folder, name, report):
 def read_report(folder, ref, read=None):
     raw = (read or private_read)(folder / ref["file"], AUTHORITY_UID)
     if sha(raw) != ref["sha256"]:
-        raise AttemptError("Protected qualification report changed")
+        raise CheckpointIntegrityError("Protected qualification report changed")
     return json.loads(raw)
 
 
@@ -1630,10 +1992,11 @@ class Host:
         issue = self.github.issue(number)
         if (issue.get("state") != "open" or LABEL not in {label["name"] for label in issue["labels"]}
                 or revision(issue) != approved["revision"]):
-            raise AttemptError("GitHub label withdrawn, issue closed or requirements changed", "awaiting")
+            raise AttemptError("GitHub label withdrawn, issue closed or requirements changed", "awaiting",
+                               classification="authorization")
         with self.ledger.transaction() as state:
             if state["approvals"].get(str(number)) != approved:
-                raise AttemptError("Operator approval was withdrawn or changed", "awaiting")
+                raise AttemptError("Operator approval was withdrawn or changed", "awaiting", classification="authorization")
         return issue
 
     def prerequisite(self, number, base, *, native=False, tick=lambda: None):
@@ -1746,7 +2109,7 @@ class Host:
             decisions = self.plan_dependencies(number, base, proposed)
             if candidate and (any("pr" not in d for d in decisions)
                               or decisions != candidate["dependencies"]):
-                raise AttemptError("Approved prerequisites changed or lack an accepted merge")
+                raise AttemptError("Approved prerequisites changed or lack an accepted merge", classification="prerequisite")
         else:
             decisions = self.fixed_dependencies(approved, base)
         published = (candidate or {}).get("publication", {})
@@ -1778,7 +2141,7 @@ class Host:
 
     def dependency_repo(self, item):
         if item.get("repository_url") != f"https://api.github.com/repos/{self.repo}":
-            raise AttemptError("Cross-repository dependency needs operator resolution")
+            raise AttemptError("Cross-repository dependency needs operator resolution", classification="authorization")
         return True
 
     def evidence_dir(self, record, create=False):
@@ -2027,6 +2390,98 @@ class Host:
             stopped.add(fields[b"Id"])
         return stopped == {UNIT.encode(), PEER.encode()}
 
+    def activate_writer_continuation(self, request, proposed):
+        """Bind one proved predecessor and its first evidence job in the activation transaction."""
+        link = request["writer_continuation"]
+        keys = {"attempt", "review", "request", "record_sha256", "generation", "previous_source", "previous_revision"}
+        programs = request.get("previous_programs")
+        publication.require(set(request) == {"source", "rollback", "previous_programs", "writer_continuation"}
+                            and request["rollback"] is False and isinstance(link, dict) and set(link) == keys
+                            and isinstance(link["attempt"], str)
+                            and re.fullmatch(r"[1-9]\d*-[1-9]\d*-[a-f0-9]{8}", link["attempt"])
+                            and all(isinstance(link[k], str) and re.fullmatch(r"[a-f0-9]{64}", link[k])
+                                    for k in keys - {"attempt", "generation"})
+                            and isinstance(link["generation"], str) and re.fullmatch(r"[a-f0-9]{32}", link["generation"])
+                            and isinstance(programs, dict) and programs.keys() == proposed["programs"].keys()
+                            and all(isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) for v in programs.values()),
+                            "Invalid retained writer activation")
+        source, revision = proposed["source"], proposed["revision"]
+        previous = REVISIONS / link["previous_source"]
+        publication.require(previous.resolve() == previous and previous.is_dir(), "Missing retained source")
+        prior = workflow.load(previous, self.config, previous_programs=programs)
+        publication.require((prior["source"], prior["revision"]) == (link["previous_source"], link["previous_revision"])
+                            and prior["files"] == proposed["files"] and prior["source"] != source,
+                            "Retained engineering definitions, target or installed settings changed")
+        key = link["attempt"].split("-")[0]
+        envelope = sha(json_bytes(request))
+        with execution_lock():
+            self.storage()
+            self.launchers()
+            publication.require(self.workers_stopped() and not self.other_work(),
+                                "Stop both workers and close engineering sessions before continuation")
+            with self.ledger.transaction() as state:
+                publication.require(state["paused"] and not state["manual"] and not state["hold"]
+                                    and state["configurations"].get(prior["source"]) == prior["revision"],
+                                    "Original registered policy and paused admissions required")
+                history = state["attempts"].get(key, [])
+                record = history[-1] if history else {}
+                publication.require(record.get("id") == link["attempt"] and state["approvals"].get(key) == record["approved"],
+                                    "Retained planning grant or latest attempt changed")
+                p = record["progress"]
+                queued = p["evidence_jobs"][-1] if p.get("evidence_jobs") else {}
+                if (p.get("continuation", {}).get("envelope") == envelope and workflow.binding(record) == revision
+                        and state["configurations"].get(source) == revision and WORKFLOW.resolve() == REVISIONS / source
+                        and record["status"] == "answered" and p["turns"][-1]["sha256"] == link["request"]
+                        and queued.get("origin") == "continuation" and queued["binding"]["response"] == link["request"]
+                        and queued["state"] == "queued" and queued["attempts"] == 0
+                        and p.get("pending_evidence") == len(p["evidence_jobs"])-1):
+                    return revision
+                publication.require(state["generation"] == link["generation"]
+                                    and sha(json_bytes(record)) == link["record_sha256"]
+                                    and workflow.binding(record) == prior["revision"] and source not in state["configurations"]
+                                    and WORKFLOW.resolve() in (previous, REVISIONS / source),
+                                    "Retained checkpoint, generation or active configuration changed")
+                for other, grant in state["approvals"].items():
+                    if other != key:
+                        latest = grant_attempt(state["attempts"].get(other), grant) or {}
+                        publication.require(latest.get("status") in ("accepted", "rejected", "superseded"),
+                                            "An unrelated unfinished grant still requires its registered policy")
+                publication.require(not any(h and (h[-1]["status"] in ACTIVE or h[-1].get("draft_pending")
+                                                   or h[-1]["status"] in (workflow.CHECKED, workflow.READY))
+                                            for h in state["attempts"].values()), "Outstanding execution or readiness")
+            # The execution lock excludes workers. Owner controls and the ledger can still change
+            # while we verify GitHub and protected artifacts. Compare generation again before binding.
+            subject, families, dependencies = self.bounded_operation("verify retained planning checkpoint",
+                                                                     lambda: self.retained_writer(record, link, prior))
+            if dependencies:
+                p["required_prerequisites"] = sorted(set(p.get("required_prerequisites", [])) | dependencies)
+            if "continuation" in p:
+                p.setdefault("continuation_history", []).append(p["continuation"])
+            p["continuation"] = dict(previous=prior["revision"], revision=revision, checkpoint=link["record_sha256"],
+                                     writer_request=link["request"], plan_review=link["review"], envelope=envelope,
+                                     at=time.time())
+            p["writer_continuation"] = dict(request=link["request"], review=link["review"],
+                                            cursors={step["role"]: step["turn"] for step in p["turns"][-2:]})
+            selector = dict(kind="qualification", capabilities=list(workflow.CONTINUATION_CAPABILITIES))
+            self.evidence_job(record, [selector], families, "continuation", subject=subject, step=p["turns"][-1])
+            p["finished"] = False
+            record.update(status="answered", reason="Retained writer capability discovery queued", retry_at=0)
+            with self.ledger.transaction(write=True) as state:
+                publication.require(state["generation"] == link["generation"]
+                                    and WORKFLOW.resolve() in (previous, REVISIONS / source),
+                                    "Planning continuation changed during verification")
+                state["attempts"][key][-1] = record
+                state["configurations"][source] = revision
+                self.select_configuration(REVISIONS / source)
+        return revision
+
+    @staticmethod
+    def select_configuration(directory):
+        temporary = WORKFLOW.with_name(".activate-" + secrets.token_hex(4))
+        temporary.symlink_to(directory)
+        os.replace(temporary, WORKFLOW)
+        sync_directory(WORKFLOW.parent)
+
     def activate(self, request):
         source = request["source"]
         if not re.fullmatch(r"[a-f0-9]{64}", source):
@@ -2035,6 +2490,8 @@ class Host:
         proposed = self.workflow_config(directory)
         if directory.is_symlink() or proposed["source"] != source:
             raise AttemptError("Staged definitions or installed runtime differ from the approved digest")
+        if "writer_continuation" in request:
+            return self.activate_writer_continuation(request, proposed)
         plan_review = request.get("plan_review")
         if plan_review is not None:
             publication.require(set(request) == {"source", "rollback", "previous_programs", "plan_review"}
@@ -2278,10 +2735,7 @@ class Host:
             if request["rollback"] and known.get(source) != proposed["revision"]:
                 raise AttemptError("Rollback requires a previously activated compatible revision")
             # Only definitions change. The ledger, grants and revocations stay in place.
-            temporary = WORKFLOW.with_name(".activate-" + secrets.token_hex(4))
-            temporary.symlink_to(directory)
-            os.replace(temporary, WORKFLOW)
-            sync_directory(WORKFLOW.parent)
+            self.select_configuration(directory)
             known[source] = proposed["revision"]
         return proposed["revision"]
 
@@ -2324,7 +2778,8 @@ class Host:
                 issue = api.issue(record["issue"])
                 if (issue.get("state") != "open" or LABEL not in {label["name"] for label in issue["labels"]}
                         or revision(issue) != record["approved"]["revision"]):
-                    raise AttemptError("GitHub withdrew approval or changed requirements", "awaiting")
+                        raise AttemptError("GitHub withdrew approval or changed requirements", "awaiting",
+                                           classification="authorization")
             except ResourceWait as error:
                 # An in-flight native submission must be reconciled after a
                 # monitoring interruption. A local handoff can simply wait.
@@ -2352,7 +2807,8 @@ class Host:
                 if current.get("cancel"):
                     raise AttemptError("Attempt cancelled by operator", "cancelled")
                 if state["approvals"].get(str(record["issue"])) != record["approved"]:
-                    raise AttemptError("Operator approval was withdrawn or changed", "awaiting")
+                    raise AttemptError("Operator approval was withdrawn or changed", "awaiting",
+                                       classification="authorization")
             now = time.monotonic()
             if remote is not None:
                 try:
@@ -2394,11 +2850,25 @@ class Host:
     def qualification_program(name):
         return RUST / "cargo" if name == "cargo" else Path("/usr/bin") / name
 
-    def probe_qualification(self, record, families, remaining, tick):
-        """Check readiness on the pinned base before opening either agent workspace."""
+    def configured_capabilities(self, families, dependency_lock, runtime_tmp):
+        declarations = {name: "configured" for name in readiness_capabilities(families, dependency_lock, runtime_tmp)}
+        if not dependency_lock:
+            declarations.pop("offline_dependencies", None)
+        expected = self.config.get("checks_policy_digest")
+        if expected and self.scope:
+            policy = POLICY.read_bytes()
+            if sha(policy) != expected:
+                raise AttemptError("Qualification capability policy changed", systemic=True)
+            network = tomllib.loads(policy.decode())["permissions"]["holy-checks"]["network"]
+            declarations["ipv4_loopback"] = ("configured" if network.get("enabled") and network.get("allow_local_binding")
+                                             else "disabled")
+        return declarations
+
+    def probe_qualification(self, record, families, remaining, tick, *, capabilities=None, review_capabilities=()):
+        """Measure the exact source that the independent planning turn can inspect."""
+        candidate = record["progress"].get("candidate") if "amendment" in record.get("progress", {}) else None
         with self.qualification_phase("qualification readiness", tick), self.qualification_workspace(
-                record, {"source_tree": record["base_tree"]}, remaining,
-                                          pinned=True) as (source, runner, verify, lock):
+                record, candidate or {"source_tree": record["base_tree"]}, remaining, pinned=not candidate) as (source, runner, verify, lock):
             sandbox = self.qualification_sandbox(source)
             # Use the same sandbox workspace root as qualification. Materialization
             # rejects project Cargo configuration and the workspace checks its ancestors.
@@ -2437,37 +2907,54 @@ class Host:
                       "    os.makedirs(directory, exist_ok=True)\n"
                       "    with tempfile.TemporaryFile(dir=directory) as output:\n"
                       "        output.write(b'holy qualification probe')\n")
-            results.append(probe("command resolution", [PYTHON, "-I", "-c", resolve, *sorted(set(paths))]))
-            results.append(probe("writable build outputs", [PYTHON, "-I", "-c", writes]))
-            if "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" in runner.env:
-                results.append(probe("test temporary output", [PYTHON, "-I", "-c", RUNTIME_TMP_PROBE, str(RUNTIME_TMP)]))
-            for name in sorted(programs - {"cargo"}):
-                results.append(probe(name, [self.qualification_program(name), "--version"], r"\b(\d+\.\d+(?:\.\d+)?)\b"))
-            if "cargo" in programs or lock:
-                for tool in ("cargo", "rustc", "rustdoc"):
-                    results.append(probe(tool, [RUST / tool, "--version"], rf"^{tool} (1\.92\.0)\b"))
-                for family, component in (("fmt", "rustfmt"), ("clippy", "clippy")):
-                    if f"cargo {family}" in families:
-                        results.append(probe(component, [RUST / "cargo", family, "--version"],
-                                             r"\b(\d+\.\d+\.\d+)\b"))
-                if "cargo clippy" in families:
+            runtime_tmp = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER" in runner.env
+            required = sorted(set(readiness_capabilities(families, lock, runtime_tmp)) | set(review_capabilities))
+            configured = self.configured_capabilities(families, lock, runtime_tmp)
+            requested = required if capabilities is None else capabilities
+            observations = {}
+            for capability in requested:
+                checks = []
+                if capability == "command_resolution" and paths:
+                    checks.append(probe("command resolution", [PYTHON, "-I", "-c", resolve, *sorted(set(paths))]))
+                elif capability == "writable_outputs":
+                    checks.append(probe("writable build outputs", [PYTHON, "-I", "-c", writes]))
+                elif capability == "runtime_temp" and runtime_tmp:
+                    checks.append(probe("test temporary output", [PYTHON, "-I", "-c", RUNTIME_TMP_PROBE, str(RUNTIME_TMP)]))
+                elif capability == "toolchain_versions":
+                    for name in sorted(programs - {"cargo"}):
+                        checks.append(probe(name, [self.qualification_program(name), "--version"], r"\b(\d+\.\d+(?:\.\d+)?)\b"))
+                    if "cargo" in programs or lock:
+                        for tool in ("cargo", "rustc", "rustdoc"):
+                            checks.append(probe(tool, [RUST / tool, "--version"], rf"^{tool} (1\.92\.0)\b"))
+                    for family, component in (("fmt", "rustfmt"), ("clippy", "clippy")):
+                        if f"cargo {family}" in families:
+                            checks.append(probe(component, [RUST / "cargo", family, "--version"], r"\b(\d+\.\d+\.\d+)\b"))
+                elif capability == "clippy_startup" and "cargo clippy" in families:
+                    status = "observed"
                     try:
                         self.check_clippy_environment(cwd=source, runner=runner, timeout=remaining(), tick=tick)
                     except AttemptError as error:
                         if error.systemic or error.status == "interrupted":
                             raise
-                        results.append({"check": "Clippy driver startup", "status": "failed"})
-                    else:
-                        results.append({"check": "Clippy driver startup", "status": "observed"})
-                if lock:
-                    results.append(probe("locked offline Cargo dependency resolution",
-                                         [RUST / "cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--all-features",
-                                          "--manifest-path", source / "Cargo.toml"], limit=EVIDENCE_LIMIT))
-                else:
-                    results.append({"check": "locked offline Cargo dependency resolution", "status": "unverified"})
-            return dict(result="observed" if all(item["status"] == "observed" for item in results) else "unavailable",
-                        families=families, checks=results, profile="holy-checks",
-                        observed_at=time.time(), cargo_lock_sha256=lock)
+                        status = "failed"
+                    checks.append({"check": "Clippy driver startup", "status": status})
+                elif capability == "offline_dependencies" and lock:
+                    checks.append(probe("locked offline Cargo dependency resolution",
+                                        [RUST / "cargo", "metadata", "--format-version", "1", "--locked", "--offline",
+                                         "--all-features", "--manifest-path", source / "Cargo.toml"], limit=EVIDENCE_LIMIT))
+                elif capability in ("filesystem_restrictions", "ipv4_loopback", "local_socketpair"):
+                    script = {"filesystem_restrictions": FILESYSTEM_PROBE, "ipv4_loopback": IPV4_PROBE,
+                              "local_socketpair": LOCAL_SOCKET_PROBE}[capability]
+                    checks.append(probe(capability, [PYTHON, "-I", "-c", script]))
+                status = ("verified" if all(c["status"] == "observed" for c in checks) else "failed") if checks else (
+                    "unverified" if capability == "offline_dependencies" and "cargo" in programs else "unsupported")
+                observations[capability] = dict(status=status, checks=checks, observed_at=time.time())
+                results.extend(checks)
+            return dict(result="observed" if all(m["status"] == "verified" for m in observations.values()) else "unavailable",
+                        observations=observations, required=required if capabilities is None else [],
+                        families=families, checks=results, profile="holy-checks", cargo_lock_sha256=lock,
+                        runtime_tmp=runtime_tmp, configured=configured, observed_at=time.time())
+
 
     def qualify(self, record, candidate, exported, evidence, remaining, tick, deadline, prefix="",
                 *, baseline=False, environment=None, requalify=False, recovery=None):
@@ -2609,7 +3096,7 @@ class Host:
             tick()
             budget = deadline - time.monotonic()
             if budget <= 0:
-                raise AttemptError("Qualification deadline expired", "interrupted")
+                raise AttemptError("Qualification deadline expired", "interrupted", classification="budget_exhausted")
             return min(180, budget)
 
         exported = self.snapshot(record, export=True, timeout=remaining(), tick=tick)
@@ -2644,7 +3131,7 @@ class Host:
         def remaining():
             tick()
             if time.monotonic() >= deadline:
-                raise AttemptError("Qualification deadline expired", "interrupted")
+                raise AttemptError("Qualification deadline expired", "interrupted", classification="budget_exhausted")
             return min(180, deadline - time.monotonic())
 
         if self.bounded_operation("verify qualification baseline", lambda: self.git(
@@ -2761,7 +3248,7 @@ class Host:
                 raise AttemptError(f"Candidate evidence changed: {name}")
             yield name, data
 
-    def answers(self, progress, *, inference=None):
+    def answers(self, progress, *, inference=None, verified_receipts=None):
         allowance = BOUNDED_LIST
 
         def read(path, owner):
@@ -2779,64 +3266,218 @@ class Host:
             previous = self.evidence_dir({"id": step["attempt"]})
             saved = read(previous / step["file"], AUTHORITY_UID)
             if sha(saved) != step["sha256"]:
-                raise AttemptError("WorkflowV2 evidence changed. Reconcile before resumption.")
+                raise CheckpointIntegrityError("WorkflowV2 evidence changed. Reconcile before resumption.")
             answer = json.loads(saved)
             if (bool(answer.get("evidence_requests")) != bool(step.get("evidence_request"))
                     or step.get("verdict") != answer.get("verdict")):
-                raise AttemptError("Evidence request differs from the recorded turn")
+                raise CheckpointIntegrityError("Evidence request differs from the recorded turn")
+            if (step.get("evidence_input", {}).get("version") == 1
+                    and any("capabilities" in s for s in answer.get("evidence_requests", []))):
+                raise CheckpointIntegrityError("Historical version one turn contains an unsupported capability selector")
+            if "retired_capabilities" in step and (
+                    step.get("evidence_input", {}).get("version") != 2 or step["stage"] != "plan"
+                    or step["role"] != "reviewer" or answer.get("verdict") != "APPROVE"
+                    or not step["retired_capabilities"] or step["retired_capabilities"] != sorted(answer.get("retired_capabilities", []))):
+                raise CheckpointIntegrityError("Capability retirement differs from its independent decision")
             answers.append(answer)
         steps = {step["turn"]: (step, answer) for step, answer in zip(progress["turns"], answers)}
+        ordinals = {step["turn"]: i+1 for i, step in enumerate(progress["turns"])}
+        requests = set()
         receipts = {}
         for job in progress.get("evidence_jobs", []):
             binding = job["binding"]
+            if (binding.get("protocol", 1) not in (1, 2)
+                    or binding.get("protocol", 1) == 1 and any("capabilities" in s for s in job["selectors"])):
+                raise CheckpointIntegrityError("Unsupported evidence reservation protocol")
+            if binding.get("protocol") == 2 and job["origin"] == "proactive":
+                ordinal = binding["after_ordinal"]
+                pos, _ = workflow.planning_subject(progress, ordinal, binding["stage"])
+                writer = progress["turns"][pos]
+                if (job["origin"] != "proactive" or binding["role"] != "reviewer" or writer["sha256"] != binding["subject"]
+                        or binding["families"] != qualification_families(answers[pos]["scope"]["commands"])
+                        or binding.get("review_capabilities", []) != planning_capabilities(progress, ordinal, answers)):
+                    raise CheckpointIntegrityError("Qualification capability handoff differs from its reviewed writer")
+            if job["origin"] not in ("proactive", "request", "legacy", "continuation"):
+                raise CheckpointIntegrityError("Unknown evidence reservation origin")
             if job["origin"] != "proactive":
                 step, answer = steps.get(binding["turn"], ({}, {}))
                 if (any(step.get(key) != binding[key] for key in ("attempt", "stage", "role"))
+                        or binding["after_ordinal"] != ordinals.get(binding["turn"])
                         or step.get("sha256") != binding["response"]
                         or (job["origin"] == "request" and
                             workflow.evidence_selectors(answer.get("evidence_requests")) != job["selectors"])):
-                    raise AttemptError("Evidence reservation does not match the saved request")
+                    raise CheckpointIntegrityError("Evidence reservation does not match the saved request")
+                if binding.get("protocol") == 2:
+                    scope = answer.get("scope", {}) if step["stage"] == "plan" and step["role"] == "implementation" else {}
+                    source = step.get("evidence_input", {})
+                    families = qualification_families(scope["commands"]) if scope.get("commands") else source.get("families", [])
+                    if job["origin"] == "legacy":
+                        pos, _ = workflow.planning_subject(progress, binding["after_ordinal"]-1, step["stage"])
+                        families = qualification_families(answers[pos]["scope"]["commands"])
+                        if progress["turns"][pos]["sha256"] != binding["subject"]:
+                            raise CheckpointIntegrityError("Retained reservation covers a different reviewed plan")
+                    if families != binding["families"] or (job["origin"] == "request" and source.get("capability_subject") != binding["subject"]):
+                        raise CheckpointIntegrityError("Evidence reservation scope differs from its original turn")
+                if job["origin"] == "request":
+                    if binding["turn"] in requests:
+                        raise CheckpointIntegrityError("Duplicate reservation for a completed request")
+                    requests.add(binding["turn"])
+                if job["origin"] == "continuation":
+                    proof = progress.get("writer_continuation", {})
+                    pos = next(i for i, t in enumerate(progress["turns"]) if t["turn"] == step["turn"])
+                    review = progress["turns"][pos-1] if pos else {}
+                    if (proof.get("request") != step["sha256"] or proof.get("review") != review.get("sha256")
+                            or review.get("subject") != binding["subject"] or review.get("verdict") != "REVISE"
+                            or step["role"] != "implementation" or step["stage"] != "plan"
+                            or step.get("evidence_input", {}).get("version") != 1
+                            or answer.get("evidence_requests") != [{"kind": "qualification"}]
+                            or job["selectors"] != [{"kind": "qualification", "capabilities": list(workflow.CONTINUATION_CAPABILITIES)}]):
+                        raise CheckpointIntegrityError("Capability continuation differs from the retained writer checkpoint")
             for ref in [*job.get("previous_receipts", []), *([job["receipt"]] if "receipt" in job else [])]:
+                receipt_position(ref)
                 report = read_report(self.evidence_dir({"id": binding["attempt"]}), ref, read)
-                if report["binding"] != binding or report["selectors"] != job["selectors"]:
-                    raise AttemptError("Evidence receipt does not match its reservation")
+                original = binding
+                if "inventory_review" in job and ref in job.get("previous_receipts", ()):
+                    step = steps.get(job["inventory_review"], ({}, None))[0]
+                    links = [progress.get("continuation", {}), *progress.get("continuation_history", ())]
+                    if (not step or not any(inventory_revision_link(link, step, binding["configuration"]) for link in links)
+                            or ref["sha256"] not in step["evidence_input"]["receipts"]
+                            or job.get("reassessment", {}).get("turn") != step["turn"]
+                            and ref["sha256"] not in step.get("supplemental_evidence", ())):
+                        raise CheckpointIntegrityError("Receipt revision differs from its approved inventory continuation")
+                    original = binding | {"configuration": step["evidence_input"]["configuration"]}
+                if ref["sha256"] == job.get("invalidated_receipt"):
+                    original = binding | job["prior_environment"]
+                    if set(job["prior_environment"]) != {"runner", "environment"}:
+                        raise CheckpointIntegrityError("Invalid previous capability environment")
+                if report["binding"] != original or report["selectors"] != job["selectors"]:
+                    raise CheckpointIntegrityError("Evidence receipt does not match its reservation")
                 if ref["sha256"] in receipts:
-                    raise AttemptError("Duplicate dispatcher evidence receipt")
-                receipts[ref["sha256"]] = (job, report)
+                    raise CheckpointIntegrityError("Duplicate dispatcher evidence receipt")
+                historical = dict(job, receipt=ref, binding=original)
+                receipts[ref["sha256"]] = (historical, report)
+        # A later reservation may supply the successful full result used by the
+        # original independent approval. Resolve its exact receipt and selector now.
+        for job in progress.get("evidence_jobs", []):
+            binding = job["binding"]
             if recovery := job.get("reassessment"):
                 step, _ = steps.get(recovery["turn"], ({}, {}))
-                if (not step or not workflow.qualification_reassessment(job, step)
-                        or [item["evidence"]["result"] for item in receipts[recovery["receipt"]][1]["results"]]
-                        != ["unavailable"]):
-                    raise AttemptError("Qualification reassessment differs from the original failed observation")
+                if not step or not workflow.qualification_reassessment(job, step):
+                    raise CheckpointIntegrityError("Qualification reassessment differs from the original failed observation")
+                prior, previous_report = receipts[recovery["receipt"]]
+                if recovery.get("cause") == "expired":
+                    at = recovery.get("at")
+                    latest = receipts[job["receipt"]["sha256"]][1]["collected_at"] if job.get("receipt") else time.time()
+                    observation = expired_plan_observation(step, receipts.values(), at) if type(at) in (int, float) else None
+                    measurement = recovery.get("measurement")
+                    if (not observation or at > latest or measurement != observation[0] or type(measurement[1]) is not int
+                            or recovery.get("retired", []) != step.get("retired_capabilities", [])
+                            or any(prior["binding"][k] != binding[k] for k in ("runner", "environment"))):
+                        raise CheckpointIntegrityError("Automatic qualification refresh differs from its submitted expired evidence")
+                elif "cause" in recovery or "retired" in recovery or "measurement" in recovery:
+                    raise CheckpointIntegrityError("Unexpected qualification reassessment authority")
+                elif previous_report["results"][0]["evidence"]["result"] != "unavailable":
+                    at = recovery.get("at", 0)
+                    latest = receipts[job["receipt"]["sha256"]][1]["collected_at"] if job.get("receipt") else time.time()
+                    if (step["evidence_input"].get("version") != 2 or type(at) not in (int, float)
+                            or not step["evidence_input"]["at"] <= at <= latest
+                            or all(prior["binding"][k] == binding[k] for k in ("runner", "environment"))
+                            and not expired_plan_observation(step, receipts.values(), at)):
+                        raise CheckpointIntegrityError("Qualification recheck lacks an unavailable or obsolete observation")
+        # A recheck of an early reservation may use a later reservation's observation.
+        # Capture order determines causality. Reservation order determines submission order.
+        sequences = set()
+        for job, report in receipts.values():
+            if job["binding"].get("protocol") == 2:
+                seq = report.get("sequence")
+                key = (job["binding"]["attempt"], seq)
+                if type(seq) is not int or seq <= 0 or key in sequences:
+                    raise CheckpointIntegrityError("Invalid capability measurement sequence")
+                sequences.add(key)
+                verify_capability_report(job, report, receipts)
+        ordered = [job["receipt"]["sha256"] for job, _ in sorted(receipts.values(), key=submission_order)]
         natives = {entry["turn"]: entry for entry in inference or ()}
         for i, step in enumerate(progress["turns"]):
+            if (i+1 < len(progress["turns"]) and step["turn"] not in requests
+                    and any("capabilities" in s for s in answers[i].get("evidence_requests", ()))):
+                raise CheckpointIntegrityError("Completed capability request lost its reservation before resumption")
             proof = step.get("evidence_input")
             native = natives.get(step["turn"], {})
+            admitted_plan = (step["stage"] == "plan" and step["role"] == "reviewer"
+                             and step.get("verdict") == "APPROVE" and "base" in step)
+            if (admitted_plan and (proof or {}).get("version") != 2
+                    and planning_capabilities(progress, i, answers)):
+                raise CheckpointIntegrityError("Admitted plan lacks submitted capability measurements")
             if not proof:
                 if native.get("evidence_input"):
-                    raise AttemptError("Completed turn is missing its native evidence input")
+                    raise CheckpointIntegrityError("Completed turn is missing its native evidence input")
                 continue
             if inference is not None and (native.get("evidence_input") != proof or native.get("response") != step["sha256"]
                     or native.get("outcome") != "completed" or native.get("writable") is not False
                     or any(native.get(key) != step[key] for key in ("attempt", "stage", "role", "thread"))):
-                raise AttemptError("Evidence input differs from its completed native submission")
+                raise CheckpointIntegrityError("Evidence input differs from its completed native submission")
             digests = proof["receipts"]
-            if (proof["version"] != workflow.EVIDENCE_PROTOCOL or len(set(digests)) != len(digests)
-                    or [digest for digest in receipts if digest in digests] != digests):
-                raise AttemptError("Evidence receipt history is missing or out of order")
+            if (type(proof["version"]) is not int or proof["version"] not in (1, 2) or len(set(digests)) != len(digests)
+                    or [digest for digest in ordered if digest in digests] != digests):
+                raise CheckpointIntegrityError("Evidence receipt history is missing or out of order")
             for digest in digests:
                 job, report = receipts[digest]
                 bound = job["binding"]
                 if (bound["attempt"] != step["attempt"] or bound["after_ordinal"] > i
                         or any(bound[key] != proof[key] for key in ("base", "tree", "configuration", "context"))
+                        or inference is not None and any(bound[key] != native[key] for key in (
+                            "base", "tree", "authorization", "configuration", "context"))
+                        or bound.get("protocol", 1) != proof["version"]
+                        or proof["version"] == 2 and (any(bound[k] != proof[k] for k in (
+                            "authorization", "slot", "environment", "runner", "policy")) or report["collected_at"] > proof["at"]
+                            or report["collected_after"] > i)
                         or not evidence_fresh(report, proof["at"])):
-                    raise AttemptError("Evidence receipt is stale or covers a different turn context")
+                    raise CheckpointIntegrityError("Evidence receipt is stale or covers a different turn context")
+            supplied = [receipts[d] for d in digests]
+            if proof["version"] == 2 and not {"coverage", "capability_subject", "families", "applicability",
+                                              "dependencies", "environment"} <= proof.keys():
+                raise CheckpointIntegrityError("Incomplete version two evidence input")
+            if "applicability" in proof:
+                decisions = current_evidence(supplied, subject=proof["subject"],
+                                             families=proof["families"] if proof.get("subject") and "families" in proof else None,
+                                             dependencies=proof["dependencies"], at=proof["at"])
+                if proof["applicability"] != [[decisions[d, j] for j in range(len(receipts[d][1]["results"]))] for d in digests]:
+                    raise CheckpointIntegrityError("Evidence applicability differs from its submitted observations")
+            if proof["version"] == 2:
+                scope = proof["capability_subject"]
+                if step["role"] == "reviewer":
+                    pos, linked = workflow.planning_subject(progress, i, step["stage"])
+                    subject = progress["turns"][pos]["sha256"]
+                    if linked != proof["supplemental"] or linked != step.get("supplemental_evidence"):
+                        raise CheckpointIntegrityError("Supplemental receipts differ from the original independent review")
+                else:
+                    subject, families = writer_evidence_scope(progress, i, step["stage"])
+                    if proof["families"] != families:
+                        raise CheckpointIntegrityError("Writer evidence differs from its submitted qualification scope")
+                if scope != subject or proof.get("coverage") != capability_coverage(supplied, scope, proof["families"], proof["at"]):
+                    raise CheckpointIntegrityError("Submitted capability coverage differs from its measurements")
+                handoff = planning_capabilities(progress, i, answers) if step["stage"] == "plan" else []
+                if proof.get("required_capabilities", []) != handoff:
+                    raise CheckpointIntegrityError("Submitted capability obligations differ from the protected requests")
+                if (step.get("retired_capabilities") or (admitted_plan and handoff)
+                        or (step["stage"] == "plan" and step.get("verdict") == "APPROVE"
+                        and "approved_plan" in progress and i == workflow.approval_pair(progress, "plan")[1])):
+                    if (step["stage"] != "plan" or step["role"] != "reviewer" or answers[i]["verdict"] != "APPROVE"
+                            or answers[i]["A"] or answers[i]["B"] or answers[i]["owner_action"]):
+                        raise CheckpointIntegrityError("Capability retirement requires independent plan approval")
+                    check_plan_scope(answers[pos]["scope"], int(step["attempt"].split("-")[0]))
+                    families = qualification_families(answers[pos]["scope"]["commands"])
+                    retired = sorted(answers[i].get("retired_capabilities", ()))
+                    if proof["families"] != families or not plan_readiness(supplied, decisions, proof["coverage"], handoff, retired):
+                        raise CheckpointIntegrityError("Approved plan lacks complete capability evidence at its independent review")
+                    workflow.verify_plan_capabilities(progress, answers, pos, i)
+        if verified_receipts is not None:
+            verified_receipts.update(receipts)
         return answers
 
-    def record_answers(self, record):
+    def record_answers(self, record, *, verified_receipts=None):
         def verify():
-            return self.answers(record["progress"], inference=record.get("inference", []))
+            return self.answers(record["progress"], inference=record.get("inference", []), verified_receipts=verified_receipts)
 
         if getattr(self, "_progressing", None):
             return self.bounded_operation("verify retained turns and evidence", verify)
@@ -2847,12 +3488,26 @@ class Host:
         system = os.uname()
         runner = sha(json_bytes(dict(profile="holy-checks", policy=policy, slot=record.get("slot", 0),
                                      platform=[system.sysname, system.release, system.machine])))
-        return dict(attempt=record["id"], base=record["base"], tree=record["base_tree"],
+        return dict(attempt=record["id"], base=record["base"], tree=evidence_source_tree(record),
                     configuration=workflow.binding(record), authorization=record["authorization_revision"],
                     context=record["progress"]["context"], slot=record.get("slot", 0),
                     policy=policy, runner=runner)
 
-    def evidence_job(self, record, selectors, families, origin, *, subject=None, step=None):
+    def capability_environment(self):
+        boot = Path("/proc/sys/kernel/random/boot_id")
+        # A reviewed configuration includes exact dispatcher program digests.
+        # The boot and launcher identities also invalidate a warm runner observation.
+        manifest = CODEX.parent / "sha256sums"
+        try:
+            vendor_seed = sha(private_read(QUALIFICATION / "vendor-lock.sha256", AUTHORITY_UID, 128))
+        except FileNotFoundError:
+            vendor_seed = None
+        return sha(json_bytes({"boot": boot.read_text().strip() if boot.is_file() else None,
+                               "launchers": sha(private_read(manifest, AUTHORITY_UID, 1024)),
+                               "vendor_seed": vendor_seed, "probe_version": 1}))
+
+    def evidence_job(self, record, selectors, families, origin, *, subject=None, step=None, progress_key=None,
+                     review_capabilities=()):
         p = record["progress"]
         jobs = p.setdefault("evidence_jobs", [])
         selectors = workflow.evidence_selectors(selectors)
@@ -2860,27 +3515,86 @@ class Host:
         same_stage = [job for job in jobs if job["binding"]["stage"] == p["stage"] and job["origin"] != "proactive"]
         if origin != "proactive":
             if len(same_stage) >= workflow.EVIDENCE_ROUNDS:
-                raise AttemptError("Supplemental evidence rounds exhausted")
+                raise AttemptError("Supplemental evidence rounds exhausted", classification="recovery_exhausted")
             if any(job["binding"]["role"] == p["role"] and job["binding"]["context"] == context["context"]
+                   and job["binding"]["tree"] == context["tree"]
+                   and job.get("progress_key") == progress_key and job["binding"]["families"] == families
                    and all(item in job["selectors"] for item in selectors) for job in same_stage):
-                raise AttemptError("Evidence already requested. Use the supplied result or report what remains blocked.")
+                raise AttemptError("Repeated evidence request without progress after reassessment", classification="recovery_exhausted")
         if "pending_evidence" in p:
             raise AttemptError("Another evidence collection is already reserved")
-        binding = dict(context, stage=p["stage"], role=p["role"], subject=subject, families=families,
+        binding = dict(context, protocol=workflow.EVIDENCE_PROTOCOL, environment=self.capability_environment(),
+                       stage=p["stage"], role=p["role"], subject=subject, families=families,
                        after_ordinal=len(p["turns"]))
         if step:
             binding.update(turn=step["turn"], response=step["sha256"])
+        if review_capabilities:
+            binding["review_capabilities"] = review_capabilities
         job = dict(binding=binding, selectors=selectors, origin=origin, state="queued", attempts=0)
+        if progress_key:
+            job["progress_key"] = progress_key
         p["pending_evidence"] = len(jobs)
         jobs.append(job)
         return job
 
     def evidence_reports(self, record, folder):
         context = self.evidence_context(record)
-        return [
-            (job, read_report(folder, job["receipt"])) for job in record["progress"].get("evidence_jobs", [])
-            if job["state"] == "ready" and all(job["binding"].get(k) == v for k, v in context.items())
-        ]
+        environment = self.capability_environment()
+        reports = []
+        for job in record["progress"].get("evidence_jobs", []):
+            bound = job["binding"]
+            if (job["state"] != "ready" or any(bound.get(k) != v for k, v in context.items())
+                    or bound.get("environment") != environment or bound.get("protocol") != 2):
+                continue
+            report = read_report(folder, job["receipt"])
+            if report["binding"] != bound or report["selectors"] != job["selectors"]:
+                raise AttemptError("Evidence receipt does not match the applicable reservation")
+            reports.append((job, report))
+        return sorted(reports, key=submission_order)
+
+    def renew_evidence_environment(self, record, job):
+        bound = job["binding"]
+        context = self.evidence_context(record)
+        new = {"runner": context["runner"], "environment": self.capability_environment()}
+        if bound.get("protocol") != 2:
+            return False
+        if bound.get("configuration") != context["configuration"]:
+            p = record["progress"]
+            review = p["turns"][-1]
+            if (inventory_revision_link(p.get("continuation", {}), review, context["configuration"])
+                    and bound["configuration"] == review["evidence_input"]["configuration"]
+                    and job.get("receipt", {}).get("sha256") in review.get("supplemental_evidence", ())
+                    and not job.get("previous_receipts") and all(bound[k] == v for k, v in context.items() if k != "configuration")
+                    and bound["environment"] == new["environment"] and any(j.get("inventory_review") == review["turn"]
+                        and j.get("reassessment", {}).get("cause") == "expired" for j in p["evidence_jobs"])):
+                p["pending_evidence"] = p["evidence_jobs"].index(job)
+                job.update(inventory_review=review["turn"], binding=bound | {"configuration": context["configuration"]},
+                           previous_receipts=[job.pop("receipt")], state="queued", attempts=0)
+                return True
+        if any(bound[k] != v for k, v in context.items() if k != "runner"):
+            raise AttemptError("Evidence reservation requires a compatible configuration continuation",
+                               classification="incompatible_evidence")
+        if all(bound[k] == v for k, v in new.items()):
+            return False
+        if job.get("previous_receipts") or "prior_environment" in job:
+            raise AttemptError("Capability environment changed after its bounded refresh",
+                               classification="recovery_exhausted")
+        index = record["progress"]["evidence_jobs"].index(job)
+        if "receipt" not in job:
+            # A crash can leave a completed immutable receipt ahead of its ledger update.
+            path = self.evidence_dir(record) / f"dispatcher-evidence-{index+1}-1.json"
+            if path.exists():
+                raw = private_read(path, AUTHORITY_UID)
+                report = json.loads(raw)
+                if report["binding"] != bound or report["selectors"] != job["selectors"]:
+                    raise CheckpointIntegrityError("Prior environment report differs from the reserved operation")
+                job["receipt"] = {"file": path.name, "sha256": sha(raw)}
+        if "receipt" in job:
+            job["invalidated_receipt"] = job["receipt"]["sha256"]
+            job["previous_receipts"] = [job.pop("receipt")]
+        job.update(prior_environment={k: bound[k] for k in new}, binding=bound | new, state="queued", attempts=0)
+        record["progress"]["pending_evidence"] = index
+        return True
 
     @staticmethod
     def evidence_turns(progress):
@@ -2894,17 +3608,121 @@ class Host:
             turns.add(step["turn"])
         return turns
 
-    def failed_evidence_jobs(self, reports, turns, *, at):
+    def failed_evidence_jobs(self, reports, turns, *, at, approved_subject=None):
         if not turns:
             return []
         applicability = current_evidence(reports, at=at)
         verified = {qualification_evidence_key(job["binding"]) for job, report in reports
                     for i, item in enumerate(report["results"])
-                    if item["selector"]["kind"] == "qualification" and item["evidence"]["result"] == "observed"
+                    if item["selector"] == {"kind": "qualification"} and item["evidence"]["result"] == "observed"
                     and applicability[job["receipt"]["sha256"], i] == "current"}
-        return [(job, report) for job, report in reports
-                if job["binding"].get("turn", job.get("reassessment", {}).get("turn")) in turns
-                and unresolved_evidence(job, report, verified)]
+        failed = []
+        for job, report in reports:
+            binding = job["binding"]
+            if binding.get("turn", job.get("reassessment", {}).get("turn")) not in turns:
+                continue
+            coverage = capability_coverage(reports, binding["subject"], binding["families"], at)
+            for item in report["results"]:
+                if (approved_subject is not None and item["selector"]["kind"] == "qualification"
+                        and binding["subject"] != approved_subject):
+                    # The verified independent decision measured its replacement scope.
+                    continue
+                names = item["selector"].get("capabilities")
+                if names is not None:
+                    unresolved = any(coverage.get(n, {}).get("status") != "verified" for n in names)
+                elif item["selector"]["kind"] == "qualification" and binding.get("protocol") == 2:
+                    unresolved = not any(qualification_evidence_key(other["binding"]) == qualification_evidence_key(binding)
+                                         and readiness_observed(other, result, coverage)
+                                         and applicability[other["receipt"]["sha256"], i] == "current"
+                                         for other, observation in reports for i, result in enumerate(observation["results"]))
+                    if unresolved and refreshed_retirements(job):
+                        unresolved = not plan_readiness([(job, report)], applicability, coverage,
+                                                        binding.get("review_capabilities", ()), refreshed_retirements(job))
+                else:
+                    unresolved = unresolved_evidence(job, {"results": [item]}, verified)
+                if unresolved:
+                    failed.append((job, report))
+                    break
+        return failed
+
+    @staticmethod
+    def prior_amendment_plan(record, answers):
+        """Recover the admitted declaration that authorized this read-only amendment."""
+        p = record["progress"]
+        writer = p["amendment"]["plan"]
+        decision = next((i for i in range(p["amendment"]["trigger"], writer, -1)
+                         if p["turns"][i]["stage"] == "plan" and p["turns"][i]["role"] == "reviewer"
+                         and p["turns"][i].get("verdict") == "APPROVE" and "dependencies" in p["turns"][i]), None)
+        if decision is None:
+            raise CheckpointIntegrityError("Missing prior independent approval for the amendment")
+        previous = dict(approved_plan=writer, approved_plan_review=decision, scope=answers[writer]["scope"])
+        workflow.verify_decisions(record | {"progress": p | previous}, answers)
+        return previous
+
+    def plan_context_matches(self, record, step):
+        proof = step["evidence_input"]
+        return (proof.get("environment") == self.capability_environment()
+                and all(proof.get(k) == v for k, v in self.evidence_context(record).items()))
+
+    def submitted_plan_ready(self, record, reports, step, required):
+        proof = step["evidence_input"]
+        if not self.plan_context_matches(record, step):
+            return False
+        at = time.time()
+        submitted = [(job, report) for job, report in reports if job["receipt"]["sha256"] in proof["receipts"]]
+        subject, families = step["subject"], proof["families"]
+        decisions = current_evidence(reports, subject=subject, families=families, dependencies=proof["dependencies"], at=at)
+        retired = step.get("retired_capabilities", ())
+        return (plan_readiness(submitted, decisions, capability_coverage(submitted, subject, families, at), required, retired)
+                and (len(reports) == len(submitted)
+                     or plan_readiness(submitted, decisions, capability_coverage(reports, subject, families, at), required, retired)))
+
+    def reserve_plan_recheck(self, record, job, answers, *, expired_at=None, measurement=None):
+        p = record["progress"]
+        index = p["evidence_jobs"].index(job)
+        job = p["evidence_jobs"][index]
+        if job["origin"] == "proactive":
+            step = p["turns"][-1]
+            if "amendment" in p:
+                p.update(self.prior_amendment_plan(record, answers))
+            job["reassessment"] = dict(turn=step["turn"], review=step["sha256"], receipt=job["receipt"]["sha256"],
+                                       at=time.time() if expired_at is None else expired_at)
+            if expired_at is not None:
+                job["reassessment"].update(cause="expired", measurement=measurement)
+                if step.get("retired_capabilities"):
+                    job["reassessment"]["retired"] = step["retired_capabilities"]
+        p["pending_evidence"] = index
+        if expired_at is not None or not self.renew_evidence_environment(record, job):
+            job.update(state="queued", attempts=0, previous_receipts=[job.pop("receipt")])
+        p["finished"] = False
+
+    def park_plan_evidence(self, record, reports, answers, *, evidence_record=None):
+        """Stop the first write. Expiry alone can reserve one read-only reassessment."""
+        p = record["progress"]
+        step = p["turns"][-1]
+        at = time.time()
+        # A fresh review on the activated revision must resupply every link,
+        # including a still-fresh supplemental receipt from the preceding revision.
+        spent_supplement = (evidence_record is not None and any(job.get("previous_receipts")
+                            and job["receipt"]["sha256"] in step.get("supplemental_evidence", ()) for job, _ in reports))
+        reservation = plan_expiry_job(p, step, reports, at) if self.plan_context_matches(evidence_record or record, step) else None
+        p.pop("approved_plan", None)
+        p.pop("approved_plan_review", None)
+        if "amendment" in p:
+            p["scope"] = answers[p["amendment"]["plan"]]["scope"]
+        if reservation and not spent_supplement and plan_refresh_allowed(record):
+            job, measurement = reservation
+            self.reserve_plan_recheck(record, job, answers, expired_at=at, measurement=measurement)
+            if evidence_record is not None:
+                # The earlier receipt stays in its original revision. The worker
+                # measures and submits the reassessment under the activated one.
+                reserved = p["evidence_jobs"][p["pending_evidence"]]
+                reserved.update(inventory_review=step["turn"], binding=reserved["binding"] | {"configuration": workflow.binding(record)})
+            return dict(status="answered", retry_at=0, reason=PLAN_EVIDENCE_REFRESH)
+        exhausted = (spent_supplement or plan_refresh_used(p, step, reports, at)) and expired_plan_observation(step, reports, at)
+        cause = ("budget_exhausted" if min(record["implementation_left"], record["qualification_left"]) <= 0 else
+                 "recovery_exhausted" if exhausted else "unavailable_capability")
+        return dict(status="blocked", ended=at, reason=PLAN_QUALIFICATION_UNAVAILABLE, blocker_class=cause)
 
     def evidence_recheck(self, record, review=None):
         p = record["progress"]
@@ -2912,13 +3730,19 @@ class Host:
                 or "pending_evidence" in p or record.get("cancel") or record.get("retry_requested")
                 or min(record["implementation_left"], record["qualification_left"]) <= 0):
             return None
-        answers = self.record_answers(record)
+        verified = {}
+        answers = self.record_answers(record, verified_receipts=verified)
         reports = self.evidence_reports(record, self.evidence_dir(record))
         if record.get("reason") == PLAN_QUALIFICATION_UNAVAILABLE:
             last, decision = p["turns"][-1], answers[-1]
+            required_caps = planning_capabilities(p, len(p["turns"])-1, answers)
+            measured = last.get("evidence_input", {}).get("version") == 2 and last["evidence_input"].get("families")
+            amendment = bool(measured and "amendment" in p and "candidate" in p)
             if (record["approved"].get("workflow") != workflow.AUTONOMOUS or not record["approved"].get("scope_from_plan")
                     or record["authorization_revision"] != sha(json_bytes(record["approved"]))
-                    or any(key in p for key in ("approved_plan", "candidate", "amendment")) or "publication" in record
+                    or not amendment and ("candidate" in p or "amendment" in p or "publication" in record)
+                    or "publication" in record and not plan_refresh_allowed(record)
+                    or "approved_plan" in p
                     or (last["attempt"], last["stage"], last["role"], last["thread"])
                     != (record["id"], "plan", "reviewer", record["reviewer_thread"])
                     or decision.get("verdict") != "APPROVE" or decision["A"] or decision["B"] or decision["owner_action"]
@@ -2927,14 +3751,29 @@ class Host:
             workflow.verify_approval(record, answers, "intake")
             scope = answers[workflow.writer_index(p)]["scope"]
             check_plan_scope(scope, record["issue"])
+            if amendment:
+                self.prior_amendment_plan(record, answers)
+                check_amendment(record, answers, scope)
+                if last.get("candidate_sha256") != sha(json_bytes(p["candidate"])):
+                    raise CheckpointIntegrityError("Restored capability review covers a different candidate")
             proof = last["evidence_input"]
             submitted = [(job, report) for job, report in reports if job["receipt"]["sha256"] in proof["receipts"]]
             # A dispatcher stop is recoverable only for an otherwise valid approved declaration.
             required = (set(p.get("required_prerequisites", [])) | set(decision.get("required_prerequisites", []))
-                        | retained_prerequisites(submitted)
+                        | retained_prerequisites([verified[d] for d in proof["receipts"]] if measured else submitted)
                         | {item["issue"] for item in last.get("observed_dependencies", []) if item["native"]})
             if not required <= set(scope["prerequisites"]):
                 return None
+            if measured:
+                if plan_refresh_used(p, last, reports, time.time()) or self.submitted_plan_ready(record, reports, last, required_caps):
+                    return None
+                context = self.evidence_context(record)
+                return next((job for job in p["evidence_jobs"] if job["origin"] == "proactive"
+                             and not job.get("previous_receipts") and job["state"] == "ready"
+                             and job["receipt"]["sha256"] in proof["receipts"] and job["receipt"]["sha256"] in verified
+                             and job["binding"]["subject"] == last["subject"] and job["binding"]["families"] == proof["families"]
+                             and job["binding"].get("review_capabilities", []) == required_caps
+                             and all(job["binding"].get(k) == v for k, v in context.items() if k != "runner")), None)
             applicability = current_evidence(submitted, subject=last["subject"],
                                              families=qualification_families(scope["commands"]), at=proof["at"])
             return next((job for job, report in submitted if job["origin"] == "proactive"
@@ -2947,13 +3786,20 @@ class Host:
 
     def retained_plan(self, record, review, issue):
         subject = workflow.plan_review_checkpoint(record, review)
-        p, grant = record["progress"], record["approved"]
+        p = record["progress"]
         answers = self.record_answers(record)
         workflow.verify_approval(record, answers, "intake")
         previous = answers[-1]
         if (previous.get("verdict") != "BLOCKED" or previous.get("A") or not previous.get("B")
                 or previous.get("owner_action") or previous.get("evidence_requests")):
             raise AttemptError("Retained review must identify evidence findings without an owner decision")
+        self.verify_retained_context(record, issue)
+        scope = answers[subject]["scope"]
+        check_plan_scope(scope, record["issue"])
+        return p["turns"][subject]["sha256"], qualification_families(scope["commands"])
+
+    def verify_retained_context(self, record, issue):
+        grant, p = record["approved"], record["progress"]
         context = dict(url=issue["html_url"], title=issue["title"], body=issue.get("body") or "",
                        milestone=workflow.milestone(issue), master=record["base"], tree=record["base_tree"],
                        proposed_branch=record["branch"], approval=grant)
@@ -2963,9 +3809,71 @@ class Host:
         if self.bounded_operation("verify retained review base", lambda: self.git(
                 self.canonical, "rev-parse", record["base"] + "^{tree}")) != record["base_tree"]:
             raise AttemptError("Retained base tree changed")
-        scope = answers[subject]["scope"]
-        check_plan_scope(scope, record["issue"])
-        return p["turns"][subject]["sha256"], qualification_families(scope["commands"])
+
+    def retained_writer(self, record, link, prior):
+        index = workflow.planning_writer_checkpoint(record, link["review"], link["request"])
+        p, grant = record["progress"], record["approved"]
+        number = record["issue"]
+        answers = self.record_answers(record)
+        workflow.verify_approval(record, answers, "intake")
+        review, request = answers[-2:]
+        publication.require(review["verdict"] == "REVISE" and (review["A"] or review["B"])
+                            and not review["owner_action"] and not review.get("evidence_requests")
+                            and request["evidence_requests"] == [{"kind": "qualification"}]
+                            and not request["owner_action"], "Expected independent findings and a general writer request")
+        extensions = p.get("owner_answers", [])[workflow.execution_policy(record).get("answers_included", 0):]
+        for name in ("implementation", "qualification"):
+            total = self.config[name + "_seconds"] + sum(a.get("extend_" + name, 0) for a in extensions)
+            publication.require(0 < record[name + "_left"] <= total, "Invalid retained execution budget")
+        publication.require(0 < p["corrections"]["plan"] <= workflow.correction_limit(record, prior, "plan"),
+                            "Invalid retained planning correction reservation")
+        publication.require(type(record["slot"]) is int and record["slot"] in range(prior["execution"]["workflows"])
+                            and record["base"] == grant["base"]
+                            and record["branch"] == f"feat/{number}-{grant['slug']}"
+                            and Path(record["workspace"]) == self.workspace / f"issue-{number}"
+                            and not os.path.lexists(record["workspace"]),
+                            "Retained planning worker, branch or workspace changed")
+        for step in p["turns"][-2:]:
+            native = next(e for e in record["inference"] if e["turn"] == step["turn"])
+            publication.require(native["role_settings"] == workflow.role_settings(prior, step["role"], number),
+                                "Native role settings differ from the retained configuration")
+        issue = self.authorized_issue(grant)
+        self.verify_retained_context(record, issue)
+        reviewed = answers[index]["scope"]
+        check_plan_scope(reviewed, number)
+        check_plan_scope(request["scope"], number)
+        families = qualification_families(reviewed["commands"])
+        publication.require(families == qualification_families(request["scope"]["commands"]),
+                            "Writer request refers to a different qualification command family")
+        subject = p["turns"][index]["sha256"]
+        decision, writer = p["turns"][-2:]
+        proof = writer["evidence_input"]
+        shared = set(proof["receipts"]).intersection(decision["evidence_input"]["receipts"])
+        # Verify the original duplicate against what both roles actually received, under v1 rules.
+        # Reboot or expiry today does not undo a historical observation at its submission time.
+        supplied = []
+        for job in p["evidence_jobs"]:
+            ref, bound = job["receipt"], job["binding"]
+            if ref["sha256"] not in proof["receipts"] and job["origin"] != "legacy":
+                continue
+            expected = dict(attempt=record["id"], base=record["base"], tree=record["base_tree"], slot=record["slot"],
+                            context=p["context"], configuration=prior["revision"], authorization=record["authorization_revision"],
+                            policy=self.config.get("checks_policy_digest", self.config["policy_digest"]))
+            publication.require(all(bound.get(k) == v for k, v in expected.items()), "Historical evidence context changed")
+            supplied.append((job, read_report(self.evidence_dir(record), ref, self.bounded_evidence_read)))
+        def received_current(step, job, position):
+            proof = step["evidence_input"]
+            receipt = job["receipt"]["sha256"]
+            return (receipt in proof["receipts"] and
+                    proof["applicability"][proof["receipts"].index(receipt)][position] == "current")
+        publication.require(any(job["receipt"]["sha256"] in shared and job["binding"]["subject"] == subject
+                                and job["binding"]["families"] == families
+                                and item["selector"] == {"kind": "qualification"} and item["evidence"]["result"] == "observed"
+                                and all(received_current(step, job, i) for step in (decision, writer))
+                                for job, report in supplied for i, item in enumerate(report["results"])),
+                            "No matching general observation delivered at both original submissions")
+        # Preserve established obligations. Their satisfaction will be checked against current GitHub evidence.
+        return subject, families, retained_prerequisites(supplied)
 
     def recover_plan_review(self, number, request, *, recheck=False):
         if (not isinstance(request, dict) or request.keys() != ({"attempt", "review"} if recheck
@@ -2987,15 +3895,16 @@ class Host:
             job = self.evidence_recheck(record, request["review"])
             if job is None:
                 raise AttemptError("No matching failed retained evidence collection can be rechecked")
+            if "amendment" in p and job["origin"] == "proactive":
+                self.authorized(record["approved"], record["base"], record)
+                self.check_source(record)
+            elif record.get("parked_writer") and record.get("workspace_pending") is False and "candidate" not in p:
+                self.verify_unstarted_workspace(record)
         else:
             subject, families = self.retained_plan(record, request["review"], issue)
         expected = deepcopy(record)
         if recheck:
-            p["pending_evidence"] = p["evidence_jobs"].index(job)
-            if job["origin"] == "proactive":
-                job["reassessment"] = dict(turn=p["turns"][-1]["turn"], review=request["review"],
-                                           receipt=job["receipt"]["sha256"])
-            job.update(state="queued", attempts=0, previous_receipts=[job.pop("receipt")])
+            self.reserve_plan_recheck(record, job, self.record_answers(record) if "amendment" in p else None)
         else:
             self.evidence_job(record, request["selectors"], families, "legacy", subject=subject, step=p["turns"][-1])
         p["finished"] = False
@@ -3013,16 +3922,41 @@ class Host:
         if (p["pending"] or any(binding[k] != v for k, v in self.evidence_context(record).items())
                 or binding["stage"] != p["stage"] or binding["role"] != p["role"]):
             raise AttemptError("Evidence checkpoint changed before collection")
-        name = f"dispatcher-evidence-{index+1}-{len(job.get('previous_receipts', []))+1}.json"
-        qualification = any(s["kind"] == "qualification" for s in job["selectors"])
-        cached = None
-        if qualification and job["origin"] == "proactive" and not job.get("previous_receipts"):
-            observations = [item["evidence"] for previous, report in self.evidence_reports(record, folder)
-                            if previous["binding"]["families"] == binding["families"] for item in report["results"]
-                            if item["selector"]["kind"] == "qualification"]
-            latest = max(observations, key=lambda item: item["observed_at"], default=None)
-            if latest and latest["result"] == "observed" and 0 <= time.time() - latest["observed_at"] < 1800:
-                cached = latest
+        previous = job.get("previous_receipts", [])
+        number = receipt_position(previous[0])[0] if previous else index+1
+        name = f"dispatcher-evidence-{number}-{len(previous)+1}.json"
+        sequence = 1 + sum(len(j.get("previous_receipts", [])) + int("receipt" in j) for j in p["evidence_jobs"])
+        selector = next((sel for sel in job["selectors"] if sel["kind"] == "qualification"), None)
+        qualification = selector is not None
+        context = self.evidence_reports(record, folder) if qualification else []
+        coverage = capability_coverage(context, binding["subject"], binding["families"], time.time())
+        requested = selector.get("capabilities") if qualification else None
+        # The complete command readiness profile depends on the actual pinned tree
+        # and target runner. A prior full receipt can define it only for these exact inputs.
+        prior = next((r["evidence"] for previous, report in reversed(context)
+                      if previous["binding"].get("protocol") == 2
+                      and qualification_evidence_key(previous["binding"]) == qualification_evidence_key(binding)
+                      for r in report["results"] if r["selector"] == {"kind": "qualification"}
+                      and r["evidence"].get("required")), None)
+        needed = requested
+        if needed is None and prior:
+            baseline = readiness_capabilities(binding["families"], prior.get("cargo_lock_sha256"), prior.get("runtime_tmp"))
+            needed = sorted(set(baseline) | set(binding.get("review_capabilities", [])))
+        fresh_probe = job["origin"] == "legacy" or bool(job.get("previous_receipts"))
+        # A linked request may share checks with the full probe just repeated
+        # for this exact review. Its new receipt can cite that fresh direct source.
+        refreshed = set()
+        if job["origin"] != "proactive" and job.get("previous_receipts"):
+            review = p["turns"][-1]
+            if job["previous_receipts"][0]["sha256"] in review.get("supplemental_evidence", ()):
+                refreshed = {other["receipt"]["sha256"] for other, _ in context
+                             if other.get("reassessment", {}).get("cause") == "expired"
+                             and workflow.qualification_reassessment(other, review)}
+        reuse = {cap: coverage[cap] for cap in needed or ()
+                 if coverage.get(cap, {}).get("status") == "verified"
+                 and (not fresh_probe or coverage[cap]["source"][0] in refreshed)}
+        missing = [cap for cap in needed if cap not in reuse] if needed is not None else None
+        probe_needed = qualification and (missing is None or bool(missing))
         limit = time.monotonic() + min(90, remaining(), record["qualification_left"] if qualification else 90)
 
         def left():
@@ -3034,7 +3968,6 @@ class Host:
 
         if (folder / name).exists():
             raw = private_read(folder / name, AUTHORITY_UID)
-            ref = {"file": name, "sha256": sha(raw)}
             report = json.loads(raw)
             if report["binding"] != binding or report["selectors"] != job["selectors"]:
                 raise AttemptError("Interrupted evidence collection differs from its reservation")
@@ -3044,34 +3977,59 @@ class Host:
                 if selector["kind"] != "qualification":
                     check_time()
                     discovered[position] = self.discover_prerequisite(issue, record["base"], selector, check_time)
-            with (self.qualification_phase("qualification readiness", tick) if qualification and not cached
-                  else nullcontext()):
+            with self.qualification_phase("qualification readiness", tick) if probe_needed else nullcontext():
                 if job["attempts"] >= 2:
-                    raise AttemptError("Dispatcher evidence collection retry limit exhausted")
+                    raise AttemptError("Dispatcher evidence collection retry limit exhausted", classification="recovery_exhausted")
+                if binding.get("protocol") == 2 and binding["environment"] != self.capability_environment():
+                    raise AttemptError("Reserved capability environment changed", classification="incompatible_evidence")
                 job["attempts"] += 1
                 save()
-                observed = cached
-                if qualification and observed is None:
+                observed = None
+                if probe_needed:
                     check_time()
                     try:
-                        observed = self.probe_qualification(record, binding["families"], left, check_time)
+                        options = {"capabilities": missing} if missing is not None else {}
+                        if binding.get("review_capabilities"):
+                            options["review_capabilities"] = binding["review_capabilities"]
+                        observed = self.probe_qualification(record, binding["families"], left, check_time, **options)
                     except AttemptError as error:
-                        if error.systemic or error.status == "interrupted":
+                        if error.systemic or error.status == "interrupted" or isinstance(error, ResourceWait):
                             raise
                         observed = {"result": "unavailable", "families": binding["families"], "observed_at": time.time(),
                                     "checks": [{"check": "qualification environment setup", "status": "failed",
-                                                  "reason": str(error)}]}
+                                                "reason": str(error)}]}
+                if qualification and needed is not None:
+                    metadata = {k: v for k, v in (prior or {}).items()
+                                if k in ("cargo_lock_sha256", "runtime_tmp", "profile", "configured")}
+                    observed = metadata | (observed or {"observed_at": time.time(), "checks": []})
+                    rows = observed.setdefault("observations", {})
+                    for cap in missing:
+                        if cap not in rows:
+                            rows[cap] = dict(status="failed", checks=observed["checks"], observed_at=observed["observed_at"])
+                        previous = coverage.get(cap, {})
+                        if previous.get("status") == "contradictory":
+                            rows[cap]["supersedes"] = previous["sources"]
+                        elif "source" in previous:
+                            rows[cap]["supersedes"] = [previous["source"]]
+                    rows.update(reuse)
+                    observed.update(required=needed if requested is None else [], families=binding["families"],
+                                    result="observed" if all(rows[c]["status"] == "verified" for c in needed) else "unavailable")
             results = []
             for position, selector in enumerate(job["selectors"]):
                 check_time()
                 result = observed if selector["kind"] == "qualification" else discovered[position]
                 results.append(dict(selector=selector, evidence=result))
             tick()
-            report = dict(binding=binding, selectors=job["selectors"], results=results, collected_at=time.time())
-            ref = save_report(folder, name, report)
+            report = dict(binding=binding, selectors=job["selectors"], results=results, collected_at=time.time(),
+                          collected_after=len(p["turns"]), sequence=sequence)
+        if binding.get("protocol") == 2:
+            if report.get("sequence") != sequence or report.get("collected_after") != len(p["turns"]):
+                raise CheckpointIntegrityError("Interrupted capability collection differs from its capture sequence")
+            verify_capability_report(job, report, {j["receipt"]["sha256"]: (j, r) for j, r in context})
+        ref = save_report(folder, name, report)
         job.update(state="ready", receipt=ref)
         p.pop("pending_evidence")
-        p["evidence_delivery"] = True
+        p["evidence_delivery"] = {"job": index}
         save()
         return None
 
@@ -3391,7 +4349,7 @@ class Host:
                                                      question=question["binding"]["sha256"])
                 record["qualification_left"] += extra
             if record["qualification_left"] <= 0:
-                raise AttemptError("Qualification budget exhausted")
+                raise AttemptError("Qualification budget exhausted", classification="budget_exhausted")
             status, reason = workflow.correct(p, budget)
             if status != "running":
                 raise AttemptError(reason)
@@ -3648,7 +4606,7 @@ class Host:
             binding["configuration"] = link["turn_configuration"]
         return all(entry.get(k) == v for k, v in binding.items())
 
-    def workflow_turn(self, record, server, role, prompt, schema, names, prior, answers, evidence):
+    def workflow_turn(self, record, server, role, prompt, schema, names, prior, answers, evidence, *, write_gate=None):
         p = record["progress"]
         writer = p["role"] == "implementation"
         key = "thread" if writer else "reviewer_thread"
@@ -3668,8 +4626,17 @@ class Host:
                 current = self.workflow_record(state, record)
                 if state["paused"] or state["hold"] or state["manual"]:
                     raise AttemptError("Paused between workflow turns. Resume and retry.", "awaiting")
+                if write_gate and not write_gate(current):
+                    return False
+                if write_gate and (correction := p.pop("deferred_correction", None)):
+                    p["corrections"][correction] += 1
+                history.append(entry)
+                if writable:
+                    p.pop("integrate", None)
+                p["pending"] = True
                 record["recovery_checks"] = 0
                 current.update({key: record[key], "progress": p, "inference": history, "recovery_checks": 0})
+                return True
 
         def started(identity):
             if (not THREAD_ID.fullmatch(identity) or any(t["turn"] == identity for t in p["turns"])
@@ -3685,11 +4652,17 @@ class Host:
             if p["pending"]:
                 if (not pending or not self.matches_turn(record, pending)
                         or pending["completed_cursor"] != last):
-                    raise AttemptError("Pending native turn differs from the authorized checkpoint")
+                    raise CheckpointIntegrityError("Pending native turn differs from the authorized checkpoint")
+                if pending.get("response_saved"):
+                    self.verify_pending_response(record, pending)
             elif path.exists():
                 raise AttemptError("Unreconciled workflow artifact already exists")
             previous_thread = record[key]
             native = server.open(previous_thread, save, role=role, development=writable, last_turn=last, pending=pending)
+            cursors = p.get("writer_continuation", {}).get("cursors", {})
+            if not pending and last and cursors.get(p["role"]) == last:
+                original = next(t for t in history if t["turn"] == last)
+                server.verify_completed_turn(original)
             if pending:
                 # A legacy pending reviewer did not record the input hash. Require the exact
                 # candidate manifest, approved plan and implementation report in native input.
@@ -3703,17 +4676,18 @@ class Host:
                         raise AttemptError("Legacy review input does not match protected evidence")
                     pending["prompt_sha256"] = sha(text.encode())
                 status = native["status"]
-                if (any(t["turn"] == native["id"] for t in p["turns"])
+                if (pending["turn"] is not None and pending["turn"] != native["id"]
+                        or any(t["turn"] == native["id"] for t in p["turns"])
                         or pending["outcome"] in ("failed", "completed") and pending["outcome"] != status
                         or pending.get("classification") == "policy" and native.get("error") != pending["error"]):
-                    raise AttemptError("Duplicate or contradictory native outcome")
+                    raise CheckpointIntegrityError("Duplicate or contradictory native outcome")
                 pending.update(turn=native["id"], outcome=status)
                 self.ledger.update(record, inference=history)
                 if status == "completed" and not native.get("error"):
                     finals = [i["text"] for i in native["items"] if i["type"] == "agentMessage"
                               and i.get("phase") in (None, "final_answer")]
                     if len(finals) != 1 or not finals[0]:
-                        raise AttemptError("Missing or ambiguous native final response")
+                        raise CheckpointIntegrityError("Missing or ambiguous native final response")
                     result, entry = finals[0], pending
                     entry["reconciled"] = True
                 elif status == "failed" and native.get("error"):
@@ -3742,11 +4716,8 @@ class Host:
                              prompt_sha256=sha(prompt.encode()), previous=pending["turn"] if pending else last,
                              previous_status="failed" if pending else "completed",
                              retry=pending["retry"] + 1 if pending else 0)
-                history.append(entry)
-                if writable:
-                    p.pop("integrate", None)
-                p["pending"] = True
-                checkpoint()
+                if not checkpoint():
+                    return None
                 server.on_started = started
                 result = server.implement(prompt, skills=skills, schema=schema)
                 if server.turn != entry["turn"]:
@@ -3754,11 +4725,11 @@ class Host:
             digest = sha(result.encode())
             if (entry.get("response", digest) != digest
                     or path.exists() and private_read(path, AUTHORITY_UID) != result.encode()):
-                raise AttemptError("Saved response differs from the native final answer")
-            entry.update(outcome="completed", response=digest)
-            self.ledger.update(record, inference=history)
+                raise CheckpointIntegrityError("Saved response differs from the native final answer")
             if not path.exists():
                 atomic(path, result.encode())
+            entry.update(outcome="completed", response=digest, response_saved=True)
+            self.ledger.update(record, inference=history)
             if writable:
                 writer_deadline = server.deadline  # finish() narrows this to the shutdown grace period.
             server.finish()
@@ -3804,6 +4775,10 @@ class Host:
         policy = workflow.execution_policy(record)
         delegated = approved.get("scope_from_plan", False)
         implementing = "amendment" in progress or progress["stage"] not in ("intake", "plan")
+        unstarted_workspace = (not implementing and record.get("parked_writer")
+                               and record.get("workspace_pending") is False and "candidate" not in progress)
+        if unstarted_workspace:
+            self.verify_unstarted_workspace(record)
         context = {"url": issue["html_url"], "title": issue["title"], "body": issue.get("body") or "",
                    "milestone": workflow.milestone(issue), "dependencies": dependencies,
                    "master": record["base"], "tree": record["base_tree"], "proposed_branch": record["branch"],
@@ -3837,32 +4812,41 @@ class Host:
 
         self.ledger.update(record, dependencies=dependencies, status="running", progress=progress,
                            phase_started=time.time())
+
+        def remember_evidence_checkpoint():
+            # Assembly of a delivery input and collection receipts mutates the working
+            # copy before the next commit. Retain the identity of our actual save.
+            if "pending_evidence" in progress or progress.get("evidence_delivery"):
+                self._saved_evidence = (record["id"], sha(json_bytes(progress)))
+
+        remember_evidence_checkpoint()
         deadline = time.monotonic() + record["implementation_left"]
         tick = self.monitored(record)
 
         def remaining():
             tick()
             if time.monotonic() >= deadline:
-                raise AttemptError("Workflow time budget exhausted", "interrupted")
+                raise AttemptError("Workflow time budget exhausted", "interrupted", classification="budget_exhausted")
             return deadline - time.monotonic()
 
         def check_authority(full):
             if full:
-                current, decisions = self.authorized(approved, record["base"], record if implementing else None)
+                current, decisions = self.authorized(approved, record["base"], record if implementing or unstarted_workspace else None)
             else:
                 current, decisions = self.authorized_issue(approved), dependencies
             if (workflow.milestone(current) != context["milestone"]
-                    or (decisions != dependencies and (implementing or not delegated))):
+                    or (decisions != dependencies and (implementing or unstarted_workspace or not delegated))):
                 raise AttemptError("Milestone or prerequisites changed. Review the issue.", "awaiting")
 
-        def save_evidence_progress(**changes):
+        def save_progress(**changes):
             left = remaining()
             with self.ledger.transaction(write=True) as state:
                 current = self.workflow_record(state, record)
                 if state["paused"] or state["hold"] or state["manual"] or current.get("cancel"):
-                    raise AttemptError("Evidence collection paused before checkpoint", "awaiting")
+                    raise AttemptError("Workflow paused before checkpoint", "awaiting")
                 current.update(progress=progress, implementation_left=left, phase_started=time.time(), **changes)
                 record.update(current)
+            remember_evidence_checkpoint()
 
         def verify_candidate():
             candidate = progress.get("candidate")
@@ -3877,15 +4861,23 @@ class Host:
             remaining()
             stage, role = progress["stage"], progress["role"]
             writer = role == "implementation"
+            handoff, retirable, _ = (workflow.capability_requirements(progress, len(progress["turns"]), answers)
+                                     if stage == "plan" else ([], [], []))
             evidence_protocol = bool(workflow.EVIDENCE_PROTOCOL and delegated and stage in ("intake", "plan")
-                                     and "amendment" not in progress)
+                                     and ("amendment" not in progress or handoff))
             if progress["pending"]:
                 evidence_protocol = bool(record.get("inference") and record["inference"][-1].get("evidence_input"))
             if "pending_evidence" in progress:
-                check_authority(False)
-                wait = self.collect_evidence(record, issue, evidence, remaining, tick, save_evidence_progress)
+                amendment = "amendment" in progress
+                check_authority(amendment)
+                if amendment:
+                    verify_candidate()
+                reserved = progress["evidence_jobs"][progress["pending_evidence"]]
+                if self.renew_evidence_environment(record, reserved):
+                    save_progress()
+                wait = self.collect_evidence(record, issue, evidence, remaining, tick, save_progress)
                 if wait:
-                    save_evidence_progress(status="answered", reason=wait, retry_at=time.time() + self.config["poll_seconds"])
+                    save_progress(status="answered", reason=wait, retry_at=time.time() + self.config["poll_seconds"])
                     return
 
             subject, supplemental = None, []
@@ -3907,42 +4899,80 @@ class Host:
                     families = qualification_families(scope["commands"])
             observed_at = progress["evidence_input"]["at"] if evidence_protocol and progress["pending"] else time.time()
             available_reports = self.evidence_reports(record, evidence) if evidence_protocol else []
+            evidence_subject = subject_digest
+            if writer:
+                evidence_subject, families = writer_evidence_scope(progress, len(progress["turns"]), stage)
+            requested_turns = self.evidence_turns(progress)
+            if evidence_protocol and not progress["pending"] and requested_turns:
+                # The context filter excludes obsolete measurements. Keep their outstanding
+                # requests and remeasure on the assigned worker before resuming the role.
+                if any(self.renew_evidence_environment(record, job) for job in progress["evidence_jobs"]
+                       if job["binding"].get("turn") in requested_turns):
+                    save_progress()
+                    continue
+                # Waiting for the worker may outlive individual measurements, including ones
+                # copied into a recent receipt. Refresh the original reservation once.
+                refresh = None
+                for job, report in available_reports:
+                    bound = job["binding"]
+                    if bound.get("turn") not in requested_turns or job.get("previous_receipts"):
+                        continue
+                    current = capability_coverage(available_reports, bound["subject"], bound["families"], observed_at)
+                    for item in report["results"]:
+                        names = item["evidence"].get("observations", {})
+                        if any(current.get(name, {}).get("status") in ("expired", "contradictory") for name in names):
+                            refresh = job
+                            break
+                    if refresh:
+                        break
+                if refresh:
+                    progress["pending_evidence"] = progress["evidence_jobs"].index(refresh)
+                    refresh.update(state="queued", attempts=0, previous_receipts=[refresh.pop("receipt")])
+                    save_progress()
+                    continue
             if evidence_protocol and not progress["pending"] and self.failed_evidence_jobs(
-                    available_reports, self.evidence_turns(progress), at=observed_at):
+                    available_reports, requested_turns, at=observed_at):
                 progress["finished"] = True
                 progress.pop("evidence_delivery", None)
-                save_evidence_progress(status="blocked", ended=time.time(),
+                save_progress(status="blocked", ended=time.time(), blocker_class="unavailable_capability",
                                        reason="Requested dispatcher evidence could not be verified")
                 return
             reports = [(job, report) for job, report in available_reports if evidence_fresh(report, observed_at)]
             missing_receipts = set(supplemental) - {job["receipt"]["sha256"] for job, _ in reports}
             if missing_receipts:
-                if not progress["pending"] and len(missing_receipts) == 1:
+                auto_reassessment = any(job.get("reassessment", {}).get("cause") == "expired"
+                                        and workflow.qualification_reassessment(job, progress["turns"][-1])
+                                        for job in progress["evidence_jobs"])
+                if not progress["pending"] and (len(missing_receipts) == 1 or auto_reassessment):
                     for index, job in enumerate(progress["evidence_jobs"]):
                         if (job["receipt"]["sha256"] in missing_receipts and not job.get("previous_receipts")
                                 and all(job["binding"][key] == value for key, value in self.evidence_context(record).items())):
                             job.update(state="queued", attempts=0, previous_receipts=[job.pop("receipt")])
                             progress["pending_evidence"] = index
-                            save_evidence_progress()
+                            save_progress()
                             break
                     else:
-                        raise AttemptError("Supplemental evidence expired or no longer matches the review")
+                        raise AttemptError("Supplemental evidence expired or no longer matches the review", classification="incompatible_evidence")
                     continue
-                raise AttemptError("Supplemental evidence expired or no longer matches the review")
-            if (families and evidence_protocol and not progress["pending"]
-                    and not any(job["binding"]["subject"] == subject_digest
+                raise AttemptError("Supplemental evidence expired or no longer matches the review", classification="incompatible_evidence")
+            coverage = capability_coverage(reports, evidence_subject, families, observed_at)
+            if (not writer and families and evidence_protocol and not progress["pending"]
+                    and (any(coverage.get(name, {}).get("status") in (None, "expired", "contradictory") for name in handoff)
+                         or not any(job["binding"]["subject"] == subject_digest
                                 and job["binding"]["families"] == families
-                                and any(item["selector"]["kind"] == "qualification" for item in report["results"])
-                                for job, report in reports)):
+                                and any(item["selector"] == {"kind": "qualification"} for item in report["results"])
+                                for job, report in reports))):
+                context_binding = self.evidence_context(record)
                 prior_probes = [job for job in progress.get("evidence_jobs", [])
                                 if job["origin"] == "proactive" and job["binding"]["families"] == families
                                 and job["binding"]["subject"] == subject_digest
-                                and job["binding"]["configuration"] == workflow.binding(record)]
+                                and all(job["binding"][key] == context_binding[key]
+                                        for key in ("attempt", "configuration", "base", "tree", "context"))]
                 if len(prior_probes) >= 2:
-                    raise AttemptError("Qualification capability observations expired before review")
+                    raise AttemptError("Qualification capability observations expired before review", classification="expired_evidence")
                 self.evidence_job(record, [{"kind": "qualification"}], families, "proactive",
-                                  subject=subject_digest)
-                save_evidence_progress()
+                                  subject=subject_digest, review_capabilities=handoff)
+                save_progress()
                 continue
             if plan_inputs is not None and "scope_error" not in plan_inputs:
                 required = retained_prerequisites(reports) | set(progress.get("required_prerequisites", []))
@@ -4107,8 +5137,9 @@ class Host:
                     prior = [step for step in progress["turns"] if step["role"] == role]
                     if prior and record[key] != prior[-1]["thread"]:
                         raise AttemptError(f"Missing original {role} conversation. Reconcile the ledger.")
-                    check_authority(writer and stage != "architecture" and not any(
-                        step["stage"] == stage for step in prior))
+                    gate = self.plan_writer_gate(record, answers, evidence) if development and not progress["pending"] else None
+                    check_authority(bool(gate) or (writer and stage != "architecture" and not any(
+                        step["stage"] == stage for step in prior)))
                     inputs = plan_inputs or context
                     if delegated and stage == "plan" and progress.get("required_prerequisites"):
                         inputs = dict(inputs, required_prerequisites=progress["required_prerequisites"])
@@ -4122,12 +5153,23 @@ class Host:
                             pinned_refs = progress["evidence_input"]["receipts"]
                             reports = [(job, report) for job, report in reports if job["receipt"]["sha256"] in pinned_refs]
                             if [job["receipt"]["sha256"] for job, _ in reports] != pinned_refs:
-                                raise AttemptError("Pending native turn lost its evidence receipts")
+                                known = {job["receipt"]["sha256"] for job in progress.get("evidence_jobs", ()) if "receipt" in job}
+                                omitted = set(pinned_refs) - {job["receipt"]["sha256"] for job, _ in reports}
+                                if omitted and omitted <= known:
+                                    raise AttemptError("The submitted evidence no longer matches the qualification environment",
+                                                       classification="incompatible_evidence")
+                                raise CheckpointIntegrityError("Pending native turn lost its evidence receipts")
                         context_proof = {key: value for key, value in self.evidence_context(record).items()
                                          if key in ("base", "tree", "configuration", "context")}
-                        evidence_input = dict(context_proof, version=workflow.EVIDENCE_PROTOCOL, subject=subject_digest,
+                        version = progress["evidence_input"]["version"] if progress["pending"] else workflow.EVIDENCE_PROTOCOL
+                        evidence_input = dict(context_proof, version=version, subject=subject_digest,
                                               supplemental=supplemental, at=observed_at,
                                               receipts=[job["receipt"]["sha256"] for job, _ in reports])
+                        if version == 2:
+                            evidence_input.update(capability_subject=evidence_subject, coverage=coverage,
+                                                  required_capabilities=handoff,
+                                                  environment=self.capability_environment(),
+                                                  **{k: v for k, v in self.evidence_context(record).items() if k not in context_proof})
                         selections = [[applicability[job["receipt"]["sha256"], i] for i in range(len(report["results"]))]
                                       for job, report in reports]
                         if not progress["pending"]:
@@ -4142,7 +5184,13 @@ class Host:
                         if progress["pending"] and progress["evidence_input"] != evidence_input:
                             raise AttemptError("Pending native turn evidence binding changed")
                         progress["evidence_input"] = evidence_input
-                        inputs = dict(inputs, evidence_protocol=workflow.EVIDENCE_PROTOCOL,
+                        advertised = {name: {k: v for k, v in observation.items() if k != "checks"}
+                                      | ({"checks": inspect_evidence_result({"checks": observation["checks"]})["checks"]}
+                                         if "checks" in observation else {})
+                                      for name, observation in coverage.items()}
+                        inputs = dict(inputs, evidence_protocol=version, capability_coverage=advertised,
+                                      required_capabilities=handoff,
+                                      retirable_capabilities=retirable if not writer and families else [],
                                       dispatcher_evidence=[
                                           dict(receipt=job["receipt"]["sha256"], results=[
                                               (dict(selector=item["selector"], evidence=inspect_evidence_result(item["evidence"]))
@@ -4165,16 +5213,21 @@ class Host:
                         inputs = dict(inputs, baseline=progress["baseline"], comparison=progress["comparison"])
                     prompt = workflow.prompt(config, progress, inputs, answers, hosted)
                     remaining()
-                    if writer and (correction := progress.pop("deferred_correction", None)):
+                    if gate and not gate():
+                        return
+                    if writer and not gate and (correction := progress.pop("deferred_correction", None)):
                         progress["corrections"][correction] += 1
                         self.ledger.update(record, progress=progress)
                     server = self.app(source, deadline, tick, lambda error: self.active_error(record, error),
                                       role=role, development=development)
                     recovering_writer = development and progress["pending"]
-                    result, filename, turn = self.workflow_turn(
+                    response = self.workflow_turn(
                         record, server, workflow.role_settings(config, role, record["issue"]), prompt,
                         workflow.schema(role, stage, delegated=new_schema, can_amend=can_amend, evidence=evidence_protocol),
-                        workflow.skills(stage, role, delegated=delegated), prior, answers, evidence)
+                        workflow.skills(stage, role, delegated=delegated), prior, answers, evidence, write_gate=gate)
+                    if response is None:
+                        return
+                    result, filename, turn = response
                     if recovering_writer and record["inference"][-1]["source_after"] != before:
                         raise AttemptError("Workspace changed while reconciling writer")
                     if verify:
@@ -4199,7 +5252,7 @@ class Host:
                 step["evidence_input"] = progress.pop("evidence_input")
                 native = record["inference"][-1]
                 if native.get("evidence_input") != step["evidence_input"] or native["response"] != step["sha256"]:
-                    raise AttemptError("Native verdict differs from the submitted evidence")
+                    raise CheckpointIntegrityError("Native verdict differs from the submitted evidence")
                 progress.pop("evidence_delivery", None)
                 if subject is not None:
                     step.update(subject=step["evidence_input"]["subject"], supplemental_evidence=supplemental)
@@ -4221,22 +5274,22 @@ class Host:
                 step["evidence_request"] = True
                 try:
                     requested = workflow.evidence_selectors(answer["evidence_requests"])
-                    if not families and stage == "plan" and writer and answer["scope"].get("commands"):
+                    if stage == "plan" and writer and answer["scope"].get("commands"):
                         check_plan_scope(answer["scope"], record["issue"])
                         families = qualification_families(answer["scope"]["commands"])
-                    if all(any(item["selector"] == selector
-                               and (selector["kind"] != "qualification" or job["binding"]["families"] == families
-                                    and item["evidence"]["result"] == "observed"
-                                    and applicability[job["receipt"]["sha256"], i] == "current")
-                               for job, report in reports for i, item in enumerate(report["results"]))
-                           for selector in requested):
-                        raise AttemptError("Requested dispatcher evidence was already supplied")
-                    self.evidence_job(record, requested, families, "request", subject=step.get("subject"), step=step)
+                    current = capability_coverage(reports, evidence_subject, families, observed_at)
+                    requested_caps = {name for sel in requested for name in sel.get("capabilities", [])}
+                    meaningful = {name: [r["status"], sorted((c["check"], c["status"], c.get("version", ""))
+                                                              for c in r.get("checks", []))]
+                                  for name, r in current.items() if not requested_caps or name in requested_caps}
+                    self.evidence_job(record, requested, families, "request", subject=evidence_subject, step=step,
+                                      progress_key=sha(json_bytes(meaningful)))
                 except AttemptError as error:
                     status, reason = "blocked", str(error)
+                    record["blocker_class"] = error.classification or "missing_evidence"
                 else:
                     progress["pending"] = False
-                    save_evidence_progress()
+                    save_progress()
                     continue
             required = answer.get("required_prerequisites")
             if required:
@@ -4251,11 +5304,16 @@ class Host:
             if delegated and stage == "plan" and answer.get("verdict") == "APPROVE":
                 if "scope_error" in inputs:
                     status, reason = "blocked", "Invalid reviewed plan: " + inputs["scope_error"]
-                if status == "plan-approved" and evidence_protocol and families and not any(
-                        item["selector"]["kind"] == "qualification" and item["evidence"]["result"] == "observed"
-                        and applicability[job["receipt"]["sha256"], i] == "current"
-                        for job, report in reports for i, item in enumerate(report["results"])):
+                if status == "plan-approved" and handoff and not evidence_protocol:
                     status, reason = "blocked", PLAN_QUALIFICATION_UNAVAILABLE
+                if status == "plan-approved" and evidence_protocol and families:
+                    retired = sorted(answer.get("retired_capabilities", ()))
+                    if not set(retired) <= set(inputs["retirable_capabilities"]):
+                        status, reason = "blocked", "Capability retirement does not match a changed qualification scope"
+                    elif not plan_readiness(reports, applicability, coverage, handoff, retired):
+                        status, reason = "blocked", PLAN_QUALIFICATION_UNAVAILABLE
+                    elif retired:
+                        step["retired_capabilities"] = retired
                 if status == "blocked":
                     progress.pop("approved_plan", None)
                     progress.pop("approved_plan_review", None)
@@ -4285,7 +5343,7 @@ class Host:
                     if workflow.baseline_indices(progress):
                         self.compare_base(record, evidence)
                 if any(progress["candidate"][k] != v for k, v in record["inference"][-1]["source_after"].items()):
-                    raise AttemptError("Qualified source differs from the completed writer checkpoint")
+                    raise CheckpointIntegrityError("Qualified source differs from the completed writer checkpoint")
                 deadline = time.monotonic() + record["implementation_left"]
                 self.ledger.update(record, status="running", phase_started=time.time(),
                                    qualification_left=record["qualification_left"])
@@ -4309,7 +5367,11 @@ class Host:
                     raise AttemptError("Invalid reviewed plan: " + inputs["scope_error"])
                 progress["scope"] = answers[progress["approved_plan"]]["scope"]
                 step.update(dependencies=inputs["dependencies"], base=record["base"], milestone=context["milestone"])
-                self.ledger.update(record, progress=progress, status=status, implementation_left=remaining(), dependency_check=None)
+                if (evidence_protocol and families and step["evidence_input"].get("version") == 2
+                        and not self.submitted_plan_ready(record, reports, step, handoff)):
+                    save_progress(**self.park_plan_evidence(record, reports, answers))
+                    return
+                save_progress(status=status, dependency_check=None)
                 return  # Durable read-only checkpoint. Reserve capacity before opening a writer.
             if automatic and status == "plan-approved":
                 # The standing grant covers this exact base and qualification plan.
@@ -4318,8 +5380,7 @@ class Host:
                     raise AttemptError("Approved plan binding changed")
                 progress.update(stage="implementation", role="implementation", finished=False)
                 progress["corrections"].update(implementation=0, architecture=0, hosted=0)
-                self.ledger.update(record, progress=progress, implementation_left=remaining(),
-                                   phase_started=time.time())
+                save_progress()
                 self.prepare_workspace(record, False)
                 implementing = True
                 status = "running"
@@ -4346,6 +5407,19 @@ class Host:
                     current["publication"] = record["publication"]
                 if status != "running":
                     current.update(reason=reason, ended=time.time(), implementation_left=deadline-time.monotonic())
+                    if status == "blocked" and record.get("blocker_class"):
+                        current["blocker_class"] = record["blocker_class"]
+                    elif status == "awaiting" and answer.get("owner_action"):
+                        current["blocker_class"] = "owner_decision"
+                    elif status == "blocked":
+                        if reason == workflow.exhausted(stage) or reason == "Hosted correction budget exhausted":
+                            current["blocker_class"] = "budget_exhausted"
+                        elif answer.get("A"):
+                            current["blocker_class"] = "engineering_findings"
+                        elif answer.get("B"):
+                            current["blocker_class"] = "unresolved_review"
+                        else:
+                            current["blocker_class"] = "unverified_workflow_gate"
                     return
 
     @staticmethod
@@ -4371,6 +5445,101 @@ class Host:
         self.verify_workspace(record)
         return workspace
 
+    def inventory_evidence_record(self, record, review, evidence):
+        """Check the exact activation and subsequent recollection before consulting its old review."""
+        p = record["progress"]
+        link = p.get("continuation", {})
+        if not inventory_revision_link(link, review, workflow.binding(record)):
+            return None
+        indices = workflow.baseline_indices(p)
+        expected = workflow.expected_guards(link["baseline"][3])
+        prefix = f"baseline-{len(p['turns'])}"
+        if (link["revision"] != self.workflow_config()["revision"] or "candidate" in p or "amendment" in p
+                or "publication" in record or review["base"] != record["base"] or review["evidence_input"]["tree"] != record["base_tree"]
+                or record.get("baseline_handoff") != [record["base"], len(p["turns"]), indices]
+                or not p.get("baseline") or len(expected) != 1):
+            raise CheckpointIntegrityError("Approved inventory recollection does not match the retained plan")
+        index, count = next(iter(expected.items()))
+        log = f"{prefix}-{int(index)+1}.log"
+        def verify():
+            saved = link["inventory_log"]
+            if saved["file"] != log or sha(self.bounded_evidence_read(evidence / log, AUTHORITY_UID)) != saved["sha256"]:
+                raise CheckpointIntegrityError("Original inventory log changed after continuation")
+            baseline = read_report(evidence, p["baseline"], self.bounded_evidence_read)
+            row = next((q for q in baseline["qualification"] if q["index"] == int(index)), {})
+            retry_log = f"{prefix}-retry-{int(index)+1}.log"
+            if (baseline["attempt"] != record["id"] or baseline["base"] != record["base"] or baseline["tree"] != record["base_tree"]
+                    or baseline["environment"]["policy"] != self.evidence_context(record)["policy"]
+                    or row.get("log") != retry_log or row.get("argv") != workflow.scope(record)["commands"][int(index)]
+                    or row.get("source_tree") != record["base_tree"]):
+                raise CheckpointIntegrityError("Inventory report differs from the authorized recollection")
+            raw = self.bounded_evidence_read(evidence / retry_log, AUTHORITY_UID)
+            if (test_inventory(row, raw) != row["inventory"]
+                    or row["inventory"]["passed"] + row["inventory"]["failed"] != count):
+                raise CheckpointIntegrityError("Recollected inventory log or execution count changed")
+        self.bounded_operation("verify approved inventory recollection", verify)
+        # Read the immutable receipt at its historical revision. Runner, policy,
+        # environment, source, grant and age retain their normal checks at launch.
+        return record | {"progress": p | {"continuation": link | {"revision": link["previous"]}}}
+
+    def plan_writer_gate(self, record, answers, evidence):
+        """Check the admitted review immediately before its first writable submission."""
+        p = record["progress"]
+        end = len(p["turns"]) - 1
+        review = p["turns"][end]
+        if (review["stage"] != "plan" or review["role"] != "reviewer" or review.get("verdict") != "APPROVE"
+                or not record["approved"].get("scope_from_plan") or workflow.approval_pair(p, "plan")[1] != end):
+            return None
+        proof = review.get("evidence_input", {})
+        if proof.get("version") != 2 or not proof.get("families"):
+            return None
+        required = planning_capabilities(p, end, answers)
+        # Admission moves the plan to implementation before the workload or
+        # original thread is available. Recover its exact still-unexecuted review.
+        plan = dict(p, stage="plan", role="reviewer", finished=True)
+        amendments = p.get("amendments", ())
+        if amendments and amendments[-1]["approved"] == p["approved_plan"]:
+            plan["amendment"] = {k: v for k, v in amendments[-1].items() if k != "approved"}
+            plan["amendments"] = amendments[:-1]
+        reviewed = record | {"progress": plan}
+        original = self.inventory_evidence_record(reviewed, review, evidence)
+        reports = self.evidence_reports(original or reviewed, evidence)
+
+        def verify_checkpoint(current):
+            if (current["status"] != "running" or current["progress"] != p or p.get("pending")
+                    or current.get("inference", []) != record.get("inference", [])):
+                raise CheckpointIntegrityError("Writable submission changed before capability recheck")
+
+        def park(current):
+            now = time.time()
+            used = max(0, now - current.pop("phase_started"))
+            current.update(progress=plan, parked_writer=True, implementation_left=max(0, current["implementation_left"]-used))
+            current.update(self.park_plan_evidence(current, reports, answers, evidence_record=original))
+            record.update(current)
+            return False
+
+        def verify(current=None):
+            if current is not None:
+                verify_checkpoint(current)
+            if self.submitted_plan_ready(original or reviewed, reports, review, required):
+                return True
+            if current is not None:
+                return park(current)
+            with self.ledger.transaction(write=True) as state:
+                current = self.workflow_record(state, record)
+                verify_checkpoint(current)
+                return park(current)
+
+        return verify
+
+    def verify_unstarted_workspace(self, record):
+        if (record.get("workspace_pending") is not False or not record.get("parked_writer")
+                or any(entry.get("writable") is not False for entry in record.get("inference", []))):
+            raise CheckpointIntegrityError("Missing original unstarted workspace checkpoint")
+        clean = dict(record, approved=dict(record["approved"], ignored_inputs=[]))
+        if self.snapshot(clean) != dict(source_tree=record["base_tree"], index_tree=record["base_tree"]):
+            raise AttemptError("Unstarted workspace source or index differs from the reviewed base")
+
     def start_planned(self, record, evidence):
         """Resume a reviewed plan on its original worker, without replaying discovery."""
         approved, p = record["approved"], record["progress"]
@@ -4389,7 +5558,8 @@ class Host:
                           | {job["reassessment"]["turn"] for job, _ in reports if "reassessment" in job})
         if self.failed_evidence_jobs(
                 reports, evidence_turns,
-                at=p["turns"][-1].get("evidence_input", {}).get("at", time.time())):
+                at=p["turns"][-1].get("evidence_input", {}).get("at", time.time()),
+                approved_subject=p["turns"][-1].get("subject") if p["turns"][-1].get("evidence_input", {}).get("version") == 2 else None):
             raise AttemptError("Required retained-review evidence remains unresolved")
         if not retained_prerequisites(reports) <= set(scope["prerequisites"]):
             raise AttemptError("Required retained-review evidence remains unresolved")
@@ -4403,14 +5573,21 @@ class Host:
         issue = self.authorized_issue(approved)
         master, tree = self.baseline()
         review = p["turns"][-1]
+        required = planning_capabilities(p, len(p["turns"])-1, answers)
+        proof = review.get("evidence_input", {})
+        measured = proof.get("version") == 2 and proof.get("families")
         self.applicable_base(approved, master, record["base"])
         reviewed_tree = self.bounded_operation("verify reviewed plan tree", lambda: self.git(
             self.canonical, "rev-parse", record["base"] + "^{tree}"))
         if (review["base"] != record["base"] or workflow.milestone(issue) != review["milestone"]
                 or reviewed_tree != record["base_tree"]):
             raise AttemptError("Reviewed source identity changed")
+        reuse_workspace = (not amending and measured and record.get("parked_writer")
+                          and record.get("workspace_pending") is False)
+        if reuse_workspace:
+            self.verify_unstarted_workspace(record)
         if not amending:
-            self.conflicts(record["issue"], master=master)
+            self.conflicts(record["issue"], exclude=record["branch"] if reuse_workspace else None, master=master)
         deps = self.plan_dependencies(record["issue"], master, scope["prerequisites"])
         open_issues = [d["issue"] for d in deps if d["state"] == "open"]
         if not open_issues and any("pr" not in d for d in deps):
@@ -4418,6 +5595,8 @@ class Host:
         replan = deps != review["dependencies"] or (not amending and self.scope_changed(record["base"], master, scope["paths"]))
         if amending and replan:
             raise AttemptError("Amendment base or dependencies changed. Reconcile the retained candidate.")
+        if reuse_workspace and replan:
+            raise AttemptError("Reviewed base or dependencies changed after workspace creation")
         with self.ledger.transaction() as state:
             backlog_wait = admission_wait(state["attempts"], approved, self.slot, self.config["backlog"], scope)
         if not open_issues and not backlog_wait:
@@ -4439,6 +5618,10 @@ class Host:
                     current["dependency_poll_at"] = time.time() + self.config["poll_seconds"]
                     current["dependency_check"] = dict(base=master, dependencies=deps)
                 return
+            if not replan and measured and not self.submitted_plan_ready(record, reports, review, required):
+                current.update(self.park_plan_evidence(current, reports, answers))
+                record.update(current)
+                return
             if amending:
                 p.setdefault("amendments", []).append(dict(p.pop("amendment"), approved=p["approved_plan"]))
                 p.update(stage="implementation")
@@ -4446,7 +5629,7 @@ class Host:
                     record["publication"]["paths"] = scope["paths"]
             elif replan:
                 if p["corrections"]["plan"] >= config["corrections"]["plan"]:
-                    raise AttemptError("Plan correction budget exhausted after integration changes")
+                    raise AttemptError("Plan correction budget exhausted after integration changes", classification="budget_exhausted")
                 p["deferred_correction"] = "plan"
                 p.pop("approved_plan")
                 p.pop("approved_plan_review", None)
@@ -4465,9 +5648,10 @@ class Host:
             p.update(role="implementation", finished=False)
             record.update(status="running", reason=None, dependencies=deps, phase_started=time.time())
             current.update(record)  # Reserve capacity before worktree creation.
-        self.run_workflow(record, issue, deps, evidence, amending)
+        self.run_workflow(record, issue, deps, evidence, amending or reuse_workspace)
 
     def run_attempt(self, record, retry, authorization):
+        self._saved_evidence = None
         begin = time.monotonic()
         usage = self.usage()
         approved = record["approved"]
@@ -4522,7 +5706,7 @@ class Host:
                     self.ledger.update(record, status="running", phase_started=start)
                     budget = record["implementation_left"]
                     if budget <= 0:
-                        raise AttemptError("Implementation budget is exhausted")
+                        raise AttemptError("Implementation budget is exhausted", classification="budget_exhausted")
                     server = self.app(workspace, time.monotonic() + budget, tick,
                                       lambda error: self.active_error(record, error))
                     try:
@@ -4563,7 +5747,7 @@ class Host:
                     tick()
                     budget = deadline - time.monotonic()
                     if budget <= 0:
-                        raise AttemptError("Qualification deadline expired", "interrupted")
+                        raise AttemptError("Qualification deadline expired", "interrupted", classification="budget_exhausted")
                     return min(180, budget)
 
                 exported = self.snapshot(record, export=True, timeout=remaining(), tick=tick)
@@ -4585,7 +5769,7 @@ class Host:
                 if final_dependencies != dependencies:
                     raise AttemptError("Accepted prerequisite evidence changed", "awaiting")
                 if time.monotonic() >= deadline:
-                    raise AttemptError("Qualification deadline expired", "interrupted")
+                    raise AttemptError("Qualification deadline expired", "interrupted", classification="budget_exhausted")
                 packet = dict(record, source=candidate, patch_sha256=digests, changed_files=inventory,
                               independent_qualification=results, agent_summary=summary,
                               qualification_input={"kind": "clean Git tree reconstruction",
@@ -4596,7 +5780,7 @@ class Host:
                               gate="Locally qualified. Independent implementation review pending.")
                 atomic(evidence / "review.json", json_bytes(packet))
                 if time.monotonic() >= deadline:
-                    raise AttemptError("Qualification deadline expired", "interrupted")
+                    raise AttemptError("Qualification deadline expired", "interrupted", classification="budget_exhausted")
                 with self.ledger.transaction(write=True) as state:
                     current = state["attempts"][str(record["issue"])][-1]
                     if state["approvals"].get(str(record["issue"])) != approved or current.get("cancel"):
@@ -4612,16 +5796,164 @@ class Host:
                                      "blocked", True)
             if record["status"] == "plan-approved" and error.retry_at:
                 raise error  # Existing poll backoff retains the approved checkpoint.
-            self.record_error(record, error)
+            if self.record_error(record, error) and error.classification == "temporary_read":
+                return False  # A failed read for this checkpoint need not park unrelated work.
             if error.systemic:
                 raise error
 
+    @staticmethod
+    def completed_read_checkpoint(record):
+        p = record.get("progress", {})
+        if (not p.get("turns") or p.get("pending") or p.get("finished")
+                or p.get("stage") not in ("intake", "plan", "implementation", "architecture")
+                or workflow.writable(p) or record.get("workspace_pending") or {"publication", "writer_output"} & record.keys()
+                or {"qualification_recovery", "integrate", "reconciling"} & p.keys()
+                or ({"pending_evidence", "evidence_delivery"} & p.keys() and evidence_checkpoint_job(record) is None)):
+            return False
+        last = p["turns"][-1]
+        native = (record.get("inference") or [{}])[-1]
+        if "amendment" in p:
+            candidate = p.get("candidate")
+            if (not candidate or p["stage"] != "plan" or not record["approved"].get("scope_from_plan")
+                    or evidence_checkpoint_job(record) is None or native.get("writable") is not False
+                    or native.get("tree") != candidate["source_tree"] or native.get("index") != candidate["index_tree"]
+                    or native.get("manifest") != sha(json_bytes(candidate))):
+                return False
+        if (last.get("attempt") != record["id"] or native.get("outcome") != "completed"
+                or native.get("response") != last["sha256"]
+                or any(native.get(key) != last[key] for key in ("attempt", "turn", "thread", "role", "stage"))):
+            return False
+        if native.get("writable"):
+            candidate = p.get("candidate", {})
+            if (not candidate or last.get("candidate_manifest", {}).get("sha256") != sha(json_bytes(candidate))
+                    or native.get("source_after") != {key: candidate[key] for key in ("source_tree", "index_tree")}):
+                return False
+        return True
+
+    def completed_pending_response(self, record):
+        """A read-only response can precede commitment of its workflow transition."""
+        p = record.get("progress", {})
+        native = (record.get("inference") or [{}])[-1]
+        if (not p.get("pending") or p.get("finished") or native.get("writable") is not False
+                or native.get("outcome") != "completed" or not native.get("response")
+                or not native.get("turn") or not native.get("prompt_sha256")
+                or not self.matches_turn(record, native)):
+            return None
+        previous = next((t["turn"] for t in reversed(p["turns"]) if t["role"] == p["role"]), None)
+        if native["completed_cursor"] == previous and all(t["turn"] != native["turn"] for t in p["turns"]):
+            return native
+
+    def verify_pending_response(self, record, native):
+        path = self.evidence_dir(record) / f'workflow-{native["number"]}.json'
+        try:
+            data = self.bounded_evidence_read(path, AUTHORITY_UID)
+        except FileNotFoundError as error:
+            raise CheckpointIntegrityError("Completed native response artifact is missing") from error
+        if sha(data) != native["response"]:
+            raise CheckpointIntegrityError("Completed native response artifact changed")
+
+    def verify_completed_retry(self, state, record):
+        history = state["attempts"][str(record["issue"])]
+        recovery = record["checkpoint_recovery"]
+        response = self.completed_pending_response(record)
+        if (history[-1] != record or record["status"] != "blocked" or record.get("blocker_class") != "recovery_exhausted"
+                or record.get("cancel") or record.get("retry_requested") or state["manual"] or state["hold"]
+                or not (response or self.completed_read_checkpoint(record)) or recovery["subject"] != checkpoint_subject(record)
+                or recovery["turn"] != (response or record["progress"]["turns"][-1])["turn"] or recovery["outcome"] != "exhausted"
+                or record["authorization_revision"] != sha(json_bytes(record["approved"]))
+                or state["approvals"].get(str(record["issue"])) != record["approved"]
+                or workflow.binding(record) != self.workflow_config()["revision"]
+                or min(record["implementation_left"], record["qualification_left"]) <= 0
+                or explicit_retries_used(history, record) >= self.retry_limit(record)):
+            raise AttemptError("No matching completed checkpoint within the explicit retry allowance")
+        self.authorized_issue(record["approved"])
+        self.record_answers(record)
+        if response:
+            self.verify_pending_response(record, response)
+        if "candidate" in record["progress"]:
+            self.check_source(record)
+
+    def resume_completed_checkpoint(self, record, error, *, recovering):
+        """Park an interrupted read-only phase after its last committed native response."""
+        job = evidence_checkpoint_job(record) if record.get("progress") else None
+        interrupted = ((recovering or STOP or job is not None) and error.status == "interrupted"
+                       and not error.systemic and not error.native_terminal and error.classification is None)
+        if not (interrupted or error.classification in ("temporary_read", "github_quota")) or self.members():
+            return False
+        # A verdict can advance the in-memory workflow before its final authority
+        # read succeeds. The native submission and response are already durable.
+        native = (record.get("inference") or [{}])[-1]
+        if (native.get("outcome") == "completed" and native.get("response") and record.get("progress")
+                and not record["progress"].get("pending")):
+            with self.ledger.transaction() as state:
+                saved = state["attempts"][str(record["issue"])][-1]
+            if (saved["id"] == record["id"] and saved.get("progress", {}).get("pending")
+                    and saved.get("inference", [])[-1:] == [native]):
+                if any(saved.get(k) != record.get(k) for k in ("status", "slot", "phase_started", "checkpoint_recovery")):
+                    return True
+                record.update(saved)
+        response = self.completed_pending_response(record)
+        if response:
+            job = evidence_checkpoint_job(record)
+        phase = record["status"]
+        poll_status = publication.CI if record.get("resume_hosted") else "answered"
+        parked = phase == poll_status and record.get("checkpoint_recovery", {}).get("outcome") == "scheduled"
+        if (not (phase == "running" or parked or ((job is not None or response) and phase in ("answered", "creating")))
+                or record.get("slot", 0) != self.slot or not (response or self.completed_read_checkpoint(record))):
+            return False
+        p = record["progress"]
+        last, native = response or p["turns"][-1], record["inference"][-1]
+        limit = self.retry_limit(record)
+        now = time.time()
+        with self.ledger.transaction(write=True) as state:
+            current = state["attempts"][str(record["issue"])][-1]
+            if current["id"] != record["id"] or current["status"] != phase or current.get("slot", 0) != self.slot:
+                return True
+            same_progress = current["progress"] == p
+            if not same_progress and job is not None:
+                same_progress = (getattr(self, "_saved_evidence", None) == (current["id"], sha(json_bytes(current["progress"])))
+                                 and evidence_checkpoint_job(current) == job and self.completed_read_checkpoint(current))
+            if (not same_progress or current.get("inference", [])[-1:] != [native]
+                    or current.get("phase_started") != record.get("phase_started")
+                    or current.get("retry_at") != record.get("retry_at")
+                    or current.get("checkpoint_recovery") != record.get("checkpoint_recovery")
+                    or current.get("checkpoint_recovery_counts") != record.get("checkpoint_recovery_counts")):
+                return True  # A newer checkpoint already superseded this observation.
+            if (current.get("cancel") or state["hold"] or state["manual"]
+                    or state["approvals"].get(str(record["issue"])) != record["approved"]
+                    or current["authorization_revision"] != sha(json_bytes(record["approved"]))):
+                return False
+            # A different submission of the same work cannot purchase a new recovery.
+            # Keep prior buckets across revisits and compatible activation.
+            subject = checkpoint_subject(record)
+            counts = current.setdefault("checkpoint_recovery_counts", {})
+            count = counts.get(subject, 0)
+            elapsed = max(0, now - current["phase_started"]) if phase == "running" else 0
+            left = max(0, current["implementation_left"] - elapsed)
+            quota_wait = (job is not None or response is not None) and error.classification == "github_quota"
+            resume = (quota_wait or count < limit) and left > 0
+            cause = "interruption" if interrupted else error.classification
+            counts[subject] = count + int(resume and not quota_wait)
+            recovery = dict(subject=subject, turn=last["turn"], cause=cause, attempts=counts[subject], limit=limit,
+                            at=now, outcome="scheduled" if resume else "exhausted")
+            current.update(status=poll_status if resume else "blocked",
+                           blocker_class=cause if resume else "recovery_exhausted",
+                           checkpoint_recovery=recovery, ended=now, implementation_left=left,
+                           retry_at=max(error.retry_at, now + self.config["poll_seconds"]) if resume else 0,
+                           reason=str(error) if resume else "No recovery budget remains at this completed checkpoint.")
+            current.pop("phase_started", None)
+            record.update(current)
+        return True
+
     def record_error(self, record, error, *, draft_pending=False, recovering=False):
+        if self.resume_completed_checkpoint(record, error, recovering=recovering):
+            return True
         ended = time.time()
         stage = record.get("status")
         if stage == "stopping":
             stage = "running"
-        changes = {"status": error.status, "reason": str(error), "ended": ended, "retry_at": error.retry_at}
+        changes = {"status": error.status, "reason": str(error), "ended": ended, "retry_at": error.retry_at,
+                   "blocker_class": error.classification}
         p = record.get("progress", {})
         entries = record.get("inference", [])
         pending = entries[-1] if p.get("pending") and entries else None
@@ -4642,12 +5974,6 @@ class Host:
         elif ((record.get("writer_output") or record.get("legacy_output")) and recovering and not record.get("cancel")
               and record["status"] == "running"):
             changes.update(status="answered", reason="Resume from the completed writer checkpoint")
-        elif (("pending_evidence" in p or p.get("evidence_delivery")) and not p["pending"]
-              and not error.systemic and not record.get("cancel") and record["implementation_left"] >
-              max(0, ended - record.get("phase_started", ended))
-              and (recovering or STOP or error.retry_at or error.status == "interrupted")):
-            changes.update(status="answered", reason="Dispatcher evidence collection will resume automatically",
-                           retry_at=max(error.retry_at, ended + self.config["poll_seconds"]))
         elif ((recovering or STOP) and error.status == "interrupted" and not error.systemic
                 and record["status"] in ("creating", "running") and p.get("integrate")
                 and p["stage"] == p["role"] == "implementation" and not p["pending"]
@@ -5368,8 +6694,8 @@ class Host:
             if latest["status"] in (workflow.CHECKED, publication.PUBLISHING):
                 self.publish_or_review(latest, api)
             elif latest["status"] != "plan-approved":
-                publication.progress(api, pr, latest, f'Blocked. {latest["reason"]} Inspect HS5 attempt {latest["id"]} '
-                                     f'and [the qualification run]({report["run_url"]}).')
+                message = self.progress_disposition(latest)[1]
+                publication.progress(api, pr, latest, message)
 
     def reconcile_draft(self, record, api):
         pub = record["publication"]
@@ -5430,6 +6756,11 @@ class Host:
                 raise error  # Keep the protected withdrawal checkpoint and its original disposition.
             with self.ledger.transaction() as state:
                 latest = state["attempts"][str(record["issue"])][-1]
+            if (error.classification in ("temporary_read", "github_quota") and self.completed_pending_response(latest)
+                    and self.resume_completed_checkpoint(latest, error, recovering=False)):
+                if error.classification == "github_quota":
+                    raise
+                return False
             # A temporary outage leaves the last checkpoint pollable after backoff.
             if error.retry_at and (publication.interrupted_update(latest) or latest["status"] in (
                     publication.CI, publication.PUBLISHING, workflow.CHECKED, workflow.READY)):
@@ -5550,38 +6881,59 @@ class Host:
         if not self.ledger.finish_review(record, status=status, review_disposition=disposition):
             raise AttemptError("Candidate review state changed during disposition")
 
+    @staticmethod
+    def progress_disposition(record):
+        """Only fixed status messages and the issue number may be sent to GitHub."""
+        issue = record["issue"]
+        p, status = record["progress"], record["status"]
+        if status == "answered":
+            return "recovering", "WorkflowV2 is resuming an authorized checkpoint."
+        if status == "plan-approved" and any(
+                item["state"] == "open" for item in (record.get("dependency_check") or {}).get("dependencies", [])):
+            return "prerequisite", "WorkflowV2 is waiting for prerequisite integration."
+        if status in RETRIABLE:
+            if record.get("blocker_class") == "owner_decision":
+                return "owner", f"WorkflowV2 needs an owner decision. Run `holy inspect {issue}`."
+            return "stopped", f"Blocked. Run `holy inspect {issue}` for the verified reason and supported action."
+        return "active", "WorkflowV2 is progressing authorized engineering work."
+
     def issue_notice(self, record):
-        """Only fixed status text leaves the ledger. PR updates take over after publication."""
+        """PR updates take over after publication."""
         if (record["approved"].get("workflow") != workflow.AUTONOMOUS
                 or not getattr(self.github, "token", None) or record.get("publication", {}).get("pr")):
             return
         issue = record["issue"]
-        p = record["progress"]
-        category = record["status"]
-        if record["status"] == "creating":
-            message = f'WorkflowV2 started at {record["base"]}. Independent review precedes draft publication.'
-        elif record["status"] == "plan-approved" and (record.get("reason") or "").startswith("Waiting for prerequisite"):
-            category, message = "prerequisite", "WorkflowV2 is waiting for prerequisite integration."
-        elif record["status"] == "answered" and "pending_evidence" in p:
-            category, message = "evidence", "WorkflowV2 is collecting dispatcher evidence and will resume automatically."
-        elif record["status"] in RETRIABLE:
-            if (record.get("reason") or "").startswith(f'{p["stage"]} needs an owner decision'):
-                category, message = "owner", f'WorkflowV2 needs an owner decision. Run `holy inspect {issue}`.'
-            else:
-                message = f'WorkflowV2 stopped during {p["stage"]}. Run `holy inspect {issue}` for its disposition.'
-        else:
-            return
+        category, message = self.progress_disposition(record)
         try:
+            if self.pending_wait(record):
+                category, message = "resources", "WorkflowV2 is waiting for execution resources."
+            elif category == "active" and record["status"] != "creating":
+                return
             marker = f"<!-- holy-status:{record['id']}:{category} -->"
             if category in record.get("notice_categories", []):
                 return
             self.publication_guard(record)
             self.authorized_issue(record["approved"])
-            if not any(marker in (comment.get("body") or "") for comment in
-                       islice(self.github.pages(f"/issues/{issue}/comments"), 100)):
-                self.github.request("POST", f"/issues/{issue}/comments",
-                                    {"body": f"{publication.marker(record)} {marker} {message}"})
-            self.ledger.update(record, notice_categories=[*record.get("notice_categories", []), category])
+            # The optional notice may be skipped if the bounded scan cannot prove absence.
+            found = False
+            for index, comment in enumerate(islice(self.github.pages(f"/issues/{issue}/comments"), 101)):
+                if marker in (comment.get("body") or ""):
+                    found = True
+                    break
+                if index == 100:
+                    return
+            with self.ledger.transaction(write=True) as state:
+                current = self.workflow_record(state, record)
+                if (state["paused"] or state["hold"] or state["manual"] or current["status"] != record["status"]
+                        or category in current.get("notice_categories", [])):
+                    return
+                # Reserve before POST. An uncertain reply can lose one optional update.
+                current.setdefault("notice_categories", []).append(category)
+                record["notice_categories"] = list(current["notice_categories"])
+            if not found:
+                with self.progressing(record):
+                    self.github.request("POST", f"/issues/{issue}/comments",
+                                        {"body": f"{publication.marker(record)} {marker} {message}"})
         except ResourceWait:
             return  # Optional progress messages cannot interrupt a workflow handoff.
         except AttemptError as error:
@@ -5782,6 +7134,12 @@ class Host:
                 self.queue_resource_wait(error, [(number, approved)], histories)
                 continue
             except AttemptError as error:
+                if (answered and error.classification in ("temporary_read", "github_quota")
+                        and self.resume_completed_checkpoint(previous, error, recovering=False)):
+                    if error.classification == "github_quota":
+                        raise
+                    queue[key] = str(error)
+                    continue
                 if error.systemic:
                     raise
                 queue[key] = str(error)
@@ -5867,10 +7225,13 @@ class Host:
                         record["status"] = "creating"
                     record.update(reason=None, retry_at=0)
                     record.pop("ended", None)
+                    record.pop("blocker_class", None)
                 elif planning or continuing or automatic:
                     progress = deepcopy(previous["progress"]) if previous else workflow.initial()
                     if previous and any("evidence_input" in turn for turn in progress["turns"]):
                         record["inference"] = deepcopy(previous.get("inference", []))
+                    if retry and previous.get("checkpoint_recovery_counts"):
+                        record["checkpoint_recovery_counts"] = dict(previous["checkpoint_recovery_counts"])
                     if start_plan:
                         progress.update(stage="implementation", role="implementation", finished=False)
                         progress["corrections"].update(implementation=0, architecture=0)
@@ -6008,6 +7369,17 @@ def inspect_evidence_result(evidence):
     if "checks" in evidence:
         row["checks"] = [{key: diagnostic_text(check[key]) for key in ("check", "status", "version", "reason") if key in check}
                          for check in evidence["checks"][:32]]
+    if "observations" in evidence:
+        row["observations"] = {name: {"status": observation["status"], "observed_at": observation["observed_at"]}
+                               for name, observation in evidence["observations"].items()
+                               if name in workflow.QUALIFICATION_CAPABILITIES
+                               and observation.get("status") in ("verified", "unverified", "failed", "unsupported")
+                               and type(observation.get("observed_at")) in (int, float)}
+    if evidence.get("profile") == "holy-checks":
+        row["configured_profile"] = "holy-checks"
+    if "configured" in evidence:
+        row["configured"] = {name: value for name, value in evidence["configured"].items()
+                             if name in workflow.QUALIFICATION_CAPABILITIES and value in ("configured", "disabled")}
     return row
 
 
@@ -6049,9 +7421,166 @@ def resource_wait_view(state, number, slot=None):
     return view
 
 
+def inspect_evidence_scope(progress, answers, issue):
+    """Find the active planning subject, including a reservation before its first review."""
+    stage = "intake" if progress.get("stage") == "intake" else "plan"
+    if (answers and progress.get("stage") == stage and progress.get("role") == "implementation"
+            and not progress.get("finished")):
+        return writer_evidence_scope(progress, len(answers), stage)
+    for step, answer in reversed(list(zip(progress.get("turns", ()), answers))):
+        if step["stage"] != stage:
+            continue
+        job = next((j for j in reversed(progress.get("evidence_jobs", ()))
+                    if j["binding"].get("turn") == step["turn"]), None)
+        if job:
+            return job["binding"]["subject"], job["binding"]["families"]
+        if step["role"] == "reviewer":
+            proof = step.get("evidence_input", {})
+            return step.get("subject"), proof.get("families", [])
+        subject = (step.get("evidence_input", {}).get("capability_subject")
+                   if step.get("evidence_request") else step["sha256"])
+        scope = answer.get("scope")
+        if scope:
+            try:
+                check_plan_scope(scope, issue)
+            except AttemptError:
+                pass
+            else:
+                return subject, qualification_families(scope["commands"])
+        return subject, []
+    return None, []
+
+
+def inspect_capabilities(requested, selected, verified, compatible, subject, families, applicability, now, expired=()):
+    fresh = [(job, report) for job, report in selected if job["binding"].get("protocol") == 2 and evidence_fresh(report, now)]
+    coverage = capability_coverage(fresh, subject, families, now)
+    statuses = {name: "expired" if name in expired else "unverified" for name in requested}
+    for job, report in verified.values():
+        bound = job["binding"]
+        if bound.get("protocol") != 2 or (bound["subject"], bound["families"]) != (subject, families):
+            continue
+        for i, result in enumerate(report["results"]):
+            if result["selector"]["kind"] != "qualification":
+                continue
+            data = result["evidence"]
+            names = (data.get("observations") or result["selector"].get("capabilities")
+                     or bound.get("review_capabilities", ()))
+            applicability_now = applicability.get((job["receipt"]["sha256"], i))
+            for name in statuses.keys() & names:
+                if not compatible(bound):
+                    if statuses[name] == "unverified":
+                        statuses[name] = "incompatible"
+                elif applicability_now == "current" and data["result"] == "unavailable" and "observations" not in data:
+                    statuses[name] = "unavailable"
+                elif applicability_now and not evidence_fresh(report, now) and statuses[name] != "unavailable":
+                    statuses[name] = "expired"
+    for name in statuses.keys() & coverage.keys():
+        status = coverage[name]["status"]
+        if status != "expired" or statuses[name] != "unavailable":
+            statuses[name] = status
+    return statuses
+
+
+def inspect_attempt_evidence(host, record, config, row, integrity_failure):
+    p = record.get("progress", {})
+    selected, receipts = [], []
+    binding = host.evidence_context(record) if p.get("context") and config and config["revision"] == row["bound_configuration"] else {}
+    environment = None
+    if binding and any("environment" in job["binding"] for job in p.get("evidence_jobs", [])):
+        try:
+            environment = host.capability_environment()
+        except (AttemptError, OSError, ValueError):
+            row["environment_availability"] = "Runner identity could not be verified"
+
+    def compatible(bound):
+        return (binding and all(bound.get(key) == value for key, value in binding.items())
+                and ("environment" not in bound or environment == bound["environment"]))
+
+    check = record.get("dependency_check") or {}
+    dependencies = (check["dependencies"] if check else next(
+        (turn["observed_dependencies"] for turn in reversed(p.get("turns", []))
+         if turn.get("evidence_input", {}).get("context") == p.get("context") and "observed_dependencies" in turn), []))
+    if dependencies:
+        row["dependencies"] = list(map(inspect_evidence_result, dependencies))
+        row["dependency_base"] = check.get("base", record["base"])
+    row["evidence"] = []
+    last = (p.get("turns") or [{}])[-1]
+    if not p.get("evidence_jobs") and not last.get("evidence_request"):
+        return integrity_failure
+    verified, answers = {}, []
+    try:
+        answers = host.bounded_operation("inspect dispatcher evidence", lambda: host.answers(
+            p, inference=record.get("inference", []), verified_receipts=verified))
+    except (AttemptError, ResourceWait, OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        row["evidence_availability"] = "Protected evidence could not be verified"
+        integrity_failure |= isinstance(error, (CheckpointIntegrityError, ValueError, KeyError, IndexError, TypeError))
+    for job in p.get("evidence_jobs", []):
+        item = {key: job[key] for key in ("origin", "state", "attempts", "receipt", "previous_receipts") if key in job}
+        item["requests"] = [{k: s[k] for k in ("kind", "issue", "milestone") if k in s}
+                            | ({"written_reference": True} if "reference" in s else {})
+                            | ({"capabilities": [name for name in workflow.QUALIFICATION_CAPABILITIES
+                                                 if name in s["capabilities"]]} if "capabilities" in s else {})
+                            for s in job["selectors"]]
+        if job["binding"].get("response"):
+            item["request_review_sha256"] = job["binding"]["response"]
+        if "receipt" in job:
+            if entry := verified.get(job["receipt"]["sha256"]):
+                _, report = entry
+                receipts.append((item, job, report))
+                if job["state"] == "ready" and compatible(job["binding"]):
+                    selected.append((job, report))
+            else:
+                item["availability"] = "Protected receipt could not be verified"
+        row["evidence"].append(item)
+    subject, families = inspect_evidence_scope(p, answers, record["issue"])
+    now = time.time()
+    proof = last.get("evidence_input", {})
+    if (record["status"] == "plan-approved" and not integrity_failure and answers and compatible(proof)
+            and proof.get("version") == 2 and proof.get("families") and plan_refresh_allowed(record)
+            and not host.submitted_plan_ready(record, selected, last, proof.get("required_capabilities", ()))):
+        if plan_expiry_job(p, last, selected, now):
+            row["recovery_operation"] = "refresh_qualification_evidence"
+        elif plan_refresh_used(p, last, selected, now):
+            row["blocker_class"] = "recovery_exhausted"
+    applicability = current_evidence(selected, subject=subject, families=families, dependencies=dependencies, at=now)
+    for item, job, report in receipts:
+        item["results"] = [inspect_evidence_result(data["evidence"]) | {
+            "applicability": applicability.get((job["receipt"]["sha256"], i), "historical")}
+            for i, data in enumerate(report["results"])]
+    if "evidence_availability" in row:
+        # A retirement also requires a verified independent decision.
+        requested = sorted({name for item in row["evidence"] for selector in item["requests"]
+                            for name in selector.get("capabilities", ())})
+    else:
+        requested = planning_capabilities(p, len(p.get("turns", ())), answers)
+        if answers and last.get("evidence_request"):
+            # A bounded refusal can preserve a completed request without creating a reservation.
+            requested = sorted(set(requested) | {name for s in answers[-1].get("evidence_requests", ())
+                                                 for name in s.get("capabilities", ()) if name in workflow.QUALIFICATION_CAPABILITIES})
+    if requested:
+        if integrity_failure or row.get("evidence_availability") or row.get("environment_availability"):
+            statuses = dict.fromkeys(requested, "unverified")
+        elif not binding:
+            statuses = dict.fromkeys(requested, "incompatible")
+        else:
+            expired = set()
+            if "pending_evidence" in p and any(
+                    j.get("reassessment", {}).get("cause") == "expired" and j["reassessment"]["turn"] == last["turn"]
+                    and compatible(j["binding"]) for j in p["evidence_jobs"]):
+                # The verified submission keeps the actual observation time even
+                # when its old receipt was archived across an inventory continuation.
+                expired = {name for name, result in proof.get("coverage", {}).items()
+                           if result["status"] == "verified" and now - result["observed_at"] >= 1800}
+            statuses = inspect_capabilities(requested, selected, verified, compatible, subject, families, applicability, now, expired)
+        row["requested_capabilities"] = statuses
+        row["unresolved_capabilities"] = [name for name, result in statuses.items() if result != "verified"]
+    return integrity_failure
+
+
 def inspect_attempt(host, record, authorized, config, queue_reason=None, *, decision_status="none", decision_ref=None):
     p = record.get("progress", {})
     stage, status = p.get("stage"), record["status"]
+    integrity_failure = record.get("blocker_class") == "integrity"
     row = {key: record[key] for key in ("id", "status", "slot", "base", "base_tree", "implementation_left",
                                         "qualification_left", "retry_at") if key in record}
     row.update(stage=stage, reason=diagnostic_text(record.get("reason")), pending=bool(p.get("pending")),
@@ -6109,70 +7638,64 @@ def inspect_attempt(host, record, authorized, config, queue_reason=None, *, deci
             row["review"].update(assessment=diagnostic_text(answer.get("assessment")),
                                  mandatory_findings=[diagnostic_text(v) for v in answer.get("A", [])[:12]],
                                  material_uncertainties=[diagnostic_text(v) for v in answer.get("B", [])[:12]])
-        except (AttemptError, ResourceWait, OSError, ValueError, KeyError, TypeError):
+        except (AttemptError, ResourceWait, OSError, ValueError, KeyError, TypeError) as error:
             row["review"]["availability"] = "Protected review could not be verified"
-    selected, receipts = [], []
-    binding = host.evidence_context(record) if p.get("context") and config and config["revision"] == row["bound_configuration"] else {}
-    check = record.get("dependency_check") or {}
-    dependencies = (check["dependencies"] if check else next(
-        (turn["observed_dependencies"] for turn in reversed(p.get("turns", []))
-         if turn.get("evidence_input", {}).get("context") == p.get("context") and "observed_dependencies" in turn), []))
-    if dependencies:
-        row["dependencies"] = list(map(inspect_evidence_result, dependencies))
-        row["dependency_base"] = check.get("base", record["base"])
-    row["evidence"] = []
-    for job in p.get("evidence_jobs", []):
-        item = {key: job[key] for key in ("origin", "state", "attempts", "receipt", "previous_receipts") if key in job}
-        item["requests"] = [{k: s[k] for k in ("kind", "issue", "milestone") if k in s}
-                            | ({"written_reference": True} if "reference" in s else {})
-                            for s in job["selectors"]]
-        if job["binding"].get("response"):
-            item["request_review_sha256"] = job["binding"]["response"]
-        if "receipt" in job:
-            try:
-                report = host.bounded_operation("inspect dispatcher evidence", lambda: read_report(
-                    host.evidence_dir({"id": job["binding"]["attempt"]}), job["receipt"], host.bounded_evidence_read))
-                if report["binding"] != job["binding"] or report["selectors"] != job["selectors"]:
-                    raise AttemptError("Evidence receipt binding changed")
-                receipts.append((item, job, report))
-                if binding and all(job["binding"].get(key) == value for key, value in binding.items()):
-                    selected.append((job, report))
-            except (AttemptError, ResourceWait, OSError, ValueError, KeyError, TypeError):
-                item["availability"] = "Protected receipt could not be verified"
-        row["evidence"].append(item)
-    subject = reviewer.get("subject") if reviewer else None
-    if not subject and reviewer and stage == "plan":
-        subject = next((job["binding"]["subject"] for job, _ in selected
-                        if job["binding"].get("turn") == reviewer["turn"]), None)
-    families = reviewer.get("evidence_input", {}).get("families") if reviewer else None
-    if families is None:
-        families = next((job["binding"]["families"] for job, _ in selected
-                         if subject and job["binding"]["subject"] == subject), None)
-    applicability = current_evidence(selected, subject=subject, families=families, dependencies=dependencies, at=time.time())
-    for item, job, report in receipts:
-        item["results"] = [inspect_evidence_result(data["evidence"]) | {
-            "applicability": applicability.get((job["receipt"]["sha256"], i), "historical")}
-            for i, data in enumerate(report["results"])]
+            integrity_failure |= isinstance(error, CheckpointIntegrityError)
+    try:
+        integrity_failure = inspect_attempt_evidence(host, record, config, row, integrity_failure)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        # Even a malformed reservation must leave the operator with an actionable diagnostic.
+        row.update(evidence=[], evidence_availability="Protected evidence could not be verified")
+        integrity_failure = True
     recovery, action = "none", None
-    if not authorized and status not in ("accepted", "superseded", "rejected"):
+    queued_refresh = status == "answered" and record.get("reason") == PLAN_EVIDENCE_REFRESH
+    unavailable_config = queued_refresh and (not config or config["revision"] != row["bound_configuration"])
+    if integrity_failure:
+        row.update(owner_decision_required=False, owner_decision_status="unavailable")
+        row.pop("owner_decision_evidence", None)
+        recovery = "operator_required"
+        action = f'Compare the retained evidence and native checkpoint in holy logs {record["issue"]} before continuing.'
+    elif not authorized and status not in ("accepted", "superseded", "rejected"):
+        row.pop("recovery_operation", None)
         action = "Verify or renew the issue authorization before continuing"
+    elif unavailable_config:
+        recovery, action = "operator_required", "Compare the bound and installed revisions with holy config diff."
+    elif queued_refresh and "pending_evidence" in p:
+        recovery, action = "automatic", "The original worker will refresh expired qualification evidence and obtain a fresh independent review."
     elif status == "answered" and queue_reason:
-        recovery, action = "deferred", diagnostic_text(queue_reason)
-    elif status == "answered" or (status == "running" and "pending_evidence" in p):
+        if queue_reason in ("eligible", "discovered"):
+            recovery, action = "automatic", "Wait for the original worker to continue"
+        else:
+            recovery, action = "deferred", diagnostic_text(queue_reason)
+    elif (status == "answered" or (status == "running" and "pending_evidence" in p)
+          or status == publication.CI and record.get("checkpoint_recovery", {}).get("outcome") == "scheduled" and p.get("pending")):
         recovery, action = "automatic", "Wait for the original worker to continue"
     elif row["owner_decision_required"]:
         action = f'Run holy question {record["issue"]}'
+    elif record.get("blocker_class") in ("incompatible_evidence", "expired_evidence"):
+        recovery, action = "operator_required", f'Compare the retained runner and receipt bindings with holy logs {record["issue"]} and holy health.'
     elif p.get("pending"):
         action = "Reconcile the recorded native turn before retrying"
     elif status == "plan-approved" and row["reason"].startswith("Waiting for prerequisite"):
         recovery, action = "waiting-prerequisite", "Wait for prerequisite integration"
+    elif status == "plan-approved" and row.get("recovery_operation") == "refresh_qualification_evidence":
+        recovery, action = "automatic", "Holy will refresh expired qualification evidence when the writer is eligible for admission."
+    elif status == "plan-approved" and row.get("blocker_class") == "recovery_exhausted":
+        recovery, action = "operator_required", f'The evidence refresh allowance is exhausted. Inspect the retained review in holy logs {record["issue"]}.'
     elif status == "blocked" and reviewer and stage == "plan" and config:
         try:
-            workflow.plan_review_checkpoint(record, reviewer["sha256"])
-            if row["review"].get("availability") or row["review"].get("mandatory_findings") or not row["review"].get("material_uncertainties"):
-                raise AttemptError("Independent review is not an evidence-only stop")
-            recovery = "eligible" if config["revision"] == row["bound_configuration"] else "compatible-continuation-required"
-            action = f'Run holy retry {record["issue"]} --review-recovery {record["id"]} {reviewer["sha256"]} with evidence selectors'
+            if p["role"] == "implementation":
+                workflow.planning_writer_checkpoint(record, reviewer["sha256"])
+                if not row.get("evidence_availability") and not row["review"].get("availability"):
+                    recovery = "compatible-continuation-required"
+                    action = (f'From the reviewed controller run holy config validate --continue-plan-review '
+                              f'{record["id"]} {reviewer["sha256"]} to verify the retained writer checkpoint.')
+            else:
+                workflow.plan_review_checkpoint(record, reviewer["sha256"])
+                if row["review"].get("availability") or row["review"].get("mandatory_findings") or not row["review"].get("material_uncertainties"):
+                    raise AttemptError("Independent review is not an evidence-only stop")
+                recovery = "eligible" if config["revision"] == row["bound_configuration"] else "compatible-continuation-required"
+                action = f'Run holy retry {record["issue"]} --review-recovery {record["id"]} {reviewer["sha256"]} with evidence selectors'
         except AttemptError:
             pass
     if (status == "blocked" and authorized and action is None and config and p.get("evidence_jobs")
@@ -6185,7 +7708,61 @@ def inspect_attempt(host, record, authorized, config, queue_reason=None, *, deci
                 action = f'After repairing the evidence source, run holy retry {record["issue"]} --review-evidence-recheck {record["id"]} {digest}'
         except (AttemptError, ResourceWait, OSError, ValueError, KeyError, TypeError):
             row["evidence_availability"] = "Evidence recheck eligibility could not be verified"
-    row.update(recovery=recovery, next_action=action)
+    classification = row.get("blocker_class") or (record.get("blocker_class") if status in RETRIABLE or status == "answered"
+                                                  or recovery == "automatic" else None)
+    if integrity_failure:
+        classification = "integrity"
+    elif not authorized and action:
+        classification = "authorization"
+    elif unavailable_config:
+        classification = "incompatible_configuration"
+    elif row["owner_decision_required"]:
+        classification = "owner_decision"
+    elif recovery == "waiting-prerequisite":
+        classification = "prerequisite"
+    elif recovery == "automatic" and (queued_refresh or row.get("recovery_operation") == "refresh_qualification_evidence"):
+        classification = "expired_evidence"
+    elif status in RETRIABLE and not classification:
+        if p.get("pending"):
+            classification = "unreconciled_native_turn"
+        elif recovery == "compatible-continuation-required" or (
+                config and row["bound_configuration"] and config["revision"] != row["bound_configuration"]):
+            classification = "incompatible_configuration"
+        elif any(record.get(key) == 0 for key in ("implementation_left", "qualification_left")):
+            classification = "budget_exhausted"
+        elif recovery in ("eligible", "evidence-recheck"):
+            classification = "missing_evidence"
+        elif row.get("review", {}).get("mandatory_findings"):
+            classification = "engineering_findings"
+        else:
+            classification = "unresolved_checkpoint"
+    if status in RETRIABLE and action is None:
+        recovery = "operator_required"
+        if classification == "recovery_exhausted":
+            action = f'Inspect the exhausted recovery in holy logs {record["issue"]} and verify the stopped operation.'
+        elif classification == "incompatible_configuration":
+            action = "Compare the bound and installed revisions with holy config diff before a reviewed continuation."
+        elif classification in ("unavailable_capability", "temporary_read"):
+            action = f'Verify the runner with holy health and inspect retained measurements with holy logs {record["issue"]}.'
+        else:
+            action = f'Inspect the retained evidence with holy logs {record["issue"]} before resolving this checkpoint.'
+    if recovery == "none" and action and status in RETRIABLE:
+        recovery = "operator_required"
+    retry = record.get("checkpoint_recovery")
+    if retry:
+        row["checkpoint_recovery"] = {key: retry[key] for key in ("attempts", "limit", "cause", "outcome", "at")}
+        if retry["outcome"] == "scheduled" and p and not integrity_failure and checkpoint_subject(record) != retry["subject"]:
+            row["checkpoint_recovery"]["outcome"] = "progressed"
+    if "pending_evidence" in p and not integrity_failure:
+        classification = classification or "missing_evidence"
+        row["recovery_operation"] = "collect_evidence"
+    elif p.get("evidence_delivery") and not p.get("pending") and not integrity_failure:
+        row["recovery_operation"] = "deliver_evidence"
+    elif (status == "answered" or recovery == "automatic") and not integrity_failure and "recovery_operation" not in row:
+        row["recovery_operation"] = "reconcile_native_turn" if p.get("pending") else "continue_checkpoint"
+    row.update(role=p.get("role"), blocker_class=classification, recovery=recovery, next_action=action,
+               next_reassessment_at=record.get("dependency_poll_at") if recovery == "waiting-prerequisite" else
+               record.get("retry_at") if (status == "answered" or recovery == "automatic") and not integrity_failure and record.get("retry_at") else None)
     return row
 
 
@@ -6217,8 +7794,19 @@ def show(host, args):
                                 decision_ref=decision_ref if i == len(history)-1 else None) for i, r in enumerate(history)]
         output = dict(issue=args.issue, authorized=bool(grant), status=rows[-1]["status"] if rows else "queued",
                       queue_reason=diagnostic_text(reason), attempts=rows)
+        if rows and rows[-1]["blocker_class"] != "integrity" and history[-1].get("checkpoint_recovery", {}).get("outcome") == "exhausted":
+            try:
+                host.bounded_operation("verify completed checkpoint retry", lambda: host.verify_completed_retry(state, history[-1]))
+            except (AttemptError, ResourceWait, OSError, KeyError, TypeError, ValueError):
+                pass
+            else:
+                rows[-1].update(recovery="eligible", next_action=f"After resolving the interruption, run holy retry {args.issue}.")
         if wait := resource_wait_view(state, key):
             output["resources"] = wait
+            if rows and rows[-1]["blocker_class"] != "integrity" and not wait.get("recovery_at"):
+                rows[-1].update(blocker_class="resource_deferral" if wait["automatic"] else "configuration",
+                                recovery="deferred" if wait["automatic"] else "operator_required",
+                                next_action=wait["next_action"], next_reassessment_at=wait["next_at"])
         print(json_bytes(output).decode(), end="")
         return
     if args.action == "question":
@@ -6383,6 +7971,12 @@ def update_controls(host, args):
                 or (approved.get("workflow") == workflow.AUTONOMOUS
                     and LABEL not in {label["name"] for label in issue["labels"]})):
             raise AttemptError("Approval revision differs from the open issue")
+    elif action == "retry" and not (getattr(args, "resolved_turn", None) or getattr(args, "qualification_recovery", None)):
+        with host.ledger.transaction() as state:
+            history = state["attempts"].get(str(args.issue)) or []
+        if history and history[-1].get("checkpoint_recovery", {}).get("outcome") == "exhausted":
+            expected = history[-1]
+            host.bounded_operation("verify completed checkpoint retry", lambda: host.verify_completed_retry(state, expected))
     elif action == "manual-begin":
         with host.ledger.transaction() as state:
             history = state["attempts"].get(str(args.issue)) or []
@@ -6486,6 +8080,15 @@ def update_controls(host, args):
                     record.update(status=publication.CI if progress["stage"] == "premerge" else "answered",
                                   reason="Recheck resolved native restriction", retry_at=0)
                     return
+                if expected or record.get("checkpoint_recovery", {}).get("outcome") == "exhausted":
+                    if (record != expected or state["manual"] or state["hold"] or state["approvals"].get(str(args.issue)) != record["approved"]):
+                        raise AttemptError("Completed checkpoint changed during retry verification")
+                    record["completed_checkpoint_retries"] = record.get("completed_checkpoint_retries", 0) + 1
+                    record["checkpoint_recovery"]["outcome"] = "scheduled"
+                    record.update(status=publication.CI if record.get("resume_hosted") else "answered",
+                                  retry_at=0, blocker_class=record["checkpoint_recovery"]["cause"],
+                                  reason="Explicit continuation after checkpoint recovery exhausted")
+                    return
                 if "publication" in record:
                     if record["status"] == "blocked" and not record.get("resume_status"):
                         # Reinspect new evidence once. Leave the owner-merge refresh budget intact.
@@ -6526,7 +8129,7 @@ def update_controls(host, args):
                 if progress and (progress["pending"] or progress.get("finished")):
                     raise AttemptError("Cannot replay an uncertain or concluded WorkflowV2 turn. Inspect evidence.")
                 if (record["status"] not in RETRIABLE or (not progress and not record["thread"])
-                        or sum(h["approved"] == record["approved"] for h in history) > host.retry_limit(record)
+                        or explicit_retries_used(history, record) >= host.retry_limit(record)
                         or record["implementation_left"] <= 0
                         or record["qualification_left"] <= 0 or state["manual"]):
                     raise AttemptError("This attempt is not eligible for a bounded retry")

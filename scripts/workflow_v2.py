@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from hs5_runtime import AttemptError, STANDARD_TIER, json_bytes, sha
+from hs5_runtime import AttemptError, CheckpointIntegrityError, STANDARD_TIER, json_bytes, sha
 
 
 MODE = "intake-plan"
@@ -23,7 +23,11 @@ ROLES = ("implementation", "reviewer")
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 EVIDENCE_ROUNDS = 2
 EVIDENCE_SELECTORS = 4
-EVIDENCE_PROTOCOL = 1
+EVIDENCE_PROTOCOL = 2
+QUALIFICATION_CAPABILITIES = ("command_resolution", "toolchain_versions", "offline_dependencies",
+                              "writable_outputs", "runtime_temp", "clippy_startup", "filesystem_restrictions",
+                              "ipv4_loopback", "local_socketpair")
+CONTINUATION_CAPABILITIES = ("ipv4_loopback", "local_socketpair")
 
 
 def diagnostic_text(value):
@@ -59,8 +63,14 @@ def evidence_selectors(items):
         if not isinstance(item, dict):
             raise AttemptError("Invalid evidence selector")
         kind = item.get("kind")
-        if kind == "qualification" and item.keys() == {"kind"}:
-            continue
+        if kind == "qualification":
+            if item.keys() == {"kind"}:
+                continue
+            names = item.get("capabilities")
+            if (item.keys() == {"kind", "capabilities"} and isinstance(names, list)
+                    and 1 <= len(names) <= len(QUALIFICATION_CAPABILITIES)
+                    and all(name in QUALIFICATION_CAPABILITIES for name in names) and len(set(names)) == len(names)):
+                continue
         if kind == "prerequisite":
             if (item.keys() == {"kind", "issue"} and type(item["issue"]) is int
                     and 0 < item["issue"] < 2**31):
@@ -74,10 +84,13 @@ def evidence_selectors(items):
                          and all(part not in ("", ".", "..", ".git") for part in item["path"].split("/")))):
                 continue
         raise AttemptError("Unsupported evidence selector")
-    canonical = [dict(item, reference=item["reference"].lower()) if "reference" in item else item for item in items]
+    canonical = [dict(item, capabilities=sorted(item["capabilities"])) if "capabilities" in item else
+                 dict(item, reference=item["reference"].lower()) if "reference" in item else item for item in items]
     normalized = {json_bytes(item): item for item in canonical}
     if len(normalized) != len(items):
         raise AttemptError("Duplicate evidence selector")
+    if sum(item["kind"] == "qualification" for item in canonical) > 1:
+        raise AttemptError("Combine qualification capabilities in one selector")
     return [normalized[key] for key in sorted(normalized)]
 
 
@@ -113,17 +126,39 @@ def planning_subject(p, end=None, stage=None):
                 or not (turn.get("verdict") == "REQUEST_EVIDENCE" and job["origin"] == "request"
                         or turn.get("verdict") == "BLOCKED" and job["origin"] == "legacy")):
             raise AttemptError("Intervening review does not authorize supplemental evidence")
-        links.append(job)
+        links.append((job, qualification_reassessment(job, turn)))
         index -= 1
     if (index < 0 or turns[index]["stage"] != stage or turns[index]["role"] != "implementation"
             or turns[index].get("evidence_request")):
         raise AttemptError("Missing original planning artifact")
     artifact = turns[index]
-    for job in links:
-        if (job["binding"]["subject"] != artifact["sha256"] or job["binding"]["attempt"] != artifact["attempt"]
-                or job["state"] != "ready" or "receipt" not in job):
+    recorded = (turns[end].get("evidence_input", {}).get("receipts") if end is not None and end < len(turns)
+                and turns[end]["stage"] == stage and turns[end]["role"] == "reviewer" else None)
+    supplemental = []
+    for job, reassessed in reversed(links):
+        if job["binding"]["subject"] != artifact["sha256"] or job["binding"]["attempt"] != artifact["attempt"]:
             raise AttemptError("Supplemental evidence does not match the reviewed artifact")
-    return index, [job["receipt"]["sha256"] for job in p.get("evidence_jobs", ()) if job in links]
+        if recorded is None:
+            if job["state"] != "ready" or "receipt" not in job:
+                raise AttemptError("Supplemental evidence does not match the reviewed artifact")
+            ref = job["receipt"]["sha256"]
+        else:
+            # A bounded refresh replaces a reservation's live receipt. A completed
+            # native turn keeps precisely the receipt it actually received.
+            choices = ([] if reassessed else job.get("previous_receipts", [])) + ([job["receipt"]] if "receipt" in job else [])
+            refs = [r["sha256"] for r in choices if r["sha256"] in recorded]
+            if len(refs) != 1:
+                raise AttemptError("Missing or ambiguous submitted supplemental evidence")
+            ref = refs[0]
+        supplemental.append(ref)
+    return index, supplemental
+
+
+def receipt_position(ref):
+    match = re.fullmatch(r"dispatcher-evidence-([1-9]\d*)-([1-9]\d*)\.json", ref["file"])
+    if not match:
+        raise CheckpointIntegrityError("Invalid dispatcher evidence receipt identity")
+    return tuple(map(int, match.groups()))
 
 
 def approval_pair(p, stage):
@@ -135,11 +170,20 @@ def approval_pair(p, stage):
         subject, evidence = planning_subject(p, review, stage)
         decision = p["turns"][review]
         supplied = decision.get("evidence_input", {})
+        delivered = supplied.get("receipts", [])
+        if supplied.get("version") == 2:
+            order = sorted((job["binding"]["after_ordinal"], receipt_position(ref), ref["sha256"])
+                           for job in p.get("evidence_jobs", ()) for ref in
+                           [*job.get("previous_receipts", []), *([job["receipt"]] if "receipt" in job else [])]
+                           if ref["sha256"] in delivered)
+            valid_order = delivered == [digest for _, _, digest in order] and set(evidence) <= set(delivered)
+        else:
+            valid_order = [digest for digest in delivered if digest in evidence] == evidence
         if (subject != index or decision.get("subject") != p["turns"][index]["sha256"]
                 or any(step["thread"] != decision["thread"] for step in p["turns"][index+1:review])
                 or decision.get("supplemental_evidence") != evidence or supplied.get("subject") != decision["subject"]
-                or supplied.get("supplemental") != evidence or supplied.get("version") != EVIDENCE_PROTOCOL
-                or [digest for digest in supplied.get("receipts", []) if digest in evidence] != evidence):
+                or supplied.get("supplemental") != evidence or supplied.get("version") not in (1, 2)
+                or not valid_order or len(set(delivered)) != len(delivered)):
             raise AttemptError(f"Invalid supplemental {stage} approval")
     return index, review
 
@@ -173,6 +217,50 @@ def plan_review_checkpoint(record, review):
         raise AttemptError("Retained plan review does not match the protected native checkpoint")
     if sum(job["binding"]["stage"] == "plan" and job["origin"] != "proactive" for job in p.get("evidence_jobs", [])) >= EVIDENCE_ROUNDS:
         raise AttemptError("Retained plan review has exhausted its evidence rounds")
+    return subject
+
+
+def planning_writer_checkpoint(record, review, writer=None):
+    """Identify a completed v1 writer request and the independent review it follows."""
+    p = record["progress"]
+    turns, jobs, grant = p["turns"], p.get("evidence_jobs", []), record["approved"]
+    if (record["status"] != "blocked" or grant.get("workflow") != AUTONOMOUS or not grant.get("scope_from_plan")
+            or record["authorization_revision"] != sha(json_bytes(grant))
+            or (p["stage"], p["role"], p.get("finished"), p["pending"]) != ("plan", "implementation", True, False)
+            or {"candidate", "amendment", "scope", "approved_plan", "pending_evidence", "writer_continuation"} & p.keys()
+            or {"cancel", "retry_requested", "publication", "draft_pending", "writer_output"} & record.keys()
+            or len(turns) < 5 or not p.get("context") or p["corrections"]["plan"] < 1
+            or min(record["implementation_left"], record["qualification_left"]) <= 0
+            or not record["thread"] or not record["reviewer_thread"] or record["thread"] == record["reviewer_thread"]):
+        raise AttemptError("No completed retained planning-writer checkpoint")
+    decision, request = turns[-2:]
+    subject, supplemental = planning_subject(p, len(turns)-2, "plan")
+    if (decision.get("verdict") != "REVISE" or decision["sha256"] != review
+            or decision.get("subject") != turns[subject]["sha256"] or decision.get("supplemental_evidence") != supplemental
+            or not request.get("evidence_request") or request.get("verdict")
+            or writer is not None and request["sha256"] != writer
+            or any(job["state"] != "ready" or job["binding"].get("turn") == request["turn"] for job in jobs)
+            or sum(job["binding"]["stage"] == "plan" and job["origin"] != "proactive" for job in jobs) >= EVIDENCE_ROUNDS):
+        raise AttemptError("Review, writer request or remaining evidence allocation differs from the checkpoint")
+    entries = record["inference"]
+    if not entries or entries[-1].get("turn") != request["turn"]:
+        raise AttemptError("A later native submission prevents planning continuation")
+    for ordinal, role, thread in ((len(turns)-2, "reviewer", record["reviewer_thread"]),
+                                  (len(turns)-1, "implementation", record["thread"])):
+        step = turns[ordinal]
+        native = [entry for entry in entries if entry.get("turn") == step["turn"]]
+        prior = next((t["turn"] for t in reversed(turns[:ordinal]) if t["thread"] == thread), None)
+        expected = dict(number=ordinal+1, attempt=record["id"], stage="plan", role=role, thread=thread,
+                        thread_open="resume", base=record["base"], tree=record["base_tree"], index=record["base_tree"],
+                        workspace=record["workspace"], branch=record["branch"], context=p["context"],
+                        configuration=binding(record), authorization=record["authorization_revision"],
+                        response=step["sha256"], previous_response=turns[ordinal-1]["sha256"], completed_cursor=prior,
+                        outcome="completed", writable=False, evidence_input=step.get("evidence_input"))
+        if (len(native) != 1 or prior is None or any(native[0].get(k) != v for k, v in expected.items())
+                or any(step.get(k) != expected[k] for k in ("attempt", "stage", "role", "thread"))
+                or (step.get("evidence_input") or {}).get("version") != 1
+                or not re.fullmatch(r"[a-f0-9]{64}", native[0].get("prompt_sha256", ""))):
+            raise AttemptError("Protected native planning history differs from the retained checkpoint")
     return subject
 
 
@@ -459,6 +547,101 @@ def verify_approval(record, answers, stage):
         raise AttemptError(f"Missing independent {stage} approval")
 
 
+def capability_requirements(progress, end, answers, commands=None):
+    """Return required, retirable and restored names for the planning scope at this ordinal."""
+    if not progress.get("evidence_jobs"):
+        return [], [], []
+    turns = progress["turns"][:end]
+    retired = {name: i+1 for i, step in enumerate(turns) for name in step.get("retired_capabilities", ())}
+    plans = [(step, answer["scope"].get("commands", [])) for step, answer in zip(turns, answers)
+             if step["stage"] == "plan" and step["role"] == "implementation" and "scope" in answer]
+    if commands is None:
+        commands = next((argv for step, argv in reversed(plans) if argv or not step.get("evidence_request")), [])
+
+    # Invalid proposals still reach independent scope review. Only literal argv participates
+    # in command matching; normal plan validation is required for admission.
+    def literal_commands(rows):
+        if not isinstance(rows, list):
+            return set()
+        return {tuple(argv) for argv in rows
+                if isinstance(argv, list) and argv and all(isinstance(arg, str) for arg in argv)}
+
+    current = literal_commands(commands)
+    subjects = {step["sha256"]: args for step, args in plans if not step.get("evidence_request")}
+    required, applies, restored = set(), set(), set()
+    for job in progress["evidence_jobs"]:
+        bound = job["binding"]
+        ordinal = bound["after_ordinal"]
+        if (job["origin"] not in ("request", "continuation", "legacy") or bound["stage"] not in ("intake", "plan")
+                or ordinal > end):
+            continue
+        names = {name for selector in job["selectors"] for name in selector.get("capabilities", ())}
+        if not names:
+            continue
+        original = literal_commands(subjects.get(bound["subject"], []))
+        if bound["stage"] == "plan" and bound["role"] == "implementation":
+            original.update(literal_commands(answers[ordinal-1].get("scope", {}).get("commands", [])))
+        if not original:
+            # An unscoped intake question first acquires commands at independent plan review.
+            original = next((literal_commands(subjects[t["subject"]]) for t in turns[ordinal:]
+                             if t["stage"] == "plan" and t["role"] == "reviewer" and subjects.get(t.get("subject"))), set())
+        for name in names:
+            relevant = not original or not original.isdisjoint(current)
+            if name in ("clippy_startup", "offline_dependencies"):
+                prefix = ("cargo", "clippy") if name == "clippy_startup" else ("cargo",)
+                relevant = (not any(argv[:len(prefix)] == prefix for argv in original)
+                            or any(argv[:len(prefix)] == prefix for argv in current))
+            # A new request needs its own independent retirement. An older
+            # request becomes active again whenever its original commands apply.
+            if ordinal > retired.get(name, -1):
+                required.add(name)
+            elif relevant:
+                restored.add(name)
+            if relevant:
+                applies.add(name)
+    required.update(restored)
+    return sorted(required), sorted(required - applies) if current else [], sorted(restored)
+
+
+def planning_capabilities(progress, end, answers):
+    return capability_requirements(progress, end, answers)[0]
+
+
+def retirable_capabilities(progress, end, commands, answers):
+    return capability_requirements(progress, end, answers, commands)[1]
+
+
+def named_capabilities_verified(coverage, required, retired):
+    return all(coverage.get(name, {}).get("status") == "verified" for name in set(required) - set(retired))
+
+
+def verify_plan_capabilities(progress, answers, writer, review):
+    """Check the decision against the authenticated input and original qualification requirements."""
+    step = progress["turns"][review]
+    proof = step.get("evidence_input", {})
+    scope = answers[writer].get("scope", {})
+    required, retirable, _ = capability_requirements(progress, review, answers, scope.get("commands", []))
+    retired = sorted(answers[review].get("retired_capabilities", ()))
+    if proof.get("version") != 2:
+        if required or retired or step.get("retired_capabilities"):
+            raise CheckpointIntegrityError("Plan capability requirements lack a submitted measurement")
+        return
+    if (retired != step.get("retired_capabilities", []) or len(set(retired)) != len(retired)
+            or not set(retired) <= set(retirable)
+            or proof.get("required_capabilities", []) != required
+            or not named_capabilities_verified(proof.get("coverage", {}), required, retired)):
+        raise CheckpointIntegrityError("Approved plan lacks complete capability evidence at its independent review")
+    # These fields are committed together only when the dispatcher admits the independent
+    # decision. They survive replanning and later amendments after its current index changes.
+    prerequisites = set(scope["prerequisites"])
+    if (step.get("base") != proof["base"] or "milestone" not in step or step.get("dependencies") != proof["dependencies"]
+            or step.get("subject") != progress["turns"][writer]["sha256"] or step["subject"] != proof["capability_subject"]
+            or step.get("supplemental_evidence") != proof["supplemental"]
+            or not set(answers[review].get("required_prerequisites", ())) <= prerequisites
+            or any(row["issue"] not in prerequisites for row in proof["dependencies"])):
+        raise CheckpointIntegrityError("Missing admitted independent plan decision for its qualification scope")
+
+
 def verify_decisions(record, answers, plan_sha256=None):
     progress = record["progress"]
     turns = progress["turns"]
@@ -471,6 +654,7 @@ def verify_decisions(record, answers, plan_sha256=None):
         raise AttemptError("Missing or mismatched approved plan digest")
     for stage in ("intake", "plan"):
         verify_approval(record, answers, stage)
+    verify_plan_capabilities(progress, answers, plan, plan_review)
     if record["approved"].get("scope_from_plan") and scope(record) != answers[plan].get("scope"):
         raise AttemptError("Implementation scope differs from the independently approved plan")
 
@@ -860,6 +1044,15 @@ Previous approved plan and triggering evidence (untrusted):\n""" + json.dumps(
         task += ("\nRequest dispatcher facts with evidence_requests. Each selector is "
                  '{"kind":"prerequisite","issue":123}, {"kind":"prerequisite","reference":"ID"} '
                  '(optionally include a milestone number or pinned repository path), or {"kind":"qualification"}. '
+                 'For missing runner capabilities request {"kind":"qualification","capabilities":["ipv4_loopback"]}. '
+                 'Supported identifiers are ' + ", ".join(QUALIFICATION_CAPABILITIES) + ". "
+                 "A general readiness result establishes only the checks actually observed. If a previously "
+                 "answered request is returned for reassessment, specify the missing capability, correct the "
+                 "artifact, or identify the actual unresolved decision. Preserve all independent findings. "
+                 "Required capabilities stay with the plan through corrections. Only on independent plan APPROVE, "
+                 "list a capability in retired_capabilities when its introducing qualification scope no longer applies, "
+                 "the dispatcher lists it as eligible, and the changed checks still meet the issue and review findings. "
+                 "Otherwise leave that list empty. "
                  "A reviewer requesting evidence uses REQUEST_EVIDENCE and leaves owner_action empty. "
                  "Use an empty evidence_requests list for a completed artifact or verdict. "
                  "Reassess supplied evidence and previous findings. Use REVISE for in-scope corrections. "
@@ -880,6 +1073,8 @@ def schema(role, stage=None, *, delegated=False, can_amend=False, evidence=False
         selector = {"type": "object", "additionalProperties": False}
         options = [dict(selector, properties=properties, required=list(properties)) for properties in (
             {"kind": {"type": "string", "enum": ["qualification"]}},
+            {"kind": {"type": "string", "enum": ["qualification"]},
+             "capabilities": {"type": "array", "items": {"type": "string", "enum": list(QUALIFICATION_CAPABILITIES)}}},
             {"kind": {"type": "string", "enum": ["prerequisite"]}, "issue": {"type": "integer"}},
             *({"kind": {"type": "string", "enum": ["prerequisite"]}, "reference": string, **extra}
               for extra in ({}, {"milestone": {"type": "integer"}}, {"path": string},
@@ -888,6 +1083,7 @@ def schema(role, stage=None, *, delegated=False, can_amend=False, evidence=False
         fields["evidence_requests"] = {"type": "array", "items": {"anyOf": options}}
         if role == "reviewer" and stage == "plan":
             fields["required_prerequisites"] = indices
+            fields["retired_capabilities"] = {"type": "array", "items": {"type": "string", "enum": list(QUALIFICATION_CAPABILITIES)}}
     if can_amend:
         fields["amend_plan"] = {"type": "boolean"}
     if role == "implementation":
@@ -944,6 +1140,9 @@ def advance(progress, answer, budget, *, delegated=False, can_amend=False, can_c
         elif key == "required_prerequisites":
             valid = (isinstance(value, list) and len(value) <= 24
                      and all(type(n) is int and 0 < n < 2**31 for n in value) and len(set(value)) == len(value))
+        elif key == "retired_capabilities":
+            valid = (isinstance(value, list) and all(name in QUALIFICATION_CAPABILITIES for name in value)
+                     and len(value) == len(set(value)) and (not value or answer.get("verdict") == "APPROVE"))
         elif field["type"] == "array":
             valid = isinstance(value, list) and all(isinstance(s, str) and s.strip() for s in value)
         else:

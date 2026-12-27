@@ -168,33 +168,29 @@ def prepare_plan_review_continuation(args):
     attempt, review = args.continue_plan_review
     if not re.fullmatch(r"[1-9]\d*-[1-9]\d*-[a-f0-9]{8}", attempt) or not re.fullmatch(r"[a-f0-9]{64}", review):
         raise AttemptError("Supply the exact retained attempt and review digest")
-    key = attempt.split("-")[0]
-    state, active, local = operator("status"), operator("configuration"), local_config()
-    history = state["attempts"].get(key, [])
-    checkpoint = history[-1] if history else {}
-    if (checkpoint.get("id") != attempt or checkpoint["approved"] != state["approvals"].get(key)
-            or workflow.binding(checkpoint) != active["revision"]
-            or active.get("activated", {}).get(active["source"]) != active["revision"]
-            or active["files"]["target.json"] != local["files"]["target.json"]):
-        raise AttemptError("Plan review continuation requires the exact active grant and registered target")
-    workflow.plan_review_checkpoint(checkpoint, review)
-    last = checkpoint["progress"]["turns"][-1]
-    raw = ssh("sudo -n /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py "
-              + shlex.join(["evidence", key, str(checkpoint["number"]), last["file"]]), raw=True)
-    answer = json.loads(raw)
-    revision = operator("revision", int(key))
-    if (workflow.sha(raw) != review or answer.get("verdict") != "BLOCKED" or answer.get("A") or not answer.get("B")
-            or answer.get("owner_action") or not revision["eligible"]
-            or revision["revision"] != checkpoint["approved"]["revision"]):
-        raise AttemptError("Retained review evidence or issue authorization changed")
-    source = workflow.sha(workflow.json_bytes(dict(files=active["files"], programs=local["programs"])))
-    if source == active["source"]:
-        raise AttemptError("Installed runtime already matches the reviewed source")
-    plan_review = dict(attempt=attempt, review=review, record_sha256=workflow.sha(workflow.json_bytes(checkpoint)))
-    request = dict(source=source, rollback=False, previous_programs=active["programs"], plan_review=plan_review)
-    install = dict(previous_source=active["source"], previous_revision=active["revision"],
-                   previous_programs=active["programs"], proposed_programs=local["programs"], **plan_review)
-    return request, install, state["paused"]
+    local = local_config()
+    helper = (ROOT / "scripts" / "retained-runtime.py").read_text()
+    selector = dict(attempt=attempt, review=review, proposed_programs=local["programs"], target=local["target"])
+    # The controller supplies this verifier. It also works while the installed programs cannot import each other.
+    try:
+        result = json.loads(ssh("sudo -n /usr/bin/python3 -IB -c " + shlex.quote(helper) + " inspect", selector))
+    except subprocess.CalledProcessError:
+        raise AttemptError("Retained installation inspection failed on the configured host") from None
+    install = result["install"]
+    if any(install[k] != value for k, value in selector.items()):
+        raise AttemptError("Retained installation differs from the requested checkpoint or target")
+    request = dict(source=install["source"], rollback=False, previous_programs=install["previous_programs"])
+    if "request" in install:
+        if not result["committed"]:
+            workflow.planning_writer_checkpoint(result["record"], review, install["request"])
+        fields = ("attempt", "review", "request", "record_sha256", "generation", "previous_source", "previous_revision")
+        request["writer_continuation"] = {key: install[key] for key in fields}
+    else:
+        if not result["committed"]:
+            workflow.plan_review_checkpoint(result["record"], review)
+        request["plan_review"] = {key: install[key] for key in ("attempt", "review", "record_sha256")}
+    install.pop("target")  # Ansible verifies the commissioned target independently.
+    return request, install, result["paused"], result["committed"]
 
 
 def configuration(args):
@@ -203,20 +199,26 @@ def configuration(args):
         if any(value for key, value in vars(args).items()
                if key not in ("action", "operation", "revision", "continue_plan_review")):
             raise AttemptError("Plan review continuation must be the only configuration operation")
-        request, install, paused = prepare_plan_review_continuation(args)
+        request, install, paused, committed = prepare_plan_review_continuation(args)
         source = request["source"]
         stage = f'ARGS=--tags workflow -e holy_hs5_source={source} -e holy_hs5_retain_policy={install["previous_source"]}'
         options = "ARGS=--tags review-runtime -e " + shlex.quote(json.dumps({"holy_hs5_review_continuation": install}))
-        display(dict(activation=request, install=options, stage=stage))
+        details = dict(activation=request, install=options, stage=stage)
+        if "writer_continuation" in request:
+            details["recovery"] = dict(role="implementation", stage="plan",
+                                       dispatcher_capabilities=list(workflow.CONTINUATION_CAPABILITIES))
+        display(details)
         if action == "validate":
             return
+        if committed and "plan_review" in request:
+            raise AttemptError("Retained plan review installation is already bound")
         if args.revision != source or not paused:
             raise AttemptError("Pause and stop both workers and supply the reviewed retained source digest")
         confirmation = "bind " + install["attempt"]
         if input(f"Type {confirmation} to bind the retained review to the installed runtime > ") != confirmation:
             raise AttemptError("Plan review continuation cancelled")
         env = dict(os.environ, INVENTORY=os.environ.get("INVENTORY", str(ADMIN / "inventory.yml")))
-        for arg in (options, stage):
+        for arg in (() if committed else (options, stage)):
             subprocess.run(["make", "hs5", arg], cwd=ROOT, check=True, env=env)
         return display(dict(source=source, active_revision=operator("activate", data=request)))
     if getattr(args, "after_failed_recovery", None) and not args.continue_qualification:
@@ -653,7 +655,7 @@ def main():
         sub = config.add_parser(name)
         if name in ("validate", "apply"):
             sub.add_argument("--continue-plan-review", nargs=2, metavar=("ATTEMPT", "REVIEW_SHA256"),
-                             help="Validate or bind a program-only continuation for an exact retained plan review")
+                             help="Validate or bind a program-only continuation for an exact retained planning checkpoint")
             sub.add_argument("--continue-qualification", nargs=3, metavar=("ATTEMPT", "REVIEW_SHA256", "FAILED_INDEX"),
                              help="Review or authorize one full unchanged-tree rerun after an infrastructure repair")
             sub.add_argument("--after-failed-recovery", nargs=2, metavar=("FAILED_MANIFEST_SHA256", "INFRA_REVIEW_SHA256"),
