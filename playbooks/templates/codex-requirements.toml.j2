@@ -1,35 +1,16 @@
 default_permissions = "holy-development"
-{% set checks = holy_hs5_checks | default(false) %}
-allowed_permission_profiles = { holy-development = true{% if holy_hs5_policy | default(false) %}, holy-qualification = true{% if checks %}, holy-checks = true{% endif %}{% endif %} }
+allowed_permission_profiles = { holy-development = true }
 allowed_approval_policies = ["on-request"]
 allowed_approvals_reviewers = ["user"]
 allowed_login_methods = ["chatgpt"]
 cli_auth_credentials_store = "file"
 allow_login_shell = false
 
-{% for profile in ['holy-development'] + (['holy-qualification'] if holy_hs5_policy | default(false) else []) %}
-[permissions.{{ profile }}.network]
+[permissions.holy-development.network]
 enabled = false
 
-[permissions.{{ profile }}.filesystem]
+[permissions.holy-development.filesystem]
 ":minimal" = "read"
-{% if holy_hs5_policy | default(false) %}
-"/usr/local/lib/holy-hs5/codex" = "read"
-{% if not holy_hs5_legacy | default(false) %}
-"/etc/codex/skills" = "read"
-{% endif %}
-{% endif %}
-{% if profile == 'holy-qualification' %}
-"{{ holy_engineer_home }}" = "deny"
-"/usr/local/lib/holy-hs5/rust-1.92.0" = "read"
-"{{ holy_mountpoint }}/.holy-hs5-qualification/vendor" = "read"
-"{{ holy_mountpoint }}/.holy-hs5-qualification/{{ '' if holy_hs5_legacy | default(false) else 'work/' }}output" = "write"
-"/tmp/tmux-{{ holy_dev_home.stat.uid }}" = "deny"
-{% else %}
-{% if holy_hs5_policy | default(false) %}
-"~/hs5-source" = "read"
-"{{ holy_mountpoint }}/.holy-hs5-qualification" = "deny"
-{% endif %}
 "~/borrowser" = "read"
 "~/.agents/skills" = "read"
 "{{ holy_engineer_home }}/.local/bin" = "read"
@@ -48,46 +29,16 @@ enabled = false
 "~/.git-credentials" = "deny"
 "~/.config/git/credentials" = "deny"
 "~/.ssh" = "deny"
-{% endif %}
 
-[permissions.{{ profile }}.filesystem.":workspace_roots"]
-"." = "{{ 'write' if profile == 'holy-development' else 'read' }}"
+[permissions.holy-development.filesystem.":workspace_roots"]
+"." = "write"
 ".git" = "read"
 ".agents" = "read"
 ".codex" = "read"
 ".aws" = "read"
-{% endfor %}
-{% if checks or holy_codex_standard_only | default(true) %}
-
-{% if checks %}
-# Require the isolated proxy even if a caller omits its feature flag.
-{% endif %}
-[features]
-{% if checks %}
-network_proxy = true
-{% endif %}
 {% if holy_codex_standard_only | default(true) %}
+
+[features]
 fast_mode = false
 ultrafast_mode = false
-{% endif %}
-{% endif %}
-{% if checks %}
-
-# Only the dispatcher's offline checks need sandbox-local listeners.
-[permissions.holy-checks]
-extends = "holy-qualification"
-
-[permissions.holy-checks.network]
-enabled = true
-allow_local_binding = true
-allow_upstream_proxy = false
-enable_socks5 = false
-enable_socks5_udp = false
-domains = {}
-{% if holy_hs5_short_tmp | default(false) %}
-
-[permissions.holy-checks.filesystem]
-"/hq/runtime" = "write"
-"/hq/runtime/.git" = "write"
-{% endif %}
 {% endif %}

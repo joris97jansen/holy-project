@@ -4,23 +4,18 @@ Start with the problem, the supported environment and a small reproduction. Read
 
 ## Local checks
 
-Use Python 3.13, Git, Make and the [controller environment](docs/installation.md#1-prepare-the-controller). The playbooks support Ansible Core 2.20.x. The reference controller uses 2.20.12.
+Use Python 3.13, Git, Make and the [controller environment](docs/installation.md#1-prepare-the-controller). The playbooks support Ansible Core 2.20.x. Install the public dependencies before running the offline checks.
 
 ```sh
 . .venv/bin/activate
-python -m pip install 'ansible-core==2.20.12' ansible-lint yamllint
-make check
-make lint
-python -B scripts/test-hs5.py -v
+make deps
+python -m pip install ansible-lint yamllint
+make check lint
 ```
 
-The dispatcher suite uses disposable Git fixtures, synthetic approvals and simulated external responses. It needs no GitHub credentials or Codex account. For backup changes also run `python3 -B scripts/test-backup-capture.py -v` on Linux with Git, rsync 3 and Restic. It performs a local restore using test data. Report native-only checks separately.
+On Linux with Git, rsync 3 and Restic installed, run `make test`. To run individual checks use `python -IB scripts/test-backup-capture.py -v` for the local Restic restore and `python -IB scripts/test-legacy-recovery.py -v` for read-only inspection using a disposable legacy controller fixture. The second test also runs on macOS and requires the pinned commit in local Git history. Use `git fetch --unshallow` when working from a shallow clone. The archived [HS10 and HS12 regression cases](docs/workflow.md#regression-cases-carried-forward) remain available for the legacy release.
 
-For retained-runtime changes run `python -B scripts/test-retained-workflow-staging.py -v`, `python -B scripts/test-hs12-installation.py -v` and `python -B scripts/test-hs12-upgrade.py -v`. The latter two use the archived HS9 commit from local Git history, disposable program sets and synthetic protected state. Test an actual supported Linux service installation separately before a production upgrade.
-
-Run `python3 -B scripts/test-hs10-linux.py -v` for deterministic policy and multiprocess admission checks. To include native cgroup v2 validation, pass `--native-root PATH` for an existing isolated, delegated Linux cgroup subtree with the memory controller enabled for its children. The native test creates private nested cgroups and induces memory exhaustion only in a disposable child. Use the supported Ubuntu systemd environment when qualifying service integration and report container kernel results separately. The tests need no network, production service, or external credentials.
-
-Use `./holy config validate` with a private copy of [the target example](inventory/target.example.json) beside your inventory. This is offline validation. Never run provisioning, deployment or workload commands as a substitute for tests.
+`make check` parses only the public inventory and performs Ansible syntax checks. Never run provisioning or deployment as a substitute for tests.
 
 ## Before opening a PR
 

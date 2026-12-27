@@ -1,6 +1,6 @@
 # New installation
 
-Already have a running server? Use [controller replacement](recovery.md#replace-a-controller). The procedure here creates infrastructure, formats a new volume and initializes a new ledger.
+These instructions cover a new infrastructure host with an encrypted engineering volume. For an existing host, see [controller replacement](recovery.md#replace-a-controller). Maintain an existing dispatcher deployment from its [pinned release](legacy-recovery.md).
 
 ## 1. Prepare the controller
 
@@ -15,10 +15,9 @@ umask 077
 export INVENTORY="$HOME/.config/holy-server/inventory.yml"
 mkdir -p "$HOME/.config/holy-server"
 cp -n inventory/example.yml "$INVENTORY"
-cp -n inventory/target.example.json "$HOME/.config/holy-server/target.json"
 ```
 
-Complete the [target configuration](configuration.md) before deploying. Run `./holy config validate`. Record the reviewed source digest privately. Choose a dedicated Hetzner project with independent console access and account recovery. Generate two passphrase-protected keys with `ssh-keygen -t ed25519`, one each for `~/.ssh/holy-admin` and `~/.ssh/holy-engineer`. Back them up securely. Register only the admin public key with Hetzner. Put both public keys and the registered key ID in the private inventory.
+Complete the private [host configuration](configuration.md) before deploying. Choose a dedicated Hetzner project with independent console access and account recovery. Generate two passphrase-protected keys with `ssh-keygen -t ed25519`, one each for `~/.ssh/holy-admin` and `~/.ssh/holy-engineer`. Back them up securely. Register only the admin public key with Hetzner. Put both public keys and the registered key ID in the private inventory.
 
 ## 2. Establish the host
 
@@ -110,38 +109,6 @@ Enter secrets only at the cryptsetup prompts. Test the separate recovery passphr
 
 From the controller run `make storage` then `make development`. The playbooks verify the mount, provision the engineering home and install the development tools. Confirm `holy-engineer` has no sudo grant. Log in using `ssh -F ~/.config/holy-server/ssh_config holy-engineering`. In a private terminal run `codex login --device-auth` then `codex login status` using the subscription account. Confirm included allowance, zero spendable credits and disabled automatic reload.
 
-## 4. Commission backups and offline inputs
+## 4. Verify the host and configure backups
 
-Complete [backup setup](recovery.md#configure-server-backups) and verify a successful capture. On the controller run `make hs5` with the private inventory exported. Both services must be stopped. This installs the coordinator and policies. It does not initialize the ledger or submit work.
-
-Prepare Rust inputs as an unprivileged operator on a trusted build machine. Use a clean checkout of the reviewed target base, an empty Cargo home and verified Rust 1.92.0 for Linux x86-64 with rustfmt and Clippy. From the project root run `cargo vendor --locked --versioned-dirs "$staging/vendor"` with `staging` set to an empty staging directory. Review the lockfile, vendored sources and tool provenance. The isolated runner supports a crates.io vendor seed. Install these inputs on the host while stopped.
-
-| Destination | Required contents |
-| --- | --- |
-| `/usr/local/lib/holy-hs5/rust-1.92.0` | Complete toolchain with executable tools in `bin/` |
-| `/srv/engineering/.holy-hs5-qualification/vendor` | Versioned vendor tree for the approved lockfile |
-| `/srv/engineering/.holy-hs5-qualification/vendor-lock.sha256` | Only the SHA-256 of `Cargo.lock`, root-owned mode 0600 |
-
-Keep tools and vendor data root-owned, readable and unwritable by the engineering account. A changed lockfile needs a new reviewed seed. See [security](../SECURITY.md) for installing the separate coordinator credential.
-
-## 5. Start with an empty ledger
-
-Initialize once from the admin SSH connection. First confirm that this is a new installation with no previous ledger or checkpoint.
-
-```sh
-sudo systemd-run --pipe --wait --collect --quiet \
-  --slice="user-$(id -u holy-engineer).slice" \
-  /usr/bin/python3 -I /usr/local/lib/holy-hs5/holy-hs5.py initialize
-```
-
-From the controller set `SOURCE` to the reviewed SHA-256 from validation. Activate the definitions and check the reported results.
-
-```sh
-./holy config apply --revision "$SOURCE"
-./holy config show
-./holy config diff
-./holy health
-./holy status
-```
-
-Resolve any discrepancy before authorizing a real issue. Follow [operations](operations.md) for sequential startup, approvals and monitoring.
+Complete [backup setup](recovery.md#configure-server-backups) and verify a successful capture. Use the [operations checks](operations.md#resource-and-storage-checks) to confirm storage, capacity and backup freshness.

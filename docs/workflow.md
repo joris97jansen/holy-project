@@ -1,67 +1,49 @@
 # Engineering workflow
 
-Holy ships the [Borrowser WorkflowV2 reference](../workflow/WORKFLOW_V2.md). One owner grant covers routine, bounded engineering work. The server checks authorization throughout. A label alone grants no execution authority.
+The Borrowser engineering assets remain under [`workflow/`](../workflow/). Start with [ENGINEERING.md](../workflow/ENGINEERING.md) for ownership boundaries and [WORKFLOW_V2.md](../workflow/WORKFLOW_V2.md) for the phase and evidence requirements. The [role and model configuration](../workflow/config.toml), [specialist definitions](../workflow/agents/) and [skills and references](../workflow/skills/) preserve the original prompts and policies. Dispatcher-specific wording in those assets refers to the previous runtime.
 
-| Phase | Evidence required to progress |
+The principles carry forward into later packaging and integration work. An independent reviewer approves scope before implementation, checks the exact candidate and qualification evidence, and requires fresh evidence for changes to source or integration. The repository owner decides whether to merge. Deterministic tests and exact command outcomes support review. Mandatory coverage and unresolved uncertainty block approval.
+
+## Regression cases carried forward
+
+The [pinned release](legacy-recovery.md#retrieve-and-check-the-release) contains the original fixtures and assertions. Run them with Python 3.13 and Git. The HS10 suite and both selected `test-hs5.py` cases run directly from the extracted archive. For native HS10 cgroup checks, pass `--native-root PATH` on Linux with an isolated, delegated cgroup v2 subtree. See the [pinned contributor guide](https://github.com/joris97jansen/holy-project/blob/949bea786f459adcabdd07449a67e59b1073c1d4/CONTRIBUTING.md#local-checks).
+
+Both `test-hs12-installation.py` and `test-hs12-upgrade.py` archive HS9 objects through `seed_hs9()`. The upgrade suite also archives HS10. The installation suite needs PyYAML and `ansible-playbook` beside the Python interpreter. Install those public dependencies in the active virtual environment with `python -m pip install 'ansible-core==2.20.12' PyYAML`. The optional `python -B scripts/test-retained-workflow-staging.py -v` uses the same dependencies and runs directly from the extracted archive.
+
+| Case | Expected invariant and pinned test |
 | --- | --- |
-| Intake | Original requirements, dependencies, contracts, relevant source and independent intake approval |
-| Plan | Independently approved editable paths, prerequisites, qualification commands and any baseline selections |
-| Implementation | Exact candidate, command logs, manual acceptance evidence and independent implementation approval |
-| Architecture | Read-only architecture inspection, complete review packet and independent approval of that tree |
-| Publication | Authorized branch and commit, verified tree, draft PR with closing reference |
-| Hosted review | Required checks on the actual integration and an independent premerge verdict |
-| Closeout | Owner merge, verified integration and linked issue closure |
+| HS10, resource pressure and simultaneous claimants | Insufficient headroom defers only the affected work. Competing claims respect shared limits and leave a subsequent opportunity after release. Run `python -B scripts/test-hs10-linux.py -v`. Native cgroup tests need an isolated delegated Linux subtree. |
+| HS12, completed response before authority read failure | Resume the same authorized checkpoint and original conversation without duplicating a turn, granting new scope or resetting budgets. Run `python -B scripts/test-hs5.py -v HS5Tests.test_temporary_github_read_resumes_after_completed_intake_turn`. |
+| HS12, evidence across plan changes | An independent review binds the exact plan and required capabilities. Requirements survive corrections and return when an amendment restores the command that required them. Run `python -B scripts/test-hs5.py -v HS5Tests.test_capability_obligation_survives_two_independent_corrections` and `python -B scripts/test-hs12-upgrade.py -v`. |
+| HS12, interrupted replacement or mixed programs | Verify original evidence with its own protocol and require a coherent runtime before replacement. Unknown bytes fail closed and partial replacement preserves authority. Run `python -B scripts/test-hs12-installation.py -v` and `python -B scripts/test-hs12-upgrade.py -v`. |
 
-Both roles retain their original conversations. Read-only specialists can investigate ownership, specifications and regressions. For changes within the original issue an independently approved amendment can add paths and checks. A writer cannot authorize its own scope. An implementation change invalidates candidate-bound approvals.
+### Run the history-dependent suites
 
-**A** identifies a defect. **B** identifies material uncertainty or missing required evidence. Both block approval. **C** is optional. Preserve supported behavior and deterministic fallbacks. For Borrowser, record unsupported features in `docs/engine-feature-gap-tracker.md` when in scope. Never use a deferral to waive a required behavior, test or architecture boundary.
-
-## Adapt the reference
-
-1. Replace project-specific requirements in [ENGINEERING.md](../workflow/ENGINEERING.md) and [WORKFLOW_V2.md](../workflow/WORKFLOW_V2.md). Keep the ordered fenced prompts, placeholders and verdict vocabulary consumed by [workflow_v2.py](../scripts/workflow_v2.py).
-2. Adapt the [skills](../workflow/skills/), their references and [specialist instructions](../workflow/agents/) to the target repository. Keep the four V2 skill IDs and three specialist IDs and their file layout. Keep specialists read-only. The AWS reference is specific to Borrowser. External operations always need separate authority.
-3. Review both roles and the policy, qualification examples, candidate and publication sections of [config.toml](../workflow/config.toml). Match package names and acceptance evidence to the project. Rust checks use direct Cargo subcommands and the runner's offline configuration. Commands must pass the dispatcher's existing allowlist. Use a compatible Cargo lockfile, toolchain and [Actions contract](configuration.md#actions-contract).
-4. Validate the definitions and review the diff. Start with one bounded issue and verify the actual tests, permissions, PR and closeout before scheduling more work. This reference does not provide arbitrary language runtimes or CI adapters.
-
-## Optional local Codex use
-
-Preserve existing personal settings. From the Holy checkout, link only missing entries into the user's Codex home.
+Start in the existing Holy checkout with its ancestor history available and `release` set to the extracted directory from the recovery guide. The temporary Git wrapper routes only archive requests from that directory to the existing repository. Git commands in the tests' disposable repositories keep their normal behavior.
 
 ```sh
-home="${CODEX_HOME:-$HOME/.codex}"
-mkdir -p "$home/skills" "$home/agents"
-for path in workflow/skills/* workflow/agents/*.toml; do
-    target="$home/${path#workflow/}"
-    if [ ! -e "$target" ] && [ ! -L "$target" ]; then ln -s "$PWD/$path" "$target"; fi
-done
+(
+  set -eu
+  export HOLY_TEST_GIT=$(command -v git)
+  export HOLY_TEST_REPO=$(git rev-parse --show-toplevel)
+  export HOLY_TEST_RELEASE=$(cd "$release" && pwd -P)
+  git cat-file -e 'b648bf4027f182bc8b1976f261a4439875ca55db^{commit}'
+  git cat-file -e '6dab827f083a2e62ed73492c6e261f61ee277ff1^{commit}'
+  shim=$(mktemp -d)
+  trap 'rm -rf -- "$shim"' EXIT
+  cat > "$shim/git" <<'SH'
+#!/bin/sh
+if [ "$1" = archive ] && [ "$(pwd -P)" = "$HOLY_TEST_RELEASE" ]; then
+    exec "$HOLY_TEST_GIT" -C "$HOLY_TEST_REPO" "$@"
+fi
+exec "$HOLY_TEST_GIT" "$@"
+SH
+  chmod 0700 "$shim/git"
+  export PATH="$shim:$PATH"
+  cd "$HOLY_TEST_RELEASE"
+  python -B scripts/test-hs12-installation.py -v
+  python -B scripts/test-hs12-upgrade.py -v
+)
 ```
 
-With the checkout on `PATH`, use `holy codex` or `holy codex --role reviewer` inside the target checkout. This verifies the links and subscription access, then starts a new local session at Standard speed. Delegation is available in the read-only review session. Link any nested definitions at the same relative path under `$CODEX_HOME/agents`. Local review requires that Codex's active configuration layers discover only the reviewed definitions, with no separate role declarations or specialist model defaults. Use a separate Codex home for Holy if your personal setup uses those settings. Only start an authorized local session. Controller replacement needs neither a local Codex login nor these links.
-## Dispatcher evidence during intake and planning
-
-In delegated intake and planning, the dispatcher supplies native and declared prerequisites and checks the capabilities required by the proposed qualification commands. A planner or independent reviewer can request a same-repository prerequisite lookup or a qualification runner observation. The dispatcher verifies written issue references against repository and milestone metadata. A closing PR and merge ancestry establish integration. The agents establish whether the prerequisite belongs in the plan.
-
-`REQUEST_EVIDENCE` continues the current read-only conversation with a protected receipt. `REVISE` returns correctable findings to the planner. `BLOCKED` records a condition that prevents safe progress. An owner question identifies a decision that needs owner authority. The independent reviewer must still approve the exact artifact. An approved plan can wait for an open prerequisite before implementation.
-
-Use a general qualification selector for readiness of the proposed commands. For a particular runner property, use a selector such as `{"kind":"qualification","capabilities":["ipv4_loopback"]}`. The runtime prompt lists the supported names. Each name selects a fixed dispatcher check. Only the qualification runner gets the checks profile. The writer, independent reviewer and hosted CI each retain their own execution boundaries.
-
-A named requirement from either conversation follows the plan through correction and reassessment. Holy checks it against each proposed plan and its qualification commands. The independent plan reviewer can explicitly retire a requirement on approval when the validated qualification scope that introduced it has been replaced. The protected approval records that decision. Restoring an original qualification command restores its applicable requirements, including in an amendment. Before the first writable submission, Holy checks the plan’s measured command readiness and all applicable named capabilities against the reviewed source and current runner. When previously successful measurements expire while a plan waits, the original worker can refresh the evidence once and return the same plan to its independent reviewer. A failed measurement, changed runner or exhausted allowance appears in `holy inspect` with the supported action. A writable turn already submitted keeps its existing native reconciliation path.
-
-The dispatcher accepts up to four selectors per request and two supplemental rounds per stage. It can return existing applicable observations to the requesting conversation for bounded reassessment. Missing measurements require collection. An unresolved repeat consumes the remaining allowance and eventually stops with the protected evidence available for inspection. Collection uses planning time, takes the nonblocking qualification lock when a probe needs it, and defers under resource pressure. A correction reserved by an independent `REVISE` is charged once. The replacement plan goes back to the original independent reviewer with the applicable evidence.
-
-Discovery and delivery share the recovery allowance of the same evidence reservation. A resource deferral or a GitHub quota reset retains that allowance.
-
-Each measurement has an outcome, observation time and protected provenance. Runner observations expire after 30 minutes. Different sources, configurations, policies or runner identities can make a receipt inapplicable earlier. An authorized baseline-inventory continuation can use the original review after Holy verifies the recollected inventory on the same base and runner. If that review's evidence expires, Holy measures again under the activated revision and sends the results to the independent reviewer. Historical native submissions are checked against the protocol and receipts available when submitted. Cargo readiness includes command and component resolution and locked offline workspace dependency resolution where applicable. Socket communication is measured separately. Candidate qualification and hosted CI require their own passing evidence.
-
-## Workflow stops and recovery
-
-| Condition | How work proceeds |
-| --- | --- |
-| In-scope engineering finding or missing baseline evidence | The appropriate original role receives the finding or supplement. A changed artifact needs fresh independent approval. |
-| Open prerequisite or constrained resources | The dispatcher rechecks integration or capacity. The original slot and candidate reservation remain applicable. Other eligible work can progress. |
-| Temporary GitHub read failure after a completed review | The original worker verifies the saved response and native conversation, repeats the authority check and commits the decision once. Inspect shows the scheduled reassessment or the reason recovery stopped. |
-| Interruption between verified turns | An eligible read-only successor can resume within the recorded retry and time limits. A pending native submission must be reconciled with its original conversation. |
-| Failed qualification | Inspect the command, tree and manifest. An engineering defect follows the correction path. An eligible infrastructure rerun follows the exact preflight and execution procedure in [operations](operations.md). |
-| Publication or hosted CI interruption | Reconcile the reserved branch, PR, tested integration and execution. Changed readiness requires fresh evidence and independent review. |
-| Product decision, changed authorization or exhausted allocation | Inspect the bound decision and available action. Only the owner can change authority or authorize an eligible extension. |
-| Incompatible configuration, integrity failure or uncertain external effect | Inspect the specific binding and protected evidence. Keep the attempt until the exact state can be verified. For a supported retained checkpoint, use the reviewed continuation procedure. |
+The current [rollback exercise](legacy-recovery.md#disposable-verification) proves controller retrieval and read-only inspection using a synthetic checkpoint. The original cases remain useful for qualifying future runtime and workflow changes.

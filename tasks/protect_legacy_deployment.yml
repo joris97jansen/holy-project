@@ -1,0 +1,20 @@
+---
+- name: Look for retained legacy installation or state
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+    get_attributes: false
+    get_checksum: false
+    get_mime: false
+  loop:
+    - /etc/holy-hs5
+    - /var/lib/holy-hs5
+    - "{{ holy_mountpoint }}/.holy-hs5"
+  register: holy_legacy_paths
+
+- name: Keep legacy development policy and backup capture recoverable
+  ansible.builtin.assert:
+    that: holy_legacy_paths.results | selectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      A legacy dispatcher installation or retained state is present. Use the reviewed
+      matching release for maintenance. See docs/legacy-recovery.md.
