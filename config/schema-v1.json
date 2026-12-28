@@ -11,6 +11,21 @@
       "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
       "description": "use a lowercase UUID in 8-4-4-4-12 hexadecimal format"
     },
+    "specialist": {
+      "type": "object",
+      "properties": {
+        "inherit": {"enum": ["engineer","reviewer"]},
+        "provider_slot": {"type": "string","pattern": "^[a-z][a-z0-9_-]*$"},
+        "model": {"type": "string","pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
+        "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
+        "service_tier": {"$ref": "#/$defs/service_tier"},
+        "enabled": {"type": "boolean"},
+        "max_invocations": {"type": "integer","minimum": 0}
+      },
+      "required": ["enabled","max_invocations"],
+      "additionalProperties": false
+    },
+    "service_tier": {"type": "string","pattern": "^[a-z][a-z0-9_-]*$"},
     "project": {
       "type": "object",
       "properties": {
@@ -36,7 +51,11 @@
             "branch_prefix": {"type": "string","minLength": 1},
             "engineering": {"type": "string","minLength": 1},
             "guide": {"type": "string","minLength": 1},
-            "role_prompts": {"type": "string","minLength": 1}
+            "role_prompts": {"type": "string","minLength": 1},
+            "project_rules": {"type": "string","minLength": 1},
+            "skills": {"type": "array","uniqueItems": true,"items": {
+              "enum": ["borrowser-issue-intake-v2","borrowser-test-selector-v2","borrowser-architecture-review-v2","borrowser-review-packet-v2"]
+            }}
           },
           "required": ["id","version","branch_prefix"],
           "additionalProperties": false
@@ -50,7 +69,7 @@
                 "provider_slot": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
                 "model": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
                 "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
-                "service_tier": {"enum": ["default"]}
+                "service_tier": {"$ref": "#/$defs/service_tier"}
               },
               "required": ["provider_slot","model","effort","service_tier"],
               "additionalProperties": false
@@ -61,7 +80,7 @@
                 "provider_slot": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
                 "model": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
                 "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
-                "service_tier": {"enum": ["default"]}
+                "service_tier": {"$ref": "#/$defs/service_tier"}
               },
               "required": ["provider_slot","model","effort","service_tier"],
               "additionalProperties": false
@@ -70,6 +89,11 @@
           "required": ["engineer","reviewer"],
           "additionalProperties": false
         },
+        "specialists": {
+          "type": "object",
+          "propertyNames": {"enum": ["architecture_scout","spec_conformance","regression_reviewer"]},
+          "additionalProperties": {"$ref": "#/$defs/specialist"}
+        },
         "policy": {
           "type": "object",
           "properties": {
@@ -77,6 +101,8 @@
             "max_active_issues": {"type": "integer","minimum": 1,"maximum": 1},
             "max_qualifications": {"type": "integer","minimum": 1,"maximum": 1},
             "retry_limit": {"type": "integer","minimum": 0},
+            "specialist_limit": {"type": "integer","minimum": 0},
+            "evidence_request_limit": {"type": "integer","minimum": 0},
             "correction_limits": {
               "type": "object",
               "properties": {

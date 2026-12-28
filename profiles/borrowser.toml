@@ -15,6 +15,8 @@ branch_prefix = "feat/"
 engineering = "workflow/ENGINEERING.md"
 guide = "workflow/WORKFLOW_V2.md"
 role_prompts = "workflow/config.toml"
+project_rules = "workflow/BORROWSER.md"
+skills = ["borrowser-issue-intake-v2", "borrowser-test-selector-v2", "borrowser-architecture-review-v2", "borrowser-review-packet-v2"]
 
 [roles.engineer]
 provider_slot = "codex"
@@ -28,11 +30,28 @@ model = "gpt-6.2-sol"
 effort = "xhigh"
 service_tier = "default"
 
+[specialists.architecture_scout]
+enabled = false
+max_invocations = 1
+effort = "low"
+
+[specialists.spec_conformance]
+enabled = false
+max_invocations = 1
+effort = "low"
+
+[specialists.regression_reviewer]
+enabled = false
+max_invocations = 1
+effort = "low"
+
 [policy]
 allowed_paths = ["crates/", "docs/", "tools/", "Cargo.toml", "Cargo.lock", "Makefile"]
 max_active_issues = 1
 max_qualifications = 1
 retry_limit = 1
+specialist_limit = 2
+evidence_request_limit = 2
 correction_limits = { intake = 5, plan = 5, implementation = 10, architecture = 5, hosted = 5 }
 
 [validation]

@@ -33,6 +33,7 @@ BORROWSER_ARTIFACTS = {
     "streaming_integration", "streaming_head", "css_instrumented",
     "aj9_debug", "aj9_release", "aj10_debug", "aj10_release", "ag2",
 }
+SPECIALISTS = ("architecture_scout", "regression_reviewer", "spec_conformance")
 
 
 class ConfigError(ValueError):
@@ -172,12 +173,16 @@ def validate_project(project):
     prefix = project["workflow"]["branch_prefix"]
     require(prefix.endswith("/"), "project.workflow.branch_prefix", "use a branch namespace ending in /")
     refname(prefix + "1-example", "project.workflow.branch_prefix")
-    for key in ("engineering", "guide", "role_prompts"):
+    for key in ("engineering", "guide", "role_prompts", "project_rules"):
         if key in project["workflow"]:
             field = f"project.workflow.{key}"
             path = (ROOT / relative(project["workflow"][key], field)).resolve()
             require(path.is_relative_to(ROOT / "workflow") and path.is_file(), field,
                     "select an existing asset under the Holy release workflow directory")
+    for name, specialist in project.get("specialists", {}).items():
+        require(not specialist["enabled"] or
+                (specialist["max_invocations"] > 0 and engineering_policy(project)["specialist_limit"] > 0),
+                f"project.specialists.{name}", "enable a positive role limit and project specialist budget")
     for index, value in enumerate(project["policy"]["allowed_paths"]):
         project_path(value, f"project.policy.allowed_paths.{index}", directory=True)
     for index, command in enumerate(project["validation"]["reference_commands"]):
@@ -250,13 +255,34 @@ def validate_deployment(deployment):
         require(".." not in backup["bucket"], "deployment.backup.bucket", "use a valid S3 bucket name")
 
 
+def engineering_policy(project):
+    return DEFAULTS["engineering"] | project["policy"]
+
+
+def resolved_roles(project, deployment):
+    require(deployment["project"] == project["id"], "deployment.project", "select the supplied project id")
+
+    def bind(role, field):
+        require(role["provider_slot"] in deployment["provider_instances"], field,
+                "bind this slot in deployment.provider_instances")
+        return {**role, "provider_instance": deployment["provider_instances"][role["provider_slot"]]}
+
+    roles = project["roles"]
+    primary = {name: bind(role, f"project.roles.{name}.provider_slot") for name, role in roles.items()}
+    specialists = {}
+    for name in SPECIALISTS:
+        settings = project.get("specialists", {}).get(name, {"enabled": False, "max_invocations": 0})
+        inherited = roles[settings.get("inherit", "engineer")]
+        specialists[name] = bind(
+            inherited | settings, f"project.specialists.{name}.provider_slot",
+        )
+    return primary, specialists
+
+
 def resolve(project, deployment, credentials):
     validate_project(project)
     validate_deployment(deployment)
-    require(deployment["project"] == project["id"], "deployment.project", "select the supplied project id")
-    for name, role in project["roles"].items():
-        require(role["provider_slot"] in deployment["provider_instances"], f"project.roles.{name}.provider_slot",
-                "bind this slot in deployment.provider_instances")
+    resolved_roles(project, deployment)
     if project["publication"]["mode"] == "owner-review":
         grant = credentials.get("publication", {})
         identity = {key: project["repository"][key] for key in ("host", "owner", "name", "base_branch")}
@@ -302,11 +328,12 @@ def checkout_root(deployment):
 
 
 def project_projection(project, deployment):
+    roles, specialists = resolved_roles(project, deployment)
     return {
         **project,
         "checkout_root": checkout_root(deployment),
-        "roles": {name: {**role, "provider_instance": deployment["provider_instances"][role["provider_slot"]]}
-                  for name, role in project["roles"].items()},
+        "roles": roles,
+        **({"specialists": specialists} if "specialists" in project else {}),
     }
 
 
