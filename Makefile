@@ -19,6 +19,7 @@ lint:
 
 config-test:
 	$(PYTHON) -IB scripts/test-holy-config.py -v
+	$(PYTHON) -IB scripts/test-holy-package.py -v
 
 test: config-test
 	$(PYTHON) -IB scripts/test-backup-capture.py -v

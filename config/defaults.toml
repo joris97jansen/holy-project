@@ -22,6 +22,11 @@ schedule = "hourly"
 object_lock_days = 14
 incomplete_upload_days = 7
 
+[engineering]
+specialist_limit = 0
+evidence_request_limit = 1
+correction_limits = { intake = 1, plan = 1, implementation = 1, architecture = 1, hosted = 1 }
+
 # Git blob IDs from the public 8500dcd Borrowser source. Transition only.
 [legacy.public_fixture_blobs]
 "crates/net/testdata/localhost-cert.pem" = "5d1a3eb9048b21f03a3e6ac9a17a8d4b2fffc7dc"
