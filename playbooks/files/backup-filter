@@ -1,4 +1,5 @@
 # HS3 credential stores and common private-key files, at any depth.
+# The offline checkout validator also checks unanchored basename exclusions.
 - .ssh/
 - .aws/
 - .hcloud/
@@ -18,10 +19,6 @@
 - id_ecdsa*
 - id_dsa*
 
-# Reviewed public TLS test fixtures in the Borrowser checkout and its worktrees.
-+ **/crates/net/testdata/localhost-cert.pem
-+ **/crates/net/testdata/localhost-key.pem
-+ **/crates/net/testdata/test-root-ca.pem
 - *.pem
 - *.key
 - *.p12

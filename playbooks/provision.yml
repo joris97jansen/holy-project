@@ -11,8 +11,8 @@
     holy_cloud_rules:
       - direction: in
         protocol: tcp
-        port: "22"
-        source_ips: ['0.0.0.0/0']
+        port: "{{ holy_ssh_port | string }}"
+        source_ips: ["{{ holy_ssh_ipv4_cidr }}"]
   module_defaults:
     group/hetzner.hcloud.all:
       api_endpoint: "{{ holy_api }}"
@@ -21,6 +21,10 @@
         Authorization: "Bearer {{ holy_api_token }}"
       follow_redirects: none
       use_netrc: false
+  pre_tasks:
+    - name: Require supported network inputs
+      ansible.builtin.import_tasks: ../tasks/verify_network_policy.yml
+
   tasks:
     - name: Require an explicit action and a single intended server
       ansible.builtin.assert:
@@ -45,17 +49,17 @@
       register: holy_servers
       no_log: true
 
-    - name: Read firewalls named holy-firewall
+    - name: Read firewalls by configured name
       hetzner.hcloud.firewall_info:
         api_token: "{{ holy_api_token }}"
-        name: holy-firewall
+        name: "{{ holy_firewall_name }}"
       register: holy_firewalls
       no_log: true
 
-    - name: Read volumes named holy-engineering
+    - name: Read volumes by configured name
       hetzner.hcloud.volume_info:
         api_token: "{{ holy_api_token }}"
-        name: holy-engineering
+        name: "{{ holy_volume_name }}"
       register: holy_volumes
       no_log: true
 
@@ -80,7 +84,7 @@
           - holy_firewall.applied_to | map(attribute='server') | map('int') | list == ([holy_server_id] if holy_server_id else [])
           - holy_firewall.rules | length == 1
           - holy_rule.direction == 'in' and holy_rule.protocol == 'tcp'
-          - holy_rule.port | string == '22'
+          - holy_rule.port | int == holy_ssh_port
           - holy_rule.source_ips == holy_cloud_rules[0].source_ips
         fail_msg: The recorded firewall attachment or inbound policy differs from the planned state.
       when: holy_firewall_id is not none
@@ -93,8 +97,8 @@
           - holy_volume.labels['managed-by'] | default('') == 'holy-project'
           - holy_volume.location == holy_location
           - holy_volume.size | int == holy_volume_gb
-          - holy_volume.server == 'holy-server'
-          - holy_volume.linux_device == '/dev/disk/by-id/scsi-0HC_Volume_' ~ holy_volume_id
+          - holy_volume.server == holy_hostname
+          - holy_volume.linux_device == holy_volume_device
         fail_msg: The approved volume's size, location, attachment or device path differs from the inventory.
       when: holy_volume_id is not none
 
@@ -107,7 +111,7 @@
           - holy_volume_id is none or holy_volumes.hcloud_volume_info[0].delete_protection
         fail_msg: >-
           A recorded server lacks delete or rebuild protection, or the recorded Volume lacks delete protection.
-          Confirm the affected resource in Hetzner Console and explicitly authorize repair with holy_repair_protection=true.
+          Confirm the affected resource in Hetzner Console and explicitly authorize repair with REPAIR_PROTECTION=1.
       when: not (holy_repair_protection | default(false) | bool)
 
     - name: Preflight the new server inputs
@@ -139,10 +143,10 @@
         - name: Read the supported Ubuntu LTS image
           hetzner.hcloud.image_info:
             api_token: "{{ holy_api_token }}"
-            name: ubuntu-24.04
+            name: "{{ holy_image }}"
             architecture: x86
             type: system
-          register: holy_image
+          register: holy_provider_image
           no_log: true
 
         - name: Verify the bootstrap key, x86 server type and Ubuntu image
@@ -157,9 +161,9 @@
                 | selectattr('name', 'equalto', holy_location)
                 | selectattr('available', 'equalto', true)
                 | list | length == 1
-              - holy_image.hcloud_image_info | length == 1
-              - holy_image.hcloud_image_info[0].status == 'available'
-              - holy_image.hcloud_image_info[0].type == 'system'
+              - holy_provider_image.hcloud_image_info | length == 1
+              - holy_provider_image.hcloud_image_info[0].status == 'available'
+              - holy_provider_image.hcloud_image_info[0].type == 'system'
           no_log: true
 
     # The collection's present state can also update a same-name resource.
@@ -171,7 +175,7 @@
         status_code: 201
         body_format: json
         body:
-          name: holy-firewall
+          name: "{{ holy_firewall_name }}"
           labels: "{{ holy_labels }}"
           rules: "{{ holy_cloud_rules }}"
       register: holy_new_firewall
@@ -190,13 +194,13 @@
         status_code: 201
         body_format: json
         body:
-          name: holy-server
+          name: "{{ holy_hostname }}"
           server_type: "{{ holy_server_type }}"
           location: "{{ holy_location }}"
-          image: "{{ holy_image.hcloud_image_info[0].id }}"
+          image: "{{ holy_provider_image.hcloud_image_info[0].id }}"
           public_net:
-            enable_ipv4: true
-            enable_ipv6: true
+            enable_ipv4: "{{ holy_public_ipv4 }}"
+            enable_ipv6: "{{ holy_public_ipv6 }}"
           firewalls:
             - firewall: "{{ holy_target_firewall_id }}"
           ssh_keys: ["{{ holy_hetzner_ssh_key_id }}"]
@@ -231,9 +235,9 @@
         holy_server: "{{ holy_server_details.json.server }}"
       ansible.builtin.assert:
         that:
-          - holy_server.name == 'holy-server'
+          - holy_server.name == holy_hostname
           - holy_server.labels['managed-by'] | default('') == 'holy-project'
-          - holy_server.image.name == 'ubuntu-24.04'
+          - holy_server.image.name == holy_image
           - holy_server.image.architecture == 'x86'
           - holy_server.server_type.name == holy_server_type
           - (holy_server.location.name | default('')) == holy_location or (holy_server.datacenter.location.name | default('')) == holy_location
@@ -254,7 +258,7 @@
         status_code: 201
         body_format: json
         body:
-          name: holy-engineering
+          name: "{{ holy_volume_name }}"
           size: "{{ holy_volume_gb }}"
           server: "{{ holy_server_details.json.server.id }}"
           automount: false

@@ -1,0 +1,193 @@
+{
+  "source_commit": "8500dcd1624ae45eee3d2fc1898f1de12d90cb48",
+  "workflow_blob": "8ce74ebba208574df9be2862438b81fc234669ce",
+  "pr_prerequisites": [
+    "Source and provenance",
+    "Rust correctness and parser regressions",
+    "Release, networking abort and benches",
+    "AJ9 optimized accepted assembly",
+    "Conformance execution",
+    "Streaming guard (integration)",
+    "Streaming guard (exact PR head)",
+    "AG2 Chromium (Linux x86-64)",
+    "AG4 credential-free synthesis and snapshots",
+    "HTML5 tokenizer fuzz smoke",
+    "HTML5 tokenizer script-data fuzz smoke",
+    "HTML5 tokenizer rawtext fuzz smoke",
+    "HTML5 tokenizer rcdata fuzz smoke",
+    "HTML5 tree-builder token fuzz smoke",
+    "HTML5 pipeline fuzz smoke",
+    "CSS fuzz regressions",
+    "CSS syntax fuzz smoke",
+    "CSS pipeline fuzz smoke",
+    "CSS instrumented fuzz qualification"
+  ],
+  "pr_other_jobs": [
+    "AG4 native Linux proxy cleanup timing",
+    "CI qualification",
+    "Rust (ubuntu-latest)"
+  ],
+  "jobs": {
+    "AG4 native Linux proxy cleanup timing": {
+      "steps": [],
+      "artifacts": [],
+      "id": "ag4_proxy_timing"
+    },
+    "AG4 credential-free synthesis and snapshots": {
+      "steps": [],
+      "artifacts": [],
+      "id": "ag4_nonbillable"
+    },
+    "AG2 Chromium (Linux x86-64)": {
+      "steps": [
+        "Record and verify native runner environment",
+        "Verify and install the reference archive",
+        "Qualify native launcher and ownership",
+        "Qualify real Chromium and complete conformance suite",
+        "Verify private profile cleanup",
+        "Upload AG2 qualification evidence"
+      ],
+      "artifacts": [
+        "ag2-linux-x86-64-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "ag2_linux_chromium"
+    },
+    "Source and provenance": {
+      "steps": [
+        "Verify qualified local URL sources and dependency graphs",
+        "Verify qualified ureq source, history and dependency selection",
+        "Verify integration source identity",
+        "Verify checkout and committed subtree history",
+        "Verify completed source qualification"
+      ],
+      "artifacts": [],
+      "id": "source_provenance"
+    },
+    "Rust correctness and parser regressions": {
+      "steps": [
+        "Publish completed AJ9 debug evidence identity"
+      ],
+      "artifacts": [
+        "aj9-debug-${{ github.job }}-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "rust_correctness"
+    },
+    "Release, networking abort and benches": {
+      "steps": [
+        "Publish completed AJ10 optimized evidence identity"
+      ],
+      "artifacts": [
+        "aj10-release-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "rust_release"
+    },
+    "AJ9 optimized accepted assembly": {
+      "steps": [
+        "Publish completed AJ9 release evidence identity"
+      ],
+      "artifacts": [
+        "aj9-release-${{ github.job }}-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "aj9_release_assembly"
+    },
+    "Conformance execution": {
+      "steps": [
+        "Publish completed AJ10 debug evidence identity"
+      ],
+      "artifacts": [
+        "aj10-debug-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "rust_conformance"
+    },
+    "Streaming guard (integration)": {
+      "steps": [
+        "Qualify streaming guard on integration source",
+        "Retain streaming qualification evidence"
+      ],
+      "artifacts": [
+        "ci-1458-integration-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "streaming_integration"
+    },
+    "Streaming guard (exact PR head)": {
+      "steps": [
+        "Qualify streaming guard on exact PR head",
+        "Retain streaming qualification evidence"
+      ],
+      "artifacts": [
+        "ci-1458-head-${{ github.sha }}-${{ github.run_attempt }}"
+      ],
+      "id": "streaming_head"
+    },
+    "HTML5 tokenizer fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "html5_tokenizer_fuzz_smoke"
+    },
+    "HTML5 tokenizer script-data fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "html5_tokenizer_script_data_fuzz_smoke"
+    },
+    "HTML5 tokenizer rawtext fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "html5_tokenizer_rawtext_fuzz_smoke"
+    },
+    "HTML5 tokenizer rcdata fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "html5_tokenizer_rcdata_fuzz_smoke"
+    },
+    "HTML5 tree-builder token fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "html5_tree_builder_token_fuzz_smoke"
+    },
+    "HTML5 pipeline fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "html5_pipeline_fuzz_smoke"
+    },
+    "CSS fuzz regressions": {
+      "steps": [],
+      "artifacts": [],
+      "id": "css_fuzz_regressions"
+    },
+    "CSS syntax fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "css_syntax_fuzz_smoke"
+    },
+    "CSS pipeline fuzz smoke": {
+      "steps": [],
+      "artifacts": [],
+      "id": "css_pipeline_fuzz_smoke"
+    },
+    "CSS instrumented fuzz qualification": {
+      "steps": [
+        "Qualify instrumented CSS targets",
+        "Retain CSS instrumented qualification evidence",
+        "Publish completed CSS qualification identity"
+      ],
+      "artifacts": [
+        "css-instrumented-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}"
+      ],
+      "id": "css_instrumented_fuzz"
+    },
+    "CI qualification": {
+      "steps": [
+        "Require every qualification job to succeed"
+      ],
+      "artifacts": [],
+      "id": "ci_qualification"
+    },
+    "Rust (ubuntu-latest)": {
+      "steps": [
+        "Preserve required Rust status"
+      ],
+      "artifacts": [],
+      "id": "rust"
+    }
+  }
+}

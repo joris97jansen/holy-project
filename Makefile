@@ -1,4 +1,4 @@
-.PHONY: check lint test deps provision configure storage development backup cuc-diff
+.PHONY: check lint test config-test deps provision configure storage development backup cuc-diff
 
 ANSIBLE_PLAYBOOK ?= ansible-playbook
 PYTHON ?= python3
@@ -17,19 +17,21 @@ lint:
 	yamllint --strict -d '{extends: default, rules: {line-length: disable}}' requirements.yml inventory/example.yml playbooks/*.yml tasks/*.yml .github/workflows/*.yml
 	ansible-lint --offline $(HOST_PLAYBOOKS)
 
-test:
+config-test:
+	$(PYTHON) -IB scripts/test-holy-config.py -v
+
+test: config-test
 	$(PYTHON) -IB scripts/test-backup-capture.py -v
 	$(PYTHON) -IB scripts/test-legacy-recovery.py -v
 
 deps:
-	python -m pip install -r requirements.txt
+	python -m pip install -r requirements.txt -r requirements-config.txt
 	ansible-galaxy collection install -r requirements.yml
 
 # These targets connect to real infrastructure. Supply an external inventory explicitly.
-export INVENTORY
+export PROJECT DEPLOYMENT CREDENTIALS INVENTORY ARGS CREATE REPAIR_PROTECTION CONSOLE_VERIFIED
 provision configure storage development backup:
-	@test -n "$$INVENTORY" && test -f "$$INVENTORY" || { echo 'Set INVENTORY to your private inventory file.' >&2; exit 64; }
-	$(ANSIBLE_PLAYBOOK) -i "$$INVENTORY" playbooks/$@.yml $(ARGS)
+	$(PYTHON) -IB scripts/holy-config.py apply-from-make $@
 
 # Copy unstaged tracked changes and untracked files as zero-context diffs.
 cuc-diff: SHELL := /bin/bash

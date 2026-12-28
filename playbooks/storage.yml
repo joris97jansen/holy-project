@@ -1,23 +1,17 @@
 ---
 - name: Mount verified encrypted storage and configure the engineering account
   hosts: holy_server
-  remote_user: holy-admin
   become: true
   gather_facts: false
   any_errors_fatal: true
-  vars:
-    holy_volume_device: "/dev/disk/by-id/scsi-0HC_Volume_{{ holy_volume_id }}"
-    holy_mapper: /dev/mapper/holy-engineering
-    holy_mountpoint: /srv/engineering
-    holy_engineer_home: /srv/engineering/holy-engineer
   tasks:
     - name: Require the intended server and the recorded device identities
       ansible.builtin.assert:
         that:
           - groups['holy_server'] == ['holy-server']
-          - ansible_user == 'holy-admin'
+          - ansible_user == holy_admin_user
           - holy_server_id is integer and holy_server_id > 0
-          - ansible_port | default(22) | int == 22
+          - ansible_port | int == holy_ssh_port
           - holy_volume_id is integer and holy_volume_id > 0
           - holy_luks_uuid is match('^[a-f0-9-]{36}$')
           - holy_filesystem_uuid is match('^[a-f0-9-]{36}$')
@@ -27,6 +21,9 @@
 
     - name: Verify the IPv4 SSH connection
       ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
+
+    - name: Check the commissioned layout before making storage or account changes
+      ansible.builtin.import_tasks: ../tasks/verify_commissioned_layout.yml
 
     - name: Require the active host firewall before configuring storage
       ansible.builtin.import_tasks: ../tasks/verify_ufw.yml
@@ -92,17 +89,22 @@
       changed_when: false
       failed_when: holy_mounted_device.stdout != (holy_mapping.stdout | from_json).blockdevices[0]['maj:min']
 
+    - name: Revalidate the engineering home on the verified mount
+      ansible.builtin.import_tasks: ../tasks/verify_engineering_home.yml
+      vars:
+        holy_check_home_mount: true
+
     - name: Create the private engineering group
       ansible.builtin.group:
-        name: holy-engineer
+        name: "{{ holy_engineer_user }}"
 
     - name: Install the storage guard for engineering entry points
       ansible.builtin.import_tasks: ../tasks/engineering_guard.yml
 
     - name: Create the nonprivileged engineering user
       ansible.builtin.user:
-        name: holy-engineer
-        group: holy-engineer
+        name: "{{ holy_engineer_user }}"
+        group: "{{ holy_engineer_user }}"
         groups: ''
         shell: /usr/local/bin/holy-engineering-shell
         home: "{{ holy_engineer_home }}"
@@ -113,13 +115,13 @@
       ansible.builtin.file:
         path: "{{ holy_engineer_home }}"
         state: directory
-        owner: holy-engineer
-        group: holy-engineer
+        owner: "{{ holy_engineer_user }}"
+        group: "{{ holy_engineer_user }}"
         mode: '0700'
 
     - name: Install the engineering SSH key inside the protected home
       ansible.posix.authorized_key:
-        user: holy-engineer
+        user: "{{ holy_engineer_user }}"
         key: "{{ holy_engineer_key }}"
         exclusive: true
       no_log: true

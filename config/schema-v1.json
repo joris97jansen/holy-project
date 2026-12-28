@@ -1,0 +1,378 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "linux_username": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_-]{0,30}$",
+      "description": "use a lowercase Linux username of 1–31 characters, beginning with a letter or underscore"
+    },
+    "storage_uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+      "description": "use a lowercase UUID in 8-4-4-4-12 hexadecimal format"
+    },
+    "project": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"const": 1},
+        "id": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
+        "repository": {
+          "type": "object",
+          "properties": {
+            "host": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"},
+            "owner": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9-]*$"},
+            "name": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"},
+            "id": {"type": "integer","minimum": 1},
+            "base_branch": {"type": "string","minLength": 1}
+          },
+          "required": ["host","owner","name","id","base_branch"],
+          "additionalProperties": false
+        },
+        "workflow": {
+          "type": "object",
+          "properties": {
+            "id": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
+            "version": {"type": "string","minLength": 1,"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+            "branch_prefix": {"type": "string","minLength": 1},
+            "engineering": {"type": "string","minLength": 1},
+            "guide": {"type": "string","minLength": 1},
+            "role_prompts": {"type": "string","minLength": 1}
+          },
+          "required": ["id","version","branch_prefix"],
+          "additionalProperties": false
+        },
+        "roles": {
+          "type": "object",
+          "properties": {
+            "engineer": {
+              "type": "object",
+              "properties": {
+                "provider_slot": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
+                "model": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
+                "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
+                "service_tier": {"enum": ["default"]}
+              },
+              "required": ["provider_slot","model","effort","service_tier"],
+              "additionalProperties": false
+            },
+            "reviewer": {
+              "type": "object",
+              "properties": {
+                "provider_slot": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
+                "model": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
+                "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
+                "service_tier": {"enum": ["default"]}
+              },
+              "required": ["provider_slot","model","effort","service_tier"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["engineer","reviewer"],
+          "additionalProperties": false
+        },
+        "policy": {
+          "type": "object",
+          "properties": {
+            "allowed_paths": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
+            "max_active_issues": {"type": "integer","minimum": 1,"maximum": 1},
+            "max_qualifications": {"type": "integer","minimum": 1,"maximum": 1},
+            "retry_limit": {"type": "integer","minimum": 0},
+            "correction_limits": {
+              "type": "object",
+              "properties": {
+                "intake": {"type": "integer","minimum": 0},
+                "plan": {"type": "integer","minimum": 0},
+                "implementation": {"type": "integer","minimum": 0},
+                "architecture": {"type": "integer","minimum": 0},
+                "hosted": {"type": "integer","minimum": 0}
+              },
+              "required": ["intake","plan","implementation","architecture","hosted"],
+              "additionalProperties": false
+            }
+          },
+          "required": ["allowed_paths","max_active_issues","max_qualifications","retry_limit"],
+          "additionalProperties": false
+        },
+        "validation": {
+          "type": "object",
+          "properties": {
+            "strategy": {"enum": ["fixed","reviewed-plan"]},
+            "command_timeout_seconds": {"type": "integer","minimum": 1},
+            "reference_commands": {
+              "type": "array",
+              "items": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": false},
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          },
+          "required": ["strategy","command_timeout_seconds","reference_commands"],
+          "additionalProperties": false
+        },
+        "development": {
+          "type": "object",
+          "properties": {
+            "rustup": {"type": "boolean"},
+            "ubuntu_packages": {
+              "type": "array",
+              "items": {"type": "string","minLength": 1,"pattern": "^[a-z0-9][a-z0-9+.-]+$"},
+              "minItems": 0,
+              "uniqueItems": true
+            },
+            "cargo_build_jobs": {"type": "integer","minimum": 1},
+            "clippy_jobs": {"type": "integer","minimum": 1},
+            "rust_test_threads": {"type": "integer","minimum": 1}
+          },
+          "required": ["rustup","ubuntu_packages"],
+          "additionalProperties": false
+        },
+        "backup": {
+          "type": "object",
+          "properties": {"public_fixtures": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 0,"uniqueItems": true}},
+          "required": ["public_fixtures"],
+          "additionalProperties": false
+        },
+        "ci": {
+          "type": "object",
+          "properties": {
+            "contract": {"enum": ["actions","borrowser"]},
+            "workflow_file": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.ya?ml$"},
+            "workflow_id": {"type": "integer","minimum": 1},
+            "app_id": {"type": "integer","minimum": 1},
+            "required_checks": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
+            "timeout_seconds": {"type": "integer","minimum": 1},
+            "provenance_job": {"type": "string","minLength": 1},
+            "qualification_gate": {"type": "string","minLength": 1},
+            "allowed_skipped_jobs": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 0,"uniqueItems": true},
+            "qualification_jobs": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
+            "required_steps": {
+              "type": "object",
+              "additionalProperties": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
+              "propertyNames": {"type": "string","minLength": 1}
+            },
+            "artifacts": {
+              "type": "object",
+              "properties": {
+                "integration": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "streaming_integration": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "streaming_head": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "css_instrumented": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "aj9_debug": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "aj9_release": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "aj10_debug": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "aj10_release": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+                "ag2": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"}
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "contract",
+            "workflow_file",
+            "workflow_id",
+            "app_id",
+            "required_checks",
+            "timeout_seconds",
+            "provenance_job",
+            "artifacts"
+          ],
+          "additionalProperties": false
+        },
+        "publication": {
+          "type": "object",
+          "properties": {
+            "mode": {"enum": ["disabled","owner-review"]},
+            "merge_owner": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9-]*$"},
+            "commit_author": {"type": "string","minLength": 1},
+            "commit_email": {"type": "string","minLength": 1}
+          },
+          "required": ["mode","merge_owner"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["schema_version","id","repository","workflow","roles","policy","validation","ci","publication"],
+      "additionalProperties": false
+    },
+    "deployment": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"const": 1},
+        "project": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
+        "kind": {"enum": ["hetzner","existing-linux"]},
+        "host": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string","minLength": 1,"pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
+            "architecture": {"enum": ["x86_64","aarch64"]},
+            "os_image": {"type": "string","minLength": 1,"pattern": "^[a-z0-9][a-z0-9.-]*$"},
+            "admin_user": {"$ref": "#/$defs/linux_username"},
+            "service_user": {"$ref": "#/$defs/linux_username"}
+          },
+          "required": ["name","architecture","os_image","admin_user","service_user"],
+          "additionalProperties": false
+        },
+        "network": {
+          "type": "object",
+          "properties": {
+            "ssh_alias": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"},
+            "ssh_port": {"type": "integer","minimum": 1,"maximum": 65535},
+            "ssh_ipv4_cidr": {"type": "string","minLength": 1},
+            "public_ipv4": {"type": "boolean"},
+            "public_ipv6": {"type": "boolean"},
+            "ssh_kex": {
+              "type": "array",
+              "items": {"enum": ["mlkem768x25519-sha256","sntrup761x25519-sha512","sntrup761x25519-sha512@openssh.com"]},
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          },
+          "required": ["ssh_alias","ssh_port","ssh_ipv4_cidr"],
+          "additionalProperties": false
+        },
+        "hetzner": {
+          "type": "object",
+          "properties": {
+            "region": {"type": "string","minLength": 1,"pattern": "^[a-z0-9]+$"},
+            "machine_class": {"type": "string","minLength": 1,"pattern": "^[a-z0-9]+$"},
+            "firewall_name": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"},
+            "volume_name": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"},
+            "server_id": {"type": "integer","minimum": 1},
+            "firewall_id": {"type": "integer","minimum": 1},
+            "volume_id": {"type": "integer","minimum": 1},
+            "ssh_key_id": {"type": "integer","minimum": 1}
+          },
+          "required": ["region","machine_class","firewall_name","volume_name"],
+          "additionalProperties": false
+        },
+        "storage": {
+          "type": "object",
+          "properties": {
+            "volume_gb": {"type": "integer","minimum": 10,"maximum": 10240},
+            "device": {"type": "string","minLength": 1},
+            "mapper": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
+            "mount": {"type": "string","minLength": 1},
+            "luks_uuid": {"$ref": "#/$defs/storage_uuid"},
+            "filesystem_uuid": {"$ref": "#/$defs/storage_uuid"}
+          },
+          "required": ["mapper","mount"],
+          "additionalProperties": false
+        },
+        "paths": {
+          "type": "object",
+          "properties": {"checkout": {"type": "string","minLength": 1}},
+          "required": ["checkout"],
+          "additionalProperties": false
+        },
+        "provider_instances": {
+          "type": "object",
+          "additionalProperties": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"},
+          "propertyNames": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"}
+        },
+        "development": {
+          "type": "object",
+          "properties": {"requirements_sha256": {"type": "string","minLength": 1,"pattern": "^[0-9a-f]{64}$"}},
+          "required": ["requirements_sha256"],
+          "additionalProperties": false
+        },
+        "backup": {
+          "type": "object",
+          "properties": {
+            "region": {"type": "string","minLength": 1,"pattern": "^[a-z]{2}-[a-z]+-[0-9]+$"},
+            "bucket": {"type": "string","minLength": 1,"pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"},
+            "prefix": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9_/-]*$"},
+            "enabled": {"type": "boolean"},
+            "schedule": {"enum": ["hourly","daily"]},
+            "object_lock_days": {"type": "integer","minimum": 1},
+            "incomplete_upload_days": {"type": "integer","minimum": 1},
+            "public_fixture_sha256": {
+              "type": "object",
+              "additionalProperties": {"type": "string","minLength": 1,"pattern": "^[0-9a-f]{64}$"},
+              "propertyNames": {"type": "string","minLength": 1}
+            }
+          },
+          "required": ["region","bucket","prefix","enabled","schedule","object_lock_days","incomplete_upload_days"],
+          "additionalProperties": false
+        },
+        "tools": {
+          "type": "object",
+          "properties": {
+            "codex": {
+              "type": "object",
+              "properties": {
+                "version": {"type": "string","minLength": 1,"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+                "sha256": {"type": "string","minLength": 1,"pattern": "^[0-9a-f]{64}$"}
+              },
+              "required": ["version","sha256"],
+              "additionalProperties": false
+            },
+            "rustup": {
+              "type": "object",
+              "properties": {
+                "version": {"type": "string","minLength": 1,"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+                "sha256": {"type": "string","minLength": 1,"pattern": "^[0-9a-f]{64}$"}
+              },
+              "required": ["version","sha256"],
+              "additionalProperties": false
+            },
+            "restic": {
+              "type": "object",
+              "properties": {
+                "version": {"type": "string","minLength": 1,"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+                "sha256": {"type": "string","minLength": 1,"pattern": "^[0-9a-f]{64}$"}
+              },
+              "required": ["version","sha256"],
+              "additionalProperties": false
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": ["schema_version","project","kind","host","network","storage","paths","provider_instances"],
+      "additionalProperties": false
+    },
+    "credentials": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"const": 1},
+        "ssh": {
+          "type": "object",
+          "properties": {
+            "config_file": {"type": "string","minLength": 1},
+            "admin_public_key_file": {"type": "string","minLength": 1},
+            "service_public_key_file": {"type": "string","minLength": 1}
+          },
+          "required": ["config_file","admin_public_key_file","service_public_key_file"],
+          "additionalProperties": false
+        },
+        "hetzner": {
+          "type": "object",
+          "properties": {"token_env": {"type": "string","minLength": 1,"pattern": "^[A-Z_][A-Z0-9_]*$"}},
+          "required": ["token_env"],
+          "additionalProperties": false
+        },
+        "backup": {
+          "type": "object",
+          "properties": {"source": {"enum": ["protected-systemd-files"]}},
+          "required": ["source"],
+          "additionalProperties": false
+        },
+        "publication": {
+          "type": "object",
+          "properties": {
+            "host": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"},
+            "owner": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9-]*$"},
+            "name": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"},
+            "repository_id": {"type": "integer","minimum": 1},
+            "base_branch": {"type": "string","minLength": 1},
+            "branch_prefix": {"type": "string","minLength": 1}
+          },
+          "required": ["host","owner","name","repository_id","base_branch","branch_prefix"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["schema_version","ssh"],
+      "additionalProperties": false
+    }
+  }
+}

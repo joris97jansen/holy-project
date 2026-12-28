@@ -11,6 +11,11 @@ import tempfile
 import tomllib
 
 
+REQUIREMENTS = Path("/etc/codex/requirements.toml")
+BWRAP_PROFILE = Path("/etc/apparmor.d/bwrap-userns-restrict")
+PACKAGED_BWRAP_PROFILE = Path("/usr/share/apparmor/extra-profiles/bwrap-userns-restrict")
+
+
 def check_settings(path, expected_text, reject=(), managed=False):
     if managed:
         try:
@@ -37,6 +42,32 @@ def check_settings(path, expected_text, reject=(), managed=False):
         sys.exit(f"Incompatible settings in {path}: {', '.join(mismatches)}")
 
 
+def preflight_seeds(config, requirements):
+    codex = Path(os.environ["CODEX_HOME"])
+    owner = Path(codex.parent).stat().st_uid
+    if codex.is_symlink() or (codex.exists() and not codex.is_dir()):
+        sys.exit("Reconcile the Codex state directory before installing tools.")
+    if REQUIREMENTS.parent.is_symlink():
+        sys.exit("Reconcile the system Codex policy directory before installing tools.")
+    seeds = (
+        (REQUIREMENTS, 0, requirements, ()),
+        (codex / "config.toml", owner, config, ("sandbox_mode", "sandbox_workspace_write")),
+    )
+    for path, uid, expected, reject in seeds:
+        if path.is_symlink() or path.exists():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o022:
+                sys.exit(f"Reconcile ownership and permissions on {path} before installing tools.")
+            check_settings(path, expected, reject=reject, managed=uid == 0)
+    installed = BWRAP_PROFILE
+    source = PACKAGED_BWRAP_PROFILE
+    if installed.is_symlink() or installed.exists():
+        info = installed.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or not source.is_file() or source.read_bytes() != installed.read_bytes()):
+            sys.exit("Reconcile the existing Bubblewrap AppArmor profile with the packaged policy before applying.")
+
+
 CHECK_COMMAND = r"""
 import errno
 import os
@@ -55,9 +86,12 @@ def denied(label, operation):
         raise RuntimeError(f"Sandbox unexpectedly allowed {label}")
     print(f"Denied {label}")
 
-for directory in (Path.cwd(), Path(os.environ["CARGO_HOME"]), Path(os.environ["TMPDIR"])):
+for directory in (Path.cwd(), Path(os.environ["TMPDIR"])):
     (directory / "hs3-write-probe").write_text("ok")
-print("Allowed workspace, Cargo cache and scratch writes")
+if "CARGO_HOME" in os.environ:
+    directory = Path(os.environ["CARGO_HOME"])
+    (directory / "hs3-write-probe").write_text("ok")
+print("Allowed workspace, configured caches and scratch writes")
 outside, tmux_socket, port, *credentials = sys.argv[1:]
 denied("write outside approved roots", lambda: Path(outside).touch())
 subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], check=True)
@@ -80,11 +114,11 @@ denied("loopback TCP access", lambda: connect(socket.AF_INET, ("127.0.0.1", int(
 def run_probes(codex, config):
     with tempfile.TemporaryDirectory(prefix="hs3-sandbox-", dir=os.environ["TMPDIR"]) as directory:
         home = Path(directory)
-        workspace = home / "borrowser"
+        workspace = home / os.environ["HOLY_CHECKOUT"]
         cargo = home / ".cargo"
         scratch = home / ".cache/tmp"
         codex_home = home / ".codex"
-        for path in (workspace, cargo, scratch, codex_home):
+        for path in (workspace, scratch, codex_home):
             path.mkdir(parents=True)
         (codex_home / "config.toml").write_text(config)
         credentials = [
@@ -108,7 +142,6 @@ def run_probes(codex, config):
             "HOME": str(home),
             "CODEX_HOME": str(codex_home),
             "CODEX_SQLITE_HOME": str(codex_home),
-            "CARGO_HOME": str(cargo),
             "GH_CONFIG_DIR": str(home / ".config/gh"),
             "TMPDIR": str(scratch),
             "TMUX_TMPDIR": os.environ["TMUX_TMPDIR"],
@@ -117,6 +150,8 @@ def run_probes(codex, config):
             "XDG_DATA_HOME": str(home / ".local/share"),
             "XDG_STATE_HOME": str(home / ".local/state"),
         }
+        if "CARGO_HOME" in os.environ:
+            env["CARGO_HOME"] = str(cargo)
         subprocess.run(["git", "init", "-q"], cwd=workspace, env=env, check=True)
         tmux = ["tmux", "-L", home.name, "-f", "/dev/null"]
         tmux_socket = Path(os.environ["TMUX_TMPDIR"]) / f"tmux-{os.getuid()}" / home.name
@@ -143,7 +178,10 @@ def run_probes(codex, config):
 if __name__ == "__main__":
     config = os.environ.pop("HOLY_CODEX_CONFIG")
     requirements = os.environ.pop("HOLY_CODEX_REQUIREMENTS")
+    if sys.argv[1:] == ["--check-seeds"]:
+        preflight_seeds(config, requirements)
+        sys.exit(0)
     check_settings(Path(os.environ["CODEX_HOME"]) / "config.toml", config,
                    reject=("sandbox_mode", "sandbox_workspace_write"))
-    check_settings(Path("/etc/codex/requirements.toml"), requirements, managed=True)
+    check_settings(REQUIREMENTS, requirements, managed=True)
     run_probes(sys.argv[1], config)

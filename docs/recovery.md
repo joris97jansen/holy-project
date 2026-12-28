@@ -8,9 +8,11 @@
 
 ## Replace a controller
 
-Restore the private SSH configuration, pinned host keys, inventory and authorized key providers. Adjust absolute `IdentityFile`, `UserKnownHostsFile` and inventory `ansible_ssh_common_args` paths for the new home. Preserve verified aliases and host pins. If the original pin is unavailable, verify the host key independently through the [provider console](installation.md#2-establish-the-host).
+Restore the reviewed project profile, private deployment TOML, private credential-reference TOML, SSH configuration, pinned host keys and authorized key providers. Keep the two private TOML files outside the checkout with mode 0600. Set `PROJECT`, `DEPLOYMENT` and `CREDENTIALS` to the recovered files. Relative controller references in the credential file resolve from its directory. Repoint them as needed, and update any absolute `IdentityFile` and `UserKnownHostsFile` paths in the restored SSH configuration. Preserve verified aliases and host pins. If the original pin is unavailable, verify the host key independently through the [provider console](installation.md#2-establish-the-host).
 
-From the trusted replacement controller, verify the host and the administrator identity before attempting maintenance. Use `ssh -F ~/.config/holy-server/ssh_config -o BatchMode=yes holy-admin 'id -un && sudo -n id'` and verify the configured IDs and storage. If no approved login works, use independent console recovery and separately authorize key replacement.
+Run `python -B scripts/holy-config.py preview --project "$PROJECT" --deployment "$DEPLOYMENT" --credentials "$CREDENTIALS"` and compare the selected configuration with your private recovery record. From the trusted replacement controller, verify the configured SSH host and administrator before maintenance. Run `ssh -F "$ssh_config" -o BatchMode=yes "$admin_alias" 'id -un && sudo -n id'` using the resolved SSH configuration path and the deployment's SSH alias, then verify the recorded resource IDs and storage identities. If no approved login works, use independent console recovery and separately authorize key replacement.
+
+For the HS13 inventory transition, restore the original private YAML inventory and the separate pinned SSH configuration. Use the explicit `INVENTORY` selector and update the documented `ansible_ssh_common_args` `-F` path. Migrate to TOML before the compatibility path retires in HS19. See [configuration migration](configuration.md#migrate-hs13).
 
 For a running dispatcher use the [pinned legacy recovery procedure](legacy-recovery.md#inspect-an-existing-deployment).
 
@@ -20,7 +22,7 @@ Use a private encrypted backup and independent password manager accessible after
 
 | Keep | Why |
 | --- | --- |
-| Exact source, controller dependency versions and private inventory | Reconstruct the controller and verify the intended host and configuration |
+| Exact source, controller dependency versions, project profile, private deployment and credential references | Reconstruct the controller and verify the intended host and configuration |
 | SSH configuration, pinned public key, both private key providers and passphrases | Restore administrator access and separate engineering access |
 | Provider account recovery, MFA, console credentials, resource IDs, host and disk identities | Verify identity without trusting a new network endpoint |
 | LUKS2 header backup, primary and recovery passphrases, mapping and filesystem UUIDs | Recover an intact encrypted disk |
@@ -32,18 +34,19 @@ Do not rely on the deployment copy to reconstruct the controller. A server snaps
 
 ## Configure server backups
 
-Use the [S3 policy example](../playbooks/files/backup-s3-policy.json) with a dedicated bucket in `eu-central-1`. Replace `BUCKET_NAME` privately. The inventory value is `s3:https://s3.eu-central-1.amazonaws.com/BUCKET_NAME/holy-server`. Apply the separate policy sections to the correct principals. Review cost and retention before creating any resources.
+Use the [S3 policy example](../playbooks/files/backup-s3-policy.json) with a dedicated bucket. Substitute the deployment's `backup.region`, `backup.bucket` and `backup.prefix` for `AWS_REGION`, `BUCKET_NAME` and `BACKUP_PREFIX`. Use the deployment's `object_lock_days` and `incomplete_upload_days` for the corresponding policy durations. Apply the separate policy sections to the correct principals after reviewing cost and retention.
 
 - Enable public access blocking, bucket-owner-enforced ownership, versioning, HTTPS and the specified Object Lock retention. Leave data expiration disabled. Old packs may still be required.
 - Keep the writer permissions boundary and policy on the server identity. Keep recovery and maintenance access off-host. Reserve version deletion for separately approved maintenance.
 - Using off-host maintenance access and `RESTIC_REPOSITORY` set to the private URI, run `restic init` **only for a new repository**. Use `restic key add` for a separate routine password. Keep the independent recovery password available off-host.
-- With `holy_backup_schedule: false` run `make backup` to install the runner. In an unrecorded root Bash session with storage unlocked, install only the routine credentials on the new host.
+- With `backup.enabled = false` run `make backup` to install the runner. In an unrecorded root Bash session with storage unlocked, install only the routine credentials on the new host.
 
 ```bash
 (
   set -e
   umask 077
   /usr/local/bin/holy-engineering-shell --check
+  # Substitute your verified deployment mount for /srv/engineering.
   dir=/srv/engineering/.holy-backup-credentials
   for name in restic-password aws-access-key-id aws-secret-access-key; do
     IFS= read -rs -p "$name: " value
@@ -58,9 +61,9 @@ Use the [S3 policy example](../playbooks/files/backup-s3-policy.json) with a ded
 )
 ```
 
-Run `sudo systemctl start holy-backup.service` and check the result and snapshot independently. Set `holy_backup_schedule: true` in the inventory and rerun `make backup`. Verify `systemctl list-timers holy-backup.timer` and `sudo systemctl status holy-backup.service holy-backup.timer`. The timer is hourly. Keep the actual URI and schedule in the protected recovery copy of the inventory. Reapplying an incomplete inventory can stop scheduled backups.
+Run `sudo systemctl start holy-backup.service` and check the result and snapshot independently. Set `backup.enabled = true` in the private deployment and rerun `make backup`. Verify `systemctl list-timers holy-backup.timer` and `sudo systemctl status holy-backup.service holy-backup.timer`. The timer follows the configured calendar. Keep the actual URI and schedule in the protected recovery copy of the private deployment. Reapplying an incomplete inventory can stop scheduled backups.
 
-The runner briefly freezes the engineering slice for local capture, checks worktree coverage and SQLite integrity, then uploads encrypted data after thaw. Review the [filter](../playbooks/files/backup-filter) when adapting a project. It excludes common credential paths but cannot recognize secrets in source or session text. Test restores periodically. Keep snapshots private.
+The runner briefly freezes the engineering slice for local capture, checks worktree coverage and SQLite integrity, then uploads encrypted data after thaw. Review the [generic filter](../playbooks/files/backup-filter) and approve any exact public fixtures through [the deployment](configuration.md#administrator-approval). It excludes common credential paths but cannot recognize secrets in source or session text. Test restores periodically. Keep snapshots private.
 
 ## Full server disaster recovery
 

@@ -1,7 +1,6 @@
 ---
 - name: Configure holy-server
   hosts: holy_server
-  remote_user: holy-admin
   become: true
   gather_facts: false
   any_errors_fatal: true
@@ -11,8 +10,8 @@
         that:
           - groups['holy_server'] == ['holy-server']
           - holy_server_id is integer and holy_server_id > 0
-          - ansible_user == 'holy-admin'
-          - ansible_port | default(22) | int == 22
+          - ansible_user == holy_admin_user
+          - ansible_port | int == holy_ssh_port
 
     - name: Verify the IPv4 SSH connection before making changes
       ansible.builtin.import_tasks: ../tasks/verify_ssh_source.yml
@@ -30,10 +29,49 @@
     - name: Confirm the host matches the supported baseline
       ansible.builtin.assert:
         that:
-          - ansible_facts['hostname'] == 'holy-server'
+          - ansible_facts['hostname'] == holy_hostname
           - ansible_facts['distribution'] == 'Ubuntu'
-          - ansible_facts['distribution_version'] == '24.04'
-          - ansible_facts['architecture'] == 'x86_64'
+          - ansible_facts['distribution_version'] == holy_image.split('-')[1]
+          - ansible_facts['architecture'] == holy_architecture
+
+    - name: Check the commissioned layout before changing the host or SSH policy
+      ansible.builtin.import_tasks: ../tasks/verify_commissioned_layout.yml
+
+    - name: Inspect the commissioned SSH accounts and storage
+      when: holy_existing_guard.stat.exists
+      block:
+        - name: Inspect the current SSH account policy
+          ansible.builtin.command:
+            argv: [/usr/sbin/sshd, -T]
+          register: holy_commissioned_sshd
+          changed_when: false
+
+        - name: Require commissioned SSH accounts to match the deployment
+          ansible.builtin.assert:
+            that:
+              - >-
+                holy_commissioned_sshd.stdout_lines | select('match', '^allowusers ') | list ==
+                ['allowusers ' ~ holy_admin_user, 'allowusers ' ~ holy_engineer_user]
+            fail_msg: Reconcile the commissioned SSH administrator and service account before applying.
+
+        - name: Check whether commissioned storage is mounted
+          ansible.builtin.command:
+            argv: [findmnt, --raw, --noheadings, --output, "MAJ:MIN", --mountpoint, "{{ holy_mountpoint }}"]
+          register: holy_commissioned_mount
+          changed_when: false
+          failed_when: holy_commissioned_mount.rc not in [0, 1]
+
+        - name: Verify commissioned disk identity without unlocking storage
+          ansible.builtin.import_tasks: ../tasks/verify_engineering_device.yml
+          vars:
+            holy_check_active_mapping: "{{ holy_commissioned_mount.rc == 0 }}"
+
+        - name: Require the active mount to be backed by the verified mapping
+          ansible.builtin.assert:
+            that:
+              - holy_commissioned_mount.stdout == (holy_mapping.stdout | from_json).blockdevices[0]['maj:min']
+            fail_msg: The commissioned mount does not use the verified engineering device.
+          when: holy_commissioned_mount.rc == 0
 
   tasks:
     - name: Install Ubuntu security and package updates
@@ -95,10 +133,12 @@
           - /usr/sbin/sshd
           - -T
           - -C
-          - "user={{ item }},host=operator,addr={{ holy_ssh_connection.stdout.split()[0] }},laddr={{ holy_ssh_connection.stdout.split()[2] }},lport=22"
+          - >-
+            {{ 'user=' ~ item ~ ',host=operator,addr=' ~ holy_ssh_connection.stdout.split()[0]
+               ~ ',laddr=' ~ holy_ssh_connection.stdout.split()[2] ~ ',lport=' ~ holy_ssh_port }}
       changed_when: false
       register: holy_effective_ssh
-      loop: [holy-admin, holy-engineer, root]
+      loop: ["{{ holy_admin_user }}", "{{ holy_engineer_user }}", root]
       no_log: true
 
     - name: Enforce the effective SSH policy
@@ -111,7 +151,7 @@
           - "'passwordauthentication no' in item.stdout_lines"
           - "'kbdinteractiveauthentication no' in item.stdout_lines"
           - "'authorizedkeysfile .ssh/authorized_keys' in item.stdout_lines"
-          - item.stdout_lines | select('match', '^allowusers ') | list == ['allowusers holy-admin', 'allowusers holy-engineer']
+          - item.stdout_lines | select('match', '^allowusers ') | list == ['allowusers ' ~ holy_admin_user, 'allowusers ' ~ holy_engineer_user]
           - "'gssapikeyexchange no' in item.stdout_lines"
           - "'disableforwarding yes' in item.stdout_lines"
           - "'trustedusercakeys none' in item.stdout_lines"
@@ -123,15 +163,15 @@
 
     - name: Restrict the administrative home to its owner
       ansible.builtin.file:
-        path: /home/holy-admin
+        path: "/home/{{ holy_admin_user }}"
         state: directory
-        owner: holy-admin
-        group: holy-admin
+        owner: "{{ holy_admin_user }}"
+        group: "{{ holy_admin_user }}"
         mode: '0700'
 
     - name: Install the dedicated admin's only SSH key
       ansible.posix.authorized_key:
-        user: holy-admin
+        user: "{{ holy_admin_user }}"
         key: "{{ holy_admin_key }}"
         exclusive: true
       no_log: true

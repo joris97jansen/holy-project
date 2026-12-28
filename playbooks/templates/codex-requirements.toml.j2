@@ -11,13 +11,15 @@ enabled = false
 
 [permissions.holy-development.filesystem]
 ":minimal" = "read"
-"~/borrowser" = "read"
+{{ ("~/" ~ holy_checkout) | to_json }} = "read"
 "~/.agents/skills" = "read"
 "{{ holy_engineer_home }}/.local/bin" = "read"
 "{{ holy_engineer_home }}/.local/opt" = "read"
+{% if holy_rustup_enabled %}
 "{{ holy_rust_proxies }}" = "read"
 "{{ holy_engineer_env.RUSTUP_HOME }}" = "read"
 "~/.cargo" = "write"
+{% endif %}
 "~/.cache/tmp" = "write"
 "/tmp/tmux-{{ holy_dev_home.stat.uid }}" = "deny"
 "~/.codex/auth.json" = "deny"

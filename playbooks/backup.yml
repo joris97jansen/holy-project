@@ -1,31 +1,25 @@
 ---
 - name: Install scheduled Restic backups for the engineering Volume
   hosts: holy_server
-  remote_user: holy-admin
   become: true
   gather_facts: false
   any_errors_fatal: true
   vars:
-    holy_volume_device: "/dev/disk/by-id/scsi-0HC_Volume_{{ holy_volume_id }}"
-    holy_mapper: /dev/mapper/holy-engineering
-    holy_mountpoint: /srv/engineering
-    holy_engineer_home: /srv/engineering/holy-engineer
-    holy_restic_version: '0.20.0'
     holy_restic_archive: "restic_{{ holy_restic_version }}_linux_amd64.bz2"
-    holy_restic_sha256: 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
     holy_restic_binary: "/usr/local/bin/restic-{{ holy_restic_version }}"
   tasks:
     - name: Require commissioned identities and the approved destination URI
       ansible.builtin.assert:
         that:
           - groups['holy_server'] == ['holy-server']
-          - ansible_user == 'holy-admin'
+          - ansible_user == holy_admin_user
           - holy_server_id is integer and holy_server_id > 0
-          - ansible_port | default(22) | int == 22
+          - ansible_port | int == holy_ssh_port
           - holy_volume_id is integer and holy_volume_id > 0
           - holy_luks_uuid is match('^[a-f0-9-]{36}$')
           - holy_filesystem_uuid is match('^[a-f0-9-]{36}$')
-          - holy_backup_repository | default('') is match('^s3:https://s3[.]eu-central-1[.]amazonaws[.]com/[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/holy-server$')
+          - holy_backup_repository | length > 0
+          - holy_backup_region | length > 0
       no_log: true
 
     - name: Verify the IPv4 SSH connection
@@ -39,8 +33,11 @@
       ansible.builtin.assert:
         that:
           - ansible_facts.distribution == 'Ubuntu'
-          - ansible_facts.distribution_version == '24.04'
-          - ansible_facts.architecture == 'x86_64'
+          - ansible_facts.distribution_version == holy_image.split('-')[1]
+          - ansible_facts.architecture == holy_architecture
+
+    - name: Check the commissioned layout before changing backup capture
+      ansible.builtin.import_tasks: ../tasks/verify_commissioned_layout.yml
 
     - name: Verify the encrypted engineering device
       ansible.builtin.import_tasks: ../tasks/verify_engineering_device.yml
@@ -53,12 +50,16 @@
       ansible.builtin.import_tasks: ../tasks/protect_legacy_deployment.yml
 
     - name: Read the guarded engineering account
-      ansible.builtin.command: getent passwd holy-engineer
+      ansible.builtin.command: "getent passwd {{ holy_engineer_user }}"
       register: holy_backup_engineer
       changed_when: false
       failed_when: >-
         holy_backup_engineer.rc != 0 or
         not holy_backup_engineer.stdout.endswith(':' ~ holy_engineer_home ~ ':/usr/local/bin/holy-engineering-shell')
+
+    - name: Verify backup credential sources before making changes
+      ansible.builtin.import_tasks: ../tasks/check-backup-credentials.yml
+      when: holy_backup_schedule
 
     - name: Install capture and verification dependencies from Ubuntu
       ansible.builtin.apt:
@@ -109,6 +110,14 @@
         group: root
         mode: '0600'
 
+    - name: Install the administrator-approved public fixture policy
+      ansible.builtin.copy:
+        content: "{{ {'checkout': holy_checkout, 'fixtures': holy_backup_fixtures} | to_json }}"
+        dest: /etc/holy-backup/public-fixtures.json
+        owner: root
+        group: root
+        mode: '0600'
+
     - name: Install the backup runner
       ansible.builtin.template:
         src: engineering-backup.sh.j2
@@ -125,11 +134,6 @@
         owner: root
         group: root
         mode: '0700'
-
-    - name: Verify the encrypted credential directory before enabling the timer
-      ansible.builtin.command: /usr/local/sbin/holy-engineering-backup --check-credentials
-      changed_when: false
-      when: holy_backup_schedule | default(false) | bool
 
     - name: Install the native backup service and timer
       ansible.builtin.template:

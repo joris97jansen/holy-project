@@ -1,0 +1,24 @@
+---
+all:
+  vars:
+    holy_server_type: cx33
+    holy_location: nbg1
+    holy_volume_gb: 100
+    holy_server_id: 71001
+    holy_firewall_id: 71002
+    holy_volume_id: 71003
+    holy_hetzner_ssh_key_id: 71004
+    holy_luks_uuid: '11111111-1111-4111-8111-111111111111'
+    holy_filesystem_uuid: '22222222-2222-4222-8222-222222222222'
+    holy_backup_repository: s3:https://s3.eu-central-1.amazonaws.com/example-hs13/holy-server
+    holy_backup_schedule: true
+    holy_admin_key: 'ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+    holy_engineer_key: 'ssh-ed25519 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
+    holy_ssh_kex: [sntrup761x25519-sha512@openssh.com]
+  children:
+    holy_server:
+      hosts:
+        holy-server:
+          ansible_host: holy-admin
+          ansible_user: holy-admin
+          ansible_ssh_common_args: "-F '/tmp/example ssh config'"

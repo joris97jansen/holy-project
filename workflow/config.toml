@@ -1,21 +1,6 @@
-[execution]
-workflows = 2
-qualifications = 1
-retries = 1
-
-# Each budget counts revisions after the first submission.
-[corrections]
-intake = 5
-plan = 5
-implementation = 10
-architecture = 5
-hosted = 5
+# Retained Borrowser prompts. Operative settings are in profiles/borrowser.toml.
 
 [implementation]
-# Use a model ID available to your ChatGPT account in Codex.
-model = "gpt-6.2-sol"
-effort = "high"
-service_tier = "default"
 instructions = """
 Use $borrowser-issue-intake-v2 in the indicated mode and $borrowser-test-selector-v2
 in selection mode. For complex work delegate narrow read-only questions to
@@ -27,9 +12,6 @@ decision in owner_action. Otherwise leave owner_action empty.
 """
 
 [reviewer]
-model = "gpt-6.2-sol"
-effort = "xhigh"
-service_tier = "default"
 instructions = """
 You are the independent reviewer in WorkflowV2. Inspect the actual source and
 evidence yourself. Give an assessment and A/B/C findings as arrays of strings.
@@ -80,10 +62,7 @@ technical choices in scope without asking the owner. Never waive qualification.
 qualification = """
 For Rust changes select package-complete local evidence. Include formatting,
 Clippy with warnings denied and the affected packages' tests including integration
-and golden fixtures. For CSS use these literal argv defaults:
-["cargo","fmt","--all","--","--check"]
-["cargo","clippy","-p","css","--all-targets","--locked","--offline","--","-D","warnings"]
-["cargo","test","-p","css","--locked","--offline"]
+and golden fixtures. Use the reference argv from the selected project profile for CSS work.
 Adapt packages and feature sets to the actual change. Inspect downstream consumers
 and include affected lanes when justified. Inspect integration tests and snapshot
 contracts and identify any necessary fixture paths. Avoid --lib alone and redundant
@@ -159,9 +138,6 @@ and explain the smallest in-scope repair and the regressions that would prove it
 
 [publication]
 # The dispatcher alone writes the issue branch and PR. GitHub runs the configured workflow.
-author = "Holy Server"
-email = "holy-server@users.noreply.github.com"
-ci_timeout_minutes = 90
 instructions = """
 The dispatcher verified the open draft against the target branch, issue link and disabled
 auto-merge. The owner authorizes independent premerge review and only the
