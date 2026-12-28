@@ -1,4 +1,7 @@
 ---
+- name: Require supported network inputs
+  ansible.builtin.import_tasks: verify_network_policy.yml
+
 - name: Read SSH connection endpoints
   ansible.builtin.command: printenv SSH_CONNECTION
   become: false
@@ -11,5 +14,5 @@
     that:
       - holy_ssh_connection.stdout.split() | length == 4
       - (holy_ssh_connection.stdout.split()[0] | ansible.utils.ipv4('address')) == holy_ssh_connection.stdout.split()[0]
-      - holy_ssh_connection.stdout.split()[3] == '22'
+      - holy_ssh_connection.stdout.split()[3] | int == holy_ssh_port
     fail_msg: Connect over IPv4 on port 22, or use the Hetzner Console to recover access.

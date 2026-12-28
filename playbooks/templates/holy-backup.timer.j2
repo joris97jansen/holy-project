@@ -1,8 +1,8 @@
 [Unit]
-Description=Hourly engineering backup
+Description=Scheduled engineering backup
 
 [Timer]
-OnCalendar=hourly
+OnCalendar={{ holy_backup_calendar }}
 Persistent=true
 AccuracySec=1min
 

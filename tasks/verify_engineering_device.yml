@@ -20,30 +20,34 @@
       - holy_luks.stdout | regex_findall('(?m)^\s+PBKDF:\s+(\S+)$') | unique | list == ['argon2id']
   no_log: true
 
-- name: Read the active cryptsetup mapping
-  ansible.builtin.command: cryptsetup status holy-engineering
-  register: holy_crypt_status
-  changed_when: false
+- name: Verify the active mapping and filesystem when required
+  when: holy_check_active_mapping | default(true)
+  block:
+    - name: Read the active cryptsetup mapping
+      ansible.builtin.command:
+        argv: [cryptsetup, status, "{{ holy_mapper_name }}"]
+      register: holy_crypt_status
+      changed_when: false
 
-- name: Require the mapping to back onto the approved device
-  ansible.builtin.assert:
-    that:
-      - holy_crypt_status.stdout is search('(?m)^\s+device:\s+' ~ (holy_disk.stdout | regex_escape) ~ '$')
-      - holy_crypt_status.stdout is search('(?m)^\s+type:\s+LUKS2$')
+    - name: Require the mapping to back onto the approved device
+      ansible.builtin.assert:
+        that:
+          - holy_crypt_status.stdout is search('(?m)^\s+device:\s+' ~ (holy_disk.stdout | regex_escape) ~ '$')
+          - holy_crypt_status.stdout is search('(?m)^\s+type:\s+LUKS2$')
 
-- name: Inspect the unlocked mapping
-  ansible.builtin.command:
-    argv: [lsblk, --nodeps, --json, --output, "TYPE,FSTYPE,UUID,MAJ:MIN", "{{ holy_mapper }}"]
-  register: holy_mapping
-  changed_when: false
-  no_log: true
+    - name: Inspect the unlocked mapping
+      ansible.builtin.command:
+        argv: [lsblk, --nodeps, --json, --output, "TYPE,FSTYPE,UUID,MAJ:MIN", "{{ holy_mapper }}"]
+      register: holy_mapping
+      changed_when: false
+      no_log: true
 
-- name: Require the recorded LUKS device's ext4 mapper and filesystem UUID
-  vars:
-    holy_block: "{{ (holy_mapping.stdout | from_json).blockdevices | first }}"
-  ansible.builtin.assert:
-    that:
-      - holy_block.type == 'crypt'
-      - holy_block.fstype == 'ext4'
-      - holy_block.uuid == holy_filesystem_uuid
-  no_log: true
+    - name: Require the recorded LUKS device's ext4 mapper and filesystem UUID
+      vars:
+        holy_block: "{{ (holy_mapping.stdout | from_json).blockdevices | first }}"
+      ansible.builtin.assert:
+        that:
+          - holy_block.type == 'crypt'
+          - holy_block.fstype == 'ext4'
+          - holy_block.uuid == holy_filesystem_uuid
+      no_log: true

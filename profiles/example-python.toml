@@ -1,0 +1,53 @@
+schema_version = 1
+id = "example-python"
+
+[repository]
+host = "github.com"
+owner = "example-coop"
+name = "status-reporter"
+id = 102
+base_branch = "trunk"
+
+[workflow]
+id = "status-reporter-issue"
+version = "1.0.0"
+branch_prefix = "work/"
+
+[roles.engineer]
+provider_slot = "codex"
+model = "example-engineer-model"
+effort = "medium"
+service_tier = "default"
+
+[roles.reviewer]
+provider_slot = "codex"
+model = "example-reviewer-model"
+effort = "high"
+service_tier = "default"
+
+[policy]
+allowed_paths = ["src/", "tests/"]
+max_active_issues = 1
+max_qualifications = 1
+retry_limit = 1
+
+[validation]
+strategy = "fixed"
+command_timeout_seconds = 120
+reference_commands = [["python3", "-m", "unittest", "discover", "-s", "tests"]]
+
+[ci]
+contract = "actions"
+workflow_file = "tests.yml"
+workflow_id = 203
+app_id = 3001
+required_checks = ["Python tests"]
+provenance_job = "Python tests"
+timeout_seconds = 900
+
+[ci.artifacts]
+integration = "holy-integration"
+
+[publication]
+mode = "disabled"
+merge_owner = "example-coop"

@@ -1,0 +1,9 @@
+---
+- name: Require the supported reference network policy before host or provider changes
+  ansible.builtin.assert:
+    that:
+      - holy_ssh_port == 22
+      - holy_ssh_ipv4_cidr == '0.0.0.0/0'
+      - holy_public_ipv4
+      - holy_public_ipv6
+    fail_msg: HS14 apply requires public IPv4 and IPv6 with the reference IPv4 TCP 22 ingress policy.

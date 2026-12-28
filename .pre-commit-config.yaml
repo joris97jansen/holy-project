@@ -6,5 +6,5 @@ repos:
         name: Keep deployment files out of Git
         entry: scripts/ansible-vault-encryption-check.sh
         language: system
-        files: '^(\.ssh/|vars/|group_vars/|inventory/(?!example\.yml$)|(.*/)?(target\.json|ssh_config|known_hosts)$)'
+        files: '^(\.ssh/|vars/|group_vars/|inventory/(?!(?:example\.yml|(?:hetzner|existing-linux|credentials)\.example\.toml)$)|(.*/)?(target\.json|credentials\.toml|deployment\.toml|ssh_config|known_hosts)$)'
         stages: [pre-commit]

@@ -3,7 +3,7 @@ disable_root: true
 allow_public_ssh_keys: false
 ssh_pwauth: false
 users:
-  - name: holy-admin
+  - name: {{ holy_admin_user | to_json }}
     shell: /bin/bash
     lock_passwd: true
     sudo: 'ALL=(ALL:ALL) NOPASSWD:ALL'

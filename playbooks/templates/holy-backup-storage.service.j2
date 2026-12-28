@@ -1,6 +1,6 @@
 [Unit]
 Description=Verify storage and credential sources for the engineering backup
-After=srv-engineering.mount
+After={{ holy_mount_unit }}
 
 [Service]
 Type=oneshot

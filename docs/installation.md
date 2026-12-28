@@ -12,27 +12,36 @@ python3.13 -m venv .venv
 make deps
 make check
 umask 077
-export INVENTORY="$HOME/.config/holy-server/inventory.yml"
-mkdir -p "$HOME/.config/holy-server"
-cp -n inventory/example.yml "$INVENTORY"
+cfg="$HOME/.config/holy"
+mkdir -p "$cfg"
+cp -n inventory/hetzner.example.toml "$cfg/deployment.toml"
+cp -n inventory/credentials.example.toml "$cfg/credentials.toml"
+export PROJECT="$PWD/profiles/borrowser.toml"
+export DEPLOYMENT="$cfg/deployment.toml"
+export CREDENTIALS="$cfg/credentials.toml"
+ssh_config="$cfg/ssh config"
+python -B scripts/holy-config.py preview \
+  --project "$PROJECT" --deployment "$DEPLOYMENT" --credentials "$CREDENTIALS"
 ```
 
-Complete the private [host configuration](configuration.md) before deploying. Choose a dedicated Hetzner project with independent console access and account recovery. Generate two passphrase-protected keys with `ssh-keygen -t ed25519`, one each for `~/.ssh/holy-admin` and `~/.ssh/holy-engineer`. Back them up securely. Register only the admin public key with Hetzner. Put both public keys and the registered key ID in the private inventory.
+Replace the synthetic values with your private [host configuration](configuration.md). For initial provisioning, omit the unallocated server, firewall and volume IDs. Set the credential reference's `token_env` to `HCLOUD_TOKEN` for the commands below. Choose a dedicated Hetzner project with independent console access and account recovery. Generate two passphrase-protected Ed25519 keys, one for the administrator and one for the service user. Register only the admin public key with Hetzner. Put its key ID in the deployment and both public key paths in the credential references.
+
+Throughout this guide, commands using `holy-admin`, `holy-engineer`, `holy-engineering`, or `/srv/engineering` illustrate the HS13 layout. Substitute the corresponding configured admin user and SSH alias, service user and SSH alias, mapper, and mount point in operator commands. The private SSH configuration must agree with the deployment's admin alias and user.
 
 ## 2. Establish the host
 
-Review the cost, placement, capacity and public IPv4 TCP/22 ingress. Use the inventory's fixed host aliases. Supply a project-scoped read/write `HCLOUD_TOKEN` privately in the controller environment for creation.
+Review the cost, placement, capacity and public IPv4 TCP/22 ingress. Use the configured host aliases. Supply a project-scoped read/write `HCLOUD_TOKEN` privately in the controller environment for creation.
 
 ```sh
-make provision ARGS='-e holy_create=true'
+make provision CREATE=1
 unset HCLOUD_TOKEN
 ```
 
-Match the server, firewall and volume IDs in the Console. Save them in the inventory. Use `make provision` with a read-only token for subsequent audits. After an interruption inspect existing resources before attempting creation again.
+Match the server, firewall and volume IDs in the Console. Save them in the private deployment file. Use `make provision` with a read-only token for subsequent audits. After an interruption inspect existing resources before attempting creation again.
 
-From the authenticated [Hetzner console](https://docs.hetzner.com/cloud/servers/getting-started/vnc-console/), establish a recovery password for `holy-admin`, test a separate console login with `sudo -n id` and lock any temporary root password. Obtain the host key independently using `cat /etc/ssh/ssh_host_ed25519_key.pub` and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Put `holy-server-hs2 ssh-ed25519 BASE64_FROM_CONSOLE` in `~/.config/holy-server/known_hosts`. Compare its fingerprint with `ssh-keygen -lf ~/.config/holy-server/known_hosts`.
+From the authenticated [Hetzner console](https://docs.hetzner.com/cloud/servers/getting-started/vnc-console/), establish a recovery password for `holy-admin`, test a separate console login with `sudo -n id` and lock any temporary root password. Obtain the host key independently using `cat /etc/ssh/ssh_host_ed25519_key.pub` and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Put `holy-server-hs2 ssh-ed25519 BASE64_FROM_CONSOLE` in `~/.config/holy/known_hosts`. Compare its fingerprint with `ssh-keygen -lf ~/.config/holy/known_hosts`.
 
-Create `~/.config/holy-server/ssh_config` from this example. Replace the address and adjust key paths. Put `ansible_ssh_common_args: '-F /absolute/path/to/ssh_config'` beside `ansible_host` in the private inventory.
+Set the guide's ssh_config variable to the same path as the private OpenSSH configuration in `ssh.config_file`. Replace the address, account names, aliases, and key paths. Use your chosen host-key alias consistently in the pinned known-hosts file.
 
 ```sshconfig
 Host holy-admin
@@ -44,7 +53,7 @@ Host holy-engineering
 Host holy-admin holy-engineering
   HostName SERVER_PUBLIC_IPV4
   HostKeyAlias holy-server-hs2
-  UserKnownHostsFile ~/.config/holy-server/known_hosts
+  UserKnownHostsFile ~/.config/holy/known_hosts
   GlobalKnownHostsFile /dev/null
   HostKeyAlgorithms ssh-ed25519
   StrictHostKeyChecking yes
@@ -56,16 +65,16 @@ Host holy-admin holy-engineering
 Load the admin key with `ssh-add ~/.ssh/holy-admin`. Keep the console open while checking a new login and applying the host firewall.
 
 ```sh
-ssh -F ~/.config/holy-server/ssh_config holy-admin 'id -un && sudo -n id'
-make configure ARGS='-e holy_console_verified=true'
-ssh -F ~/.config/holy-server/ssh_config holy-admin 'sudo ufw status verbose'
+ssh -F "$ssh_config" holy-admin 'id -un && sudo -n id'
+make configure CONSOLE_VERIFIED=1
+ssh -F "$ssh_config" holy-admin 'sudo ufw status verbose'
 ```
 
 Verify a new pinned key login succeeds and root SSH, password authentication and an untrusted host key fail. Keep the console available for recovery.
 
 ## 3. Initialize encrypted storage once
 
-Use only the exact, newly created raw Volume recorded in the inventory.
+Use only the exact, newly created raw Volume recorded in the private deployment.
 Independently match its numeric ID, current attachment and size in Hetzner
 Console. On admin SSH, open a root Bash session with `sudo -i`.
 Use the following block only after explicit initialization approval for that
@@ -105,9 +114,9 @@ ID. It exits the subshell on a failed check or if any signature is detected.
 )
 ```
 
-Enter secrets only at the cryptsetup prompts. Test the separate recovery passphrase. Back up the LUKS2 header off-host using `cryptsetup luksHeaderBackup`. Record the volume ID and both UUIDs independently and fill in the private inventory. On interruption inspect the existing header, mapping and filesystem before continuing. Never repeat formatting to repair an existing installation.
+Enter secrets only at the cryptsetup prompts. Test the separate recovery passphrase. Back up the LUKS2 header off-host using `cryptsetup luksHeaderBackup`. Record the volume ID and both UUIDs independently and fill in the private deployment. On interruption inspect the existing header, mapping and filesystem before continuing. Never repeat formatting to repair an existing installation.
 
-From the controller run `make storage` then `make development`. The playbooks verify the mount, provision the engineering home and install the development tools. Confirm `holy-engineer` has no sudo grant. Log in using `ssh -F ~/.config/holy-server/ssh_config holy-engineering`. In a private terminal run `codex login --device-auth` then `codex login status` using the subscription account. Confirm included allowance, zero spendable credits and disabled automatic reload.
+From the controller run `make storage` then `make development`. The playbooks verify the mount, provision the engineering home and install the development tools. Confirm `holy-engineer` has no sudo grant. Log in using `ssh -F "$ssh_config" holy-engineering`. In a private terminal run `codex login --device-auth` then `codex login status` using the subscription account. Confirm included allowance, zero spendable credits and disabled automatic reload.
 
 ## 4. Verify the host and configure backups
 

@@ -32,14 +32,19 @@ __pycache__/
 *.retry
 .DS_Store
 
-# Keep only the public inventory example in Git.
+# Keep only the named public examples in Git.
 inventory/*
 !inventory/example.yml
+!inventory/hetzner.example.toml
+!inventory/existing-linux.example.toml
+!inventory/credentials.example.toml
 
 # Private deployment files and recovery material
 /vars/
 /group_vars/
 target.json
+credentials.toml
+deployment.toml
 known_hosts
 ssh_config
 *.luks2-header

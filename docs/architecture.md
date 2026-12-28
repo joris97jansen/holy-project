@@ -1,13 +1,14 @@
 # Architecture
 
-Holy uses a trusted controller with Ansible and a separately administered Ubuntu server. The controller reads the operator's private inventory and uses pinned SSH host keys with separate administrator and engineering identities. Hetzner is the reference provider. The encrypted volume houses the unprivileged engineering account and the private backup staging area.
+Holy uses a trusted controller with Ansible and a separately administered Ubuntu server. The controller resolves a project profile and private deployment and credential references and uses pinned SSH host keys with separate administrator and engineering identities. Hetzner is the reference provider. The encrypted volume houses the unprivileged engineering account and the private backup staging area.
 
 | Path | Responsibility |
 | --- | --- |
-| `inventory/` | Public example for the host, storage, backup and SSH settings. Operators keep actual values outside Git. |
+| `config/` and `profiles/` | Versioned schema, release defaults and explicit project policy. |
+| `inventory/` | Synthetic deployment and credential-reference examples. Actual settings stay outside Git. |
 | `playbooks/` and `tasks/` | Provisioning and host checks, SSH and firewall hardening, verified storage, manual development tools, and scheduled backup. |
 | `playbooks/templates/` and `playbooks/files/` | Managed system configuration, guarded shell, backup unit and timer, capture filter and example S3 policy. |
-| `scripts/` | Backup capture and Git coverage checks, installed development sandbox probes, and local regression tests. |
+| `scripts/` | Configuration validation and projections, backup capture and Git coverage, sandbox probes and local tests. |
 | `workflow/` | Engineering principles, role and model configuration, skills, references and specialist definitions. |
 
 ## Infrastructure and recovery

@@ -7,7 +7,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 AuthorizedKeysFile .ssh/authorized_keys
-AllowUsers holy-admin holy-engineer
+AllowUsers {{ holy_admin_user }} {{ holy_engineer_user }}
 DisableForwarding yes
 PermitUserEnvironment no
 PermitUserRC no
