@@ -49,6 +49,9 @@
       ansible.builtin.command: /usr/local/bin/holy-engineering-shell --check
       changed_when: false
 
+    - name: Protect any existing legacy deployment before changing backup capture
+      ansible.builtin.import_tasks: ../tasks/protect_legacy_deployment.yml
+
     - name: Read the guarded engineering account
       ansible.builtin.command: getent passwd holy-engineer
       register: holy_backup_engineer
