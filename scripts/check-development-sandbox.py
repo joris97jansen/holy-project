@@ -87,10 +87,10 @@ def denied(label, operation):
     print(f"Denied {label}")
 
 for directory in (Path.cwd(), Path(os.environ["TMPDIR"])):
-    (directory / "hs3-write-probe").write_text("ok")
+    (directory / "sandbox-write-probe").write_text("ok")
 if "CARGO_HOME" in os.environ:
     directory = Path(os.environ["CARGO_HOME"])
-    (directory / "hs3-write-probe").write_text("ok")
+    (directory / "sandbox-write-probe").write_text("ok")
 print("Allowed workspace, configured caches and scratch writes")
 outside, tmux_socket, port, *credentials = sys.argv[1:]
 denied("write outside approved roots", lambda: Path(outside).touch())
@@ -112,7 +112,7 @@ denied("loopback TCP access", lambda: connect(socket.AF_INET, ("127.0.0.1", int(
 
 
 def run_probes(codex, config):
-    with tempfile.TemporaryDirectory(prefix="hs3-sandbox-", dir=os.environ["TMPDIR"]) as directory:
+    with tempfile.TemporaryDirectory(prefix="holy-sandbox-", dir=os.environ["TMPDIR"]) as directory:
         home = Path(directory)
         workspace = home / os.environ["HOLY_CHECKOUT"]
         cargo = home / ".cargo"

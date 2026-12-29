@@ -11,21 +11,18 @@
       "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
       "description": "use a lowercase UUID in 8-4-4-4-12 hexadecimal format"
     },
-    "specialist": {
+    "service_tier": {"type": "string","pattern": "^[a-z][a-z0-9_-]*$"},
+    "role": {
       "type": "object",
       "properties": {
-        "inherit": {"enum": ["engineer","reviewer"]},
-        "provider_slot": {"type": "string","pattern": "^[a-z][a-z0-9_-]*$"},
+        "provider": {"type": "string","pattern": "^[a-z][a-z0-9_-]*$"},
         "model": {"type": "string","pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
         "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
-        "service_tier": {"$ref": "#/$defs/service_tier"},
-        "enabled": {"type": "boolean"},
-        "max_invocations": {"type": "integer","minimum": 0}
+        "service_tier": {"$ref": "#/$defs/service_tier"}
       },
-      "required": ["enabled","max_invocations"],
+      "required": ["provider","model","effort","service_tier"],
       "additionalProperties": false
     },
-    "service_tier": {"type": "string","pattern": "^[a-z][a-z0-9_-]*$"},
     "project": {
       "type": "object",
       "properties": {
@@ -47,83 +44,46 @@
           "type": "object",
           "properties": {
             "id": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
-            "version": {"type": "string","minLength": 1,"pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
             "branch_prefix": {"type": "string","minLength": 1},
-            "engineering": {"type": "string","minLength": 1},
-            "guide": {"type": "string","minLength": 1},
-            "role_prompts": {"type": "string","minLength": 1},
             "project_rules": {"type": "string","minLength": 1},
             "skills": {"type": "array","uniqueItems": true,"items": {
-              "enum": ["borrowser-issue-intake-v2","borrowser-test-selector-v2","borrowser-architecture-review-v2","borrowser-review-packet-v2"]
+              "type": "string","pattern": "^[a-z][a-z0-9-]*$"
             }}
           },
-          "required": ["id","version","branch_prefix"],
+          "required": ["id","branch_prefix"],
           "additionalProperties": false
         },
         "roles": {
           "type": "object",
           "properties": {
-            "engineer": {
-              "type": "object",
-              "properties": {
-                "provider_slot": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
-                "model": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
-                "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
-                "service_tier": {"$ref": "#/$defs/service_tier"}
-              },
-              "required": ["provider_slot","model","effort","service_tier"],
-              "additionalProperties": false
-            },
-            "reviewer": {
-              "type": "object",
-              "properties": {
-                "provider_slot": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"},
-                "model": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9./:_-]*$"},
-                "effort": {"enum": ["none","minimal","low","medium","high","xhigh"]},
-                "service_tier": {"$ref": "#/$defs/service_tier"}
-              },
-              "required": ["provider_slot","model","effort","service_tier"],
-              "additionalProperties": false
-            }
+            "engineer": {"$ref": "#/$defs/role"},
+            "reviewer": {"$ref": "#/$defs/role"}
           },
           "required": ["engineer","reviewer"],
           "additionalProperties": false
-        },
-        "specialists": {
-          "type": "object",
-          "propertyNames": {"enum": ["architecture_scout","spec_conformance","regression_reviewer"]},
-          "additionalProperties": {"$ref": "#/$defs/specialist"}
         },
         "policy": {
           "type": "object",
           "properties": {
             "allowed_paths": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
-            "max_active_issues": {"type": "integer","minimum": 1,"maximum": 1},
-            "max_qualifications": {"type": "integer","minimum": 1,"maximum": 1},
-            "retry_limit": {"type": "integer","minimum": 0},
-            "specialist_limit": {"type": "integer","minimum": 0},
-            "evidence_request_limit": {"type": "integer","minimum": 0},
             "correction_limits": {
               "type": "object",
               "properties": {
                 "intake": {"type": "integer","minimum": 0},
                 "plan": {"type": "integer","minimum": 0},
                 "implementation": {"type": "integer","minimum": 0},
-                "architecture": {"type": "integer","minimum": 0},
-                "hosted": {"type": "integer","minimum": 0}
+                "architecture": {"type": "integer","minimum": 0}
               },
-              "required": ["intake","plan","implementation","architecture","hosted"],
+              "required": ["intake","plan","implementation","architecture"],
               "additionalProperties": false
             }
           },
-          "required": ["allowed_paths","max_active_issues","max_qualifications","retry_limit"],
+          "required": ["allowed_paths","correction_limits"],
           "additionalProperties": false
         },
         "validation": {
           "type": "object",
           "properties": {
-            "strategy": {"enum": ["fixed","reviewed-plan"]},
-            "command_timeout_seconds": {"type": "integer","minimum": 1},
             "reference_commands": {
               "type": "array",
               "items": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": false},
@@ -131,7 +91,7 @@
               "uniqueItems": true
             }
           },
-          "required": ["strategy","command_timeout_seconds","reference_commands"],
+          "required": ["reference_commands"],
           "additionalProperties": false
         },
         "development": {
@@ -156,67 +116,9 @@
           "properties": {"public_fixtures": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 0,"uniqueItems": true}},
           "required": ["public_fixtures"],
           "additionalProperties": false
-        },
-        "ci": {
-          "type": "object",
-          "properties": {
-            "contract": {"enum": ["actions","borrowser"]},
-            "workflow_file": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*\\.ya?ml$"},
-            "workflow_id": {"type": "integer","minimum": 1},
-            "app_id": {"type": "integer","minimum": 1},
-            "required_checks": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
-            "timeout_seconds": {"type": "integer","minimum": 1},
-            "provenance_job": {"type": "string","minLength": 1},
-            "qualification_gate": {"type": "string","minLength": 1},
-            "allowed_skipped_jobs": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 0,"uniqueItems": true},
-            "qualification_jobs": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
-            "required_steps": {
-              "type": "object",
-              "additionalProperties": {"type": "array","items": {"type": "string","minLength": 1},"minItems": 1,"uniqueItems": true},
-              "propertyNames": {"type": "string","minLength": 1}
-            },
-            "artifacts": {
-              "type": "object",
-              "properties": {
-                "integration": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "streaming_integration": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "streaming_head": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "css_instrumented": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "aj9_debug": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "aj9_release": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "aj10_debug": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "aj10_release": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"},
-                "ag2": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]*$"}
-              },
-              "required": [],
-              "additionalProperties": false
-            }
-          },
-          "required": [
-            "contract",
-            "workflow_file",
-            "workflow_id",
-            "app_id",
-            "required_checks",
-            "timeout_seconds",
-            "provenance_job",
-            "artifacts"
-          ],
-          "additionalProperties": false
-        },
-        "publication": {
-          "type": "object",
-          "properties": {
-            "mode": {"enum": ["disabled","owner-review"]},
-            "merge_owner": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9-]*$"},
-            "commit_author": {"type": "string","minLength": 1},
-            "commit_email": {"type": "string","minLength": 1}
-          },
-          "required": ["mode","merge_owner"],
-          "additionalProperties": false
         }
       },
-      "required": ["schema_version","id","repository","workflow","roles","policy","validation","ci","publication"],
+      "required": ["schema_version","id","repository","workflow","roles","policy","validation"],
       "additionalProperties": false
     },
     "deployment": {
@@ -289,11 +191,6 @@
           "required": ["checkout"],
           "additionalProperties": false
         },
-        "provider_instances": {
-          "type": "object",
-          "additionalProperties": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$"},
-          "propertyNames": {"type": "string","minLength": 1,"pattern": "^[a-z][a-z0-9_-]*$"}
-        },
         "development": {
           "type": "object",
           "properties": {"requirements_sha256": {"type": "string","minLength": 1,"pattern": "^[0-9a-f]{64}$"}},
@@ -354,7 +251,7 @@
           "additionalProperties": false
         }
       },
-      "required": ["schema_version","project","kind","host","network","storage","paths","provider_instances"],
+      "required": ["schema_version","project","kind","host","network","storage","paths"],
       "additionalProperties": false
     },
     "credentials": {
@@ -381,19 +278,6 @@
           "type": "object",
           "properties": {"source": {"enum": ["protected-systemd-files"]}},
           "required": ["source"],
-          "additionalProperties": false
-        },
-        "publication": {
-          "type": "object",
-          "properties": {
-            "host": {"type": "string","minLength": 1,"pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$"},
-            "owner": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9][A-Za-z0-9-]*$"},
-            "name": {"type": "string","minLength": 1,"pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"},
-            "repository_id": {"type": "integer","minimum": 1},
-            "base_branch": {"type": "string","minLength": 1},
-            "branch_prefix": {"type": "string","minLength": 1}
-          },
-          "required": ["host","owner","name","repository_id","base_branch","branch_prefix"],
           "additionalProperties": false
         }
       },

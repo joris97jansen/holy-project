@@ -12,10 +12,6 @@ Restore the reviewed project profile, private deployment TOML, private credentia
 
 Run `python -B scripts/holy-config.py preview --project "$PROJECT" --deployment "$DEPLOYMENT" --credentials "$CREDENTIALS"` and compare the selected configuration with your private recovery record. From the trusted replacement controller, verify the configured SSH host and administrator before maintenance. Run `ssh -F "$ssh_config" -o BatchMode=yes "$admin_alias" 'id -un && sudo -n id'` using the resolved SSH configuration path and the deployment's SSH alias, then verify the recorded resource IDs and storage identities. If no approved login works, use independent console recovery and separately authorize key replacement.
 
-For the HS13 inventory transition, restore the original private YAML inventory and the separate pinned SSH configuration. Use the explicit `INVENTORY` selector and update the documented `ansible_ssh_common_args` `-F` path. Migrate to TOML before the compatibility path retires in HS19. See [configuration migration](configuration.md#migrate-hs13).
-
-For a running dispatcher use the [pinned legacy recovery procedure](legacy-recovery.md#inspect-an-existing-deployment).
-
 ## Keep independently recoverable
 
 Use a private encrypted backup and independent password manager accessible after loss of **both** machines. Test retrieval on another trusted device. Keep keys separate from encrypted data.
@@ -80,4 +76,16 @@ Inspect `engineering/` and the managed Codex policy copy in `operations/requirem
 
 On an authorized replacement host, establish verified storage and the engineering account first. Restore `engineering/` to the verified engineering home while sessions and the backup timer are stopped. Confirm original owner and permissions, then compare the captured managed policy with the reviewed Ansible policy. Restore the required identity and repository access separately. Verify Git, sessions and a fresh backup before restoring the normal schedule.
 
-For snapshots containing `operations/hs5/`, use the [legacy disaster procedure](legacy-recovery.md#restore-or-recover-a-stopped-deployment). The current playbooks preserve legacy installations by refusing to replace their development policy or backup capture.
+## Legacy deployments
+
+If an installed dispatcher, retained state or a snapshot containing
+`operations/hs5/` is present, preserve the original installation and use the
+[archived recovery runbook](https://github.com/joris97jansen/holy-project/blob/36702e28a1d058c5cf941a4bebb1ba2a27fd2580/docs/legacy-recovery.md).
+The runbook points to the pinned dispatcher source and includes read-only
+inspection and isolated restore instructions. Verify that the source and
+configuration match the installed release, including any operator patches.
+Keep the original runtime records, keys and unfinished work recoverable. Keep
+workers stopped if the source, state or last operation is uncertain.
+
+The development and backup playbooks refuse to replace the policy or capture
+runner when legacy installation or state paths are present.

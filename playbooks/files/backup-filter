@@ -1,4 +1,4 @@
-# HS3 credential stores and common private-key files, at any depth.
+# Credential stores and common private-key files, at any depth.
 # The offline checkout validator also checks unanchored basename exclusions.
 - .ssh/
 - .aws/

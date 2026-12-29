@@ -1,6 +1,6 @@
 # Host operations
 
-Use the configured administrator SSH connection with a verified host key. The commands below illustrate the HS13 mount and mapper. Substitute the private deployment's verified mount, mapper and volume ID. Keep a working provider console login available for SSH, firewall and storage changes. Use [the legacy recovery procedure](legacy-recovery.md) for a dispatcher deployment.
+Use the configured administrator SSH connection with a verified host key. The commands below illustrate the reference mount and mapper. Substitute the private deployment's verified mount, mapper and volume ID. Keep a working provider console login available for SSH, firewall and storage changes. Use [the legacy recovery procedure](recovery.md#legacy-deployments) for a dispatcher deployment.
 
 ## Resource and storage checks
 

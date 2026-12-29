@@ -1,24 +1,25 @@
 ---
 name: borrowser-architecture-review-v2
-description: Read-only adversarial review of a complete Borrowser local candidate or committed PR against its approved base and plan, covering professional Rust browser-engine semantics, architecture, invariants, safety and validation.
+description: Assess or independently review a Borrowser candidate against its issue, base, plan and validation evidence.
 ---
 
-# Independent local architecture review
+# Borrowser architecture review
 
-Review only. Use `$borrowser-test-selector-v2` to audit evidence and request missing checks through the trusted runner. The engineer uses this for architecture assessment. Only the separate persistent reviewer grants independent approval. Use `$borrowser-review-packet-v2` for source identity and evidence export. Inspect the complete candidate against the pinned approved base, including branch commits, staged, unstaged, new/untracked, deleted, renamed and mode-changed paths. Verify scope and actual contents beyond `git diff` or HEAD and distinguish unrelated local work. If base or candidate identity is ambiguous, block qualification.
+Inspect the complete diff against the verified base, including untracked
+files. The engineer assesses the architecture. A separate read-only reviewer
+verifies the findings independently.
 
-## Review for real defects
-- Map every issue acceptance criterion and approved decision to the actual implementation and direct test evidence. Trace real execution from entry to output, including error/early return/cancellation paths and cross-subsystem handoffs. Check the established owner rather than enforcing a generic architecture pattern. No duplicated source of truth, leaky parser/network/CSS/layout/paint boundaries or business logic inserted in test/debug tooling. New abstractions need a demonstrated current requirement; do not demand hypothetical extensibility.
-- Check applicable browser standards and current supported scope (HTML/DOM/encoding, URL/origin/base, Fetch/HTTP/TLS, CSS parsing/cascade/layout/paint/input, event/runtime as relevant). Cite specific sections and existing contracts. Preserve typed identities, ordering, state transitions, metadata, semantics and failure distinctions; examine malformed input, boundaries and deterministic output. A reference-engine observation is evidence, not automatically a standard; unsupported behavior must be explicit, never disguised as success.
-- Review Rust correctness: ownership and borrowing/lifetimes, state/type modeling, checked arithmetic, fallibility/error propagation, allocation/copying and algorithmic cost, bounded resource consumption, `unsafe` safety justification, FFI/platform behavior, concurrency and cancellation where relevant. Look for release-only differences, feature gating, nondeterministic map iteration or clocks, hidden panics and accidental resource leaks. Don't introduce a new framework to solve a localized issue. Style-only preferences are not blockers.
-- Treat untrusted browser inputs as hostile; verify actual resource caps and enforcement paths, trust/origin/redirect boundaries, no bypass on fallback/error, safe cleanup and documented exclusions. For tooling/AWS, validate ownership, identity, credential hygiene, cost/timeout and lifecycle evidence, with exact disposal confirmation; never delete shared resources. Reject undocumented changes to dependency pins, vendor code or fixture expectations unless justified, reviewed and tested.
-- Test review: use `$borrowser-test-selector-v2` to audit L1–L4 coverage. Check representative regression tests would catch the defect, positive/negative/boundary cases, deterministic fixtures and actual integration coverage, matching baseline comparisons, native/release/feature paths where relevant, conformance limits and actual test counts/exit statuses. Distinguish pending hosted checks from local readiness. Don't waive required failures or accept snapshot updates that mask bugs. Verify applicable AWS need and cleanup status.
-- Docs/contract review: confirm semantic contract changes are explicit, deliberate exclusions match supported behavior, and `docs/engine-feature-gap-tracker.md` reflects only genuinely changed gap status. Do not require ceremonial docs edits for unchanged contracts. Check no unrelated refactors or AI workflow files.
+- Trace normal entry points, error paths and subsystem handoffs. Check browser
+  semantics, established ownership, supported gaps and applicable standards.
+- Check Rust types, ownership, fallibility, resource bounds, cancellation,
+  concurrency and platform differences where relevant. Verify that hostile
+  inputs and error paths respect existing security boundaries.
+- Check that deterministic coverage would catch the reported defect, including
+  affected feature and integration paths. Inspect actual command outcomes and
+  expected test counts. Use the Borrowser test selector for evidence gaps.
+- Verify that contracts and the feature-gap tracker reflect material changes.
+  Identify unnecessary complexity, duplicated behavior and scope drift.
 
-## Optional specialist evidence and report
-Specialists are disabled by default. For a concrete evidence gap, request only the relevant enabled specialist through the qualified trusted workflow route, within the role and issue budgets. Bind the question to the exact candidate. Inspect the code independently and reconcile any actual findings. The reviewer can approve fully evidenced work without specialists. Report in priority order:
-1. A — confirmed blocker: precise path/symbol/line, evidence, reproduction or failed invariant, impact and smallest in-scope fix.
-2. B — material uncertainty: what cannot be established, why it matters and exact next evidence needed. Missing required evidence blocks readiness, but is not a confirmed defect.
-3. C — optional later improvement: genuinely independent outcome, reason to defer; not a new issue for every implementation step. No automatic issue creation.
-4. Short architecture explanation, criterion/invariant coverage, scope/doc/gap tracker status, L1–L4/AWS evidence, actual candidate/base identity, residual risk and source limitations.
-5. In the engineer's technical assessment report `READY FOR EXTERNAL REVIEW / NEEDS FIXES / BLOCKED` with a concise shortcut check. The independent reviewer returns the workflow verdict `APPROVE / REVISE / REQUEST_EVIDENCE / BLOCKED` bound to the exact candidate and reviewed evidence. Return findings through the active stage for correction by the original engineer.
+Give findings with evidence, impact and the smallest sufficient correction.
+Distinguish required corrections, missing evidence and optional improvements.
+The independent reviewer records the verdict and the exact candidate reviewed.

@@ -8,8 +8,8 @@ Use GitHub's private vulnerability reporting option when enabled. Otherwise ask 
 
 - Treat administrator SSH and controller configuration as privileged. Verify host keys independently. Use distinct administrator and engineering identities. The engineering account must have no sudo grant.
 - Keep inventories, target settings, Vault data, recovery archives, host trust, account state and private operator records outside Git. Ignore rules and hooks cannot protect material already in history. Scan both the proposed tree and all refs before publishing.
-- Restrict publication access to one repository. Keep branch rules active and auto-merge disabled. Only the repository owner authorizes a merge. A stolen write-capable credential can bypass workflow restrictions.
-- Keep credentials out of issue text, source, prompts, process arguments, service logs and agent-accessible directories. Review third-party actions and dependency changes. Use offline qualification under managed permissions and review what the tests actually cover.
+- Keep publication credentials outside the engineering workflow. Keep branch rules active and auto-merge disabled. The repository owner controls publication and merging.
+- Keep credentials out of issue text, source, prompts, process arguments, service logs and agent-accessible directories. Review third-party actions and dependency changes. Run local checks under managed permissions and verify the coverage of the completed tests.
 - Use only included subscription allowance with zero spendable credits. The owner must verify automatic reload is disabled. Never reinterpret an explicit denial as a transient outage.
 
 ## Suspected exposure
@@ -18,4 +18,4 @@ Restrict access and revoke exposed credentials at their issuer. Rotate affected 
 
 ## Legacy deployments
 
-Use the [pinned recovery procedure](docs/legacy-recovery.md) to review dispatcher-specific credential storage, publication permissions and retention practices. Keep legacy approvals, evidence and account data private during inspection and recovery.
+Use the [pinned recovery procedure](docs/recovery.md#legacy-deployments) for an existing dispatcher installation. Keep its credentials, evidence and runtime records private during inspection and recovery.

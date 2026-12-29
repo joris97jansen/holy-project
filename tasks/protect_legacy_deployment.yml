@@ -17,4 +17,4 @@
     that: holy_legacy_paths.results | selectattr('stat.exists') | list | length == 0
     fail_msg: >-
       A legacy dispatcher installation or retained state is present. Use the reviewed
-      matching release for maintenance. See docs/legacy-recovery.md.
+      matching release for maintenance. See the legacy deployment section in docs/recovery.md.

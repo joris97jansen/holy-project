@@ -75,7 +75,7 @@
         follow: false
       register: holy_dev_home
 
-    - name: Verify the private home already provisioned by HS2
+    - name: Verify the provisioned private engineering home
       ansible.builtin.assert:
         that:
           - holy_dev_home.stat.isdir | default(false)

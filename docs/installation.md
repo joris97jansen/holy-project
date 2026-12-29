@@ -1,6 +1,6 @@
 # New installation
 
-These instructions cover a new infrastructure host with an encrypted engineering volume. For an existing host, see [controller replacement](recovery.md#replace-a-controller). Maintain an existing dispatcher deployment from its [pinned release](legacy-recovery.md).
+These instructions cover a new infrastructure host with an encrypted engineering volume. For an existing host, see [controller replacement](recovery.md#replace-a-controller). Maintain an existing dispatcher deployment from its [pinned release](recovery.md#legacy-deployments).
 
 ## 1. Prepare the controller
 
@@ -26,7 +26,7 @@ python -B scripts/holy-config.py preview \
 
 Replace the synthetic values with your private [host configuration](configuration.md). For initial provisioning, omit the unallocated server, firewall and volume IDs. Set the credential reference's `token_env` to `HCLOUD_TOKEN` for the commands below. Choose a dedicated Hetzner project with independent console access and account recovery. Generate two passphrase-protected Ed25519 keys, one for the administrator and one for the service user. Register only the admin public key with Hetzner. Put its key ID in the deployment and both public key paths in the credential references.
 
-Throughout this guide, commands using `holy-admin`, `holy-engineer`, `holy-engineering`, or `/srv/engineering` illustrate the HS13 layout. Substitute the corresponding configured admin user and SSH alias, service user and SSH alias, mapper, and mount point in operator commands. The private SSH configuration must agree with the deployment's admin alias and user.
+Throughout this guide, commands using `holy-admin`, `holy-engineer`, `holy-engineering`, or `/srv/engineering` illustrate a reference layout. Substitute the corresponding configured admin user and SSH alias, service user and SSH alias, mapper, and mount point in operator commands. The private SSH configuration must agree with the deployment's admin alias and user.
 
 ## 2. Establish the host
 
@@ -39,7 +39,7 @@ unset HCLOUD_TOKEN
 
 Match the server, firewall and volume IDs in the Console. Save them in the private deployment file. Use `make provision` with a read-only token for subsequent audits. After an interruption inspect existing resources before attempting creation again.
 
-From the authenticated [Hetzner console](https://docs.hetzner.com/cloud/servers/getting-started/vnc-console/), establish a recovery password for `holy-admin`, test a separate console login with `sudo -n id` and lock any temporary root password. Obtain the host key independently using `cat /etc/ssh/ssh_host_ed25519_key.pub` and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Put `holy-server-hs2 ssh-ed25519 BASE64_FROM_CONSOLE` in `~/.config/holy/known_hosts`. Compare its fingerprint with `ssh-keygen -lf ~/.config/holy/known_hosts`.
+From the authenticated [Hetzner console](https://docs.hetzner.com/cloud/servers/getting-started/vnc-console/), establish a recovery password for `holy-admin`, test a separate console login with `sudo -n id` and lock any temporary root password. Obtain the host key independently using `cat /etc/ssh/ssh_host_ed25519_key.pub` and `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Put `holy-server ssh-ed25519 BASE64_FROM_CONSOLE` in `~/.config/holy/known_hosts`. Compare its fingerprint with `ssh-keygen -lf ~/.config/holy/known_hosts`.
 
 Set the guide's ssh_config variable to the same path as the private OpenSSH configuration in `ssh.config_file`. Replace the address, account names, aliases, and key paths. Use your chosen host-key alias consistently in the pinned known-hosts file.
 
@@ -52,7 +52,7 @@ Host holy-engineering
   IdentityFile ~/.ssh/holy-engineer
 Host holy-admin holy-engineering
   HostName SERVER_PUBLIC_IPV4
-  HostKeyAlias holy-server-hs2
+  HostKeyAlias holy-server
   UserKnownHostsFile ~/.config/holy/known_hosts
   GlobalKnownHostsFile /dev/null
   HostKeyAlgorithms ssh-ed25519
