@@ -1,8 +1,0 @@
-[Unit]
-Description=Verify storage and credential sources for the engineering backup
-After=srv-engineering.mount
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/holy-engineering-backup --check-credentials
-TimeoutStartSec=15s

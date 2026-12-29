@@ -16,22 +16,3 @@ ssh_ipv4_cidr = "0.0.0.0/0"
 public_ipv4 = true
 public_ipv6 = true
 ssh_kex = ["sntrup761x25519-sha512@openssh.com"]
-
-[backup]
-schedule = "hourly"
-object_lock_days = 14
-incomplete_upload_days = 7
-
-[engineering]
-specialist_limit = 0
-evidence_request_limit = 1
-correction_limits = { intake = 1, plan = 1, implementation = 1, architecture = 1, hosted = 1 }
-
-# Git blob IDs from the public 8500dcd Borrowser source. Transition only.
-[legacy.public_fixture_blobs]
-"crates/net/testdata/localhost-cert.pem" = "5d1a3eb9048b21f03a3e6ac9a17a8d4b2fffc7dc"
-"crates/net/testdata/localhost-key.pem" = "5d3c6dc95fefac7feca6ba89ebb3d45b5385bc2c"
-"crates/net/testdata/test-root-ca.pem" = "7a93316063d627869a0ff61620dfa565852499cd"
-
-[legacy]
-requirements_sha256 = "2cf16f2f983d2972b73a15b2f9640b5d11d8eecea7ac0469b78e647f80fe3838"

@@ -21,11 +21,9 @@ spec = spec_from_file_location("holy_config", ROOT / "scripts/holy-config.py")
 config = module_from_spec(spec)
 spec.loader.exec_module(config)
 BORROWSER = ROOT / "profiles/borrowser.toml"
-PYTHON = ROOT / "profiles/example-python.toml"
 HETZNER = ROOT / "inventory/hetzner.example.toml"
 LINUX = ROOT / "inventory/existing-linux.example.toml"
 REFS = ROOT / "inventory/credentials.example.toml"
-FIXTURES = ROOT / "tests/fixtures"
 
 
 def declarations(project=BORROWSER, deployment=HETZNER, refs=REFS):
@@ -49,22 +47,20 @@ class ProjectConfiguration(unittest.TestCase):
         ).stdout
 
     def test_examples_are_offline_and_deterministic(self):
-        for profile, deployment in ((BORROWSER, HETZNER), (PYTHON, LINUX)):
-            with self.subTest(profile=profile.name):
-                self.assertEqual(self.cli("validate", profile, deployment), "Configuration valid.\n")
-                self.assertEqual(self.cli("preview", profile, deployment), self.cli("preview", profile, deployment))
-        python = config.load_config(PYTHON, LINUX, REFS)
-        values = host_vars(config.inventory(*python[:2]))
-        self.assertEqual(python[0]["repository"]["base_branch"], "trunk")
-        self.assertEqual(values["holy_project_root"], "/srv/python-data/python-runner/checkouts/Status Reporter")
+        for deployment in (HETZNER, LINUX):
+            with self.subTest(deployment=deployment.name):
+                self.assertEqual(self.cli("validate", BORROWSER, deployment), "Configuration valid.\n")
+                first = self.cli("preview", BORROWSER, deployment)
+                self.assertEqual(first, self.cli("preview", BORROWSER, deployment))
+        project, deployment, _ = config.load_config(BORROWSER, LINUX, REFS)
+        values = host_vars(config.inventory(project, deployment))
+        self.assertEqual(values["holy_checkout"], "checkouts/Borrowser Reference")
         self.assertEqual(values["holy_admin_user"], "lab-admin")
-        self.assertFalse(values["holy_rustup_enabled"])
-        self.assertFalse(values["holy_project_packages"])
-        self.assertFalse(values["holy_rust_jobs"])
+        self.assertEqual(values["holy_volume_device"], "/dev/disk/by-id/example-protected-disk")
+        self.assertTrue(values["holy_rustup_enabled"])
         self.assertFalse(values["holy_backup_fixtures"])
         self.assertIsNone(values["holy_public_ipv4"])
         self.assertIsNone(values["holy_public_ipv6"])
-        self.assertNotIn("engineering", python[0]["workflow"])
 
     def test_config_only_edits_and_diff(self):
         before = config.resolve(self.project, self.deployment, self.credentials)
@@ -73,7 +69,6 @@ class ProjectConfiguration(unittest.TestCase):
         project["roles"]["engineer"].update(model="synthetic-writer", effort="medium")
         project["roles"]["reviewer"].update(model="synthetic-review", effort="high")
         deployment["paths"]["checkout"] = "projects/Release Candidate"
-        deployment["provider_instances"]["codex"] = "synthetic-other-instance"
         deployment["hetzner"]["machine_class"] = "cx43"
         deployment["development"]["requirements_sha256"] = config.requirements_digest(project)
         after = config.resolve(project, deployment, refs)
@@ -81,54 +76,22 @@ class ProjectConfiguration(unittest.TestCase):
         self.assertEqual(changes["machine_class"]["after"], "cx43")
         self.assertEqual(changes["base_branch"]["after"], "release")
         self.assertIn("roles", changes)
-        self.assertEqual(host_vars(config.inventory(*after[:2]))["holy_project_root"],
-                         "/srv/example-engineering/build-runner/projects/Release Candidate")
-        for value in ("git.example.test", "alternate", "4321", "Release Candidate", "synthetic-other-instance"):
+        self.assertEqual(host_vars(config.inventory(*after[:2]))["holy_checkout"],
+                         "projects/Release Candidate")
+        for value in ("git.example.test", "alternate", "4321", "Release Candidate"):
             self.assertNotIn(value, json.dumps(changes))
-        projection = config.project_projection(project, deployment)
-        self.assertEqual(projection["roles"]["engineer"]["provider_instance"], "synthetic-other-instance")
-        for value in ("71001", "example-holy-backups", "EXAMPLE_HCLOUD_TOKEN"):
-            self.assertNotIn(value, json.dumps(projection))
 
-    def test_privileged_requirements_and_publication_need_private_approval(self):
+    def test_privileged_requirements_need_private_approval(self):
         self.project["development"]["ubuntu_packages"].append("synthetic-package")
         with self.assertRaisesRegex(config.ConfigError, r"deployment.development.requirements_sha256"):
             config.resolve(self.project, self.deployment, self.credentials)
         self.deployment["development"]["requirements_sha256"] = config.requirements_digest(self.project)
-        self.project["publication"]["mode"] = "owner-review"
-        with self.assertRaisesRegex(config.ConfigError, r"credentials.publication"):
-            config.resolve(self.project, self.deployment, self.credentials)
-        self.credentials["publication"] = {
-            "host": "github.com", "owner": "example-eng", "name": "borrowser",
-            "repository_id": 101, "base_branch": "master", "branch_prefix": "feat/",
-        }
-        config.schema_check("credentials", self.credentials)
         config.resolve(self.project, self.deployment, self.credentials)
-        for field, value in (("host", "git.example.test"), ("owner", "alternate-owner"),
-                             ("name", "alternate"), ("id", 321), ("base_branch", "trunk"),
-                             ("branch_prefix", "other/")):
-            with self.subTest(field=field):
-                project, deployment = deepcopy((self.project, self.deployment))
-                section = "workflow" if field == "branch_prefix" else "repository"
-                project[section][field] = value
-                deployment["development"]["requirements_sha256"] = config.requirements_digest(project)
-                with self.assertRaisesRegex(config.ConfigError, r"credentials.publication"):
-                    config.resolve(project, deployment, self.credentials)
 
-    def test_diff_observes_reviewer_slot_change_without_disclosing_it(self):
-        self.deployment["provider_instances"]["synthetic_alternate"] = "private-alternate-instance"
+    def test_diff_observes_project_rules_change_without_disclosing_asset_paths(self):
         before = config.resolve(self.project, self.deployment, self.credentials)
         project, deployment, credentials = deepcopy(before)
-        project["roles"]["reviewer"]["provider_slot"] = "synthetic_alternate"
-        changes = config.public_diff(before, config.resolve(project, deployment, credentials))["changes"]
-        self.assertIn("project.roles", changes)
-        self.assertNotIn("synthetic_alternate", json.dumps(changes))
-        self.assertNotIn("private-alternate-instance", json.dumps(changes))
-
-    def test_diff_observes_guide_change_without_disclosing_asset_paths(self):
-        before = config.resolve(self.project, self.deployment, self.credentials)
-        project, deployment, credentials = deepcopy(before)
-        project["workflow"]["guide"] = "workflow/ENGINEERING.md"
+        project["workflow"]["project_rules"] = "workflow/ENGINEERING.md"
         changes = config.public_diff(before, config.resolve(project, deployment, credentials))["changes"]
         self.assertIn("project.workflow", changes)
         self.assertNotIn("workflow/", json.dumps(changes))
@@ -162,9 +125,6 @@ class ProjectConfiguration(unittest.TestCase):
             ("deployment", self.deployment, "storage", "volume_gb"),
             ("deployment", self.deployment, "backup", "object_lock_days"),
             ("project", self.project, "repository", "id"),
-            ("project", self.project, "policy", "max_active_issues"),
-            ("project", self.project, "validation", "command_timeout_seconds"),
-            ("project", self.project, "ci", "timeout_seconds"),
         ):
             with self.subTest(field=field):
                 data = deepcopy(document)
@@ -269,14 +229,14 @@ class ProjectConfiguration(unittest.TestCase):
                 config.load_toml(path, "project")
             self.assertNotIn("SYNTHETIC_SECRET_VALUE", str(error.exception))
 
-    def test_invalid_paths_roles_and_ownership(self):
+    def test_invalid_paths_project_and_ownership(self):
         for update, field in (
             (lambda p, d: p["policy"]["allowed_paths"].append(".github/workflows/"), "allowed_paths"),
-            (lambda p, d: p["roles"]["engineer"].update(provider_slot="absent"), "provider_slot"),
+            (lambda p, d: d.update(project="different-project"), "deployment.project"),
             (lambda p, d: d["paths"].update(checkout="../outside"), "paths.checkout"),
             (lambda p, d: d["host"].update(service_user=d["host"]["admin_user"]), "host.service_user"),
             (lambda p, d: d["storage"].update(mount="/srv//outside"), "storage.mount"),
-            (lambda p, d: p["ci"]["allowed_skipped_jobs"].append("CI qualification"), "allowed_skipped_jobs"),
+            (lambda p, d: p["workflow"]["skills"].append("missing-skill"), "workflow.skills"),
         ):
             with self.subTest(field=field):
                 project, deployment = deepcopy((self.project, self.deployment))
@@ -311,13 +271,13 @@ class ProjectConfiguration(unittest.TestCase):
         with self.assertRaisesRegex(config.ConfigError, "credentials.backup.source"):
             config.preflight("backup", self.deployment, self.credentials, set(), {})
         with self.assertRaisesRegex(config.ConfigError, "deployment.kind"):
-            project, deployment, refs = declarations(PYTHON, LINUX)
+            _, deployment, refs = declarations(BORROWSER, LINUX)
             config.preflight("configure", deployment, refs, set(), {})
 
-    def test_make_rejects_mixed_modes_and_untyped_overrides(self):
+    def test_make_rejects_retired_inventory_and_untyped_overrides(self):
         with patch.object(config.subprocess, "run") as invoke:
             for env, field in (({"ARGS": "-e holy_ssh_port=2222"}, "ARGS"),
-                               ({"INVENTORY": "legacy.yaml", "PROJECT": "some.toml"}, "INVENTORY")):
+                               ({"INVENTORY": "legacy.yaml"}, "INVENTORY")):
                 with self.assertRaisesRegex(config.ConfigError, field):
                     config.make_apply("provision", env)
             with tempfile.TemporaryDirectory() as directory:
@@ -397,29 +357,6 @@ class ProjectConfiguration(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "Incompatible settings"):
                     sandbox.preflight_seeds(expected, expected)
                 self.assertEqual(user_config.read_text(), incompatible)
-
-    def test_borrowser_ci_against_independent_workflow_snapshot(self):
-        snapshot = json.loads((FIXTURES / "borrowser-ci.json").read_text())
-        ci = self.project["ci"]
-        self.assertEqual(ci["qualification_jobs"], snapshot["pr_prerequisites"])
-        self.assertEqual(len(ci["qualification_jobs"]), 19)
-        self.assertCountEqual([ci["qualification_gate"], *ci["required_checks"], *ci["allowed_skipped_jobs"]],
-                              snapshot["pr_other_jobs"])
-        for job, steps in ci["required_steps"].items():
-            self.assertLessEqual(set(steps), set(snapshot["jobs"][job]["steps"]), job)
-        sha, attempt, run = "integration", "2", "123"
-        source_names = set()
-        for job in snapshot["jobs"].values():
-            for expression in job["artifacts"]:
-                for key, value in (("github.sha", sha), ("github.run_attempt", attempt), ("github.run_id", run),
-                                   ("github.job", job["id"])):
-                    expression = expression.replace("\u0024{{ " + key + " }}", value)
-                source_names.add(expression)
-        self.assertEqual(len(ci["artifacts"]), 8)
-        for key, stem in ci["artifacts"].items():
-            suffix = f"{run}-{attempt}-{sha}" if key == "css_instrumented" else f"{sha}-{attempt}"
-            self.assertIn(f"{stem}-{suffix}", source_names)
-
 
 class AnsibleConfiguration(unittest.TestCase):
     def setUp(self):
@@ -534,9 +471,11 @@ class AnsibleConfiguration(unittest.TestCase):
         commissioned = next(entry for entry in configure if entry["name"] == "Inspect the commissioned SSH accounts and storage")
         assertions += [{**entry, "when": commissioned["when"]} for entry in commissioned["block"]
                        if entry["name"] == "Require commissioned SSH accounts to match the deployment"]
-        baseline = FIXTURES / "hs13-config"
-        project, deployment, _ = config.load_config(BORROWSER, baseline / "migrated.toml", REFS)
-        digest = sha256((baseline / "engineering-shell.sh").read_bytes()).hexdigest()
+        project, deployment, _ = declarations()
+        deployment["host"].update(admin_user="holy-admin", service_user="holy-engineer")
+        deployment["storage"].update(mount="/srv/engineering", mapper="holy-engineering")
+        baseline = ROOT / "tests/fixtures/commissioned-engineering-shell.sh"
+        digest = sha256(baseline.read_bytes()).hexdigest()
         account = "holy-engineer:x:1234:1234::/srv/engineering/holy-engineer:/usr/local/bin/holy-engineering-shell"
         observations = {
             "holy_existing_guard": {"stat": {"exists": True, "isreg": True, "uid": 0, "mode": "0755", "checksum": digest}},
@@ -610,28 +549,6 @@ class AnsibleConfiguration(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_hs13_synthetic_inventory_parity(self):
-        legacy = FIXTURES / "hs13-config"
-        project, deployment, _, ssh, keys = config.legacy_inventory(legacy / "inventory.yml")
-        baseline = json.loads((legacy / "expected.json").read_text())
-        result = config.inventory(project, deployment, ssh_file=ssh, keys=config.public_keys(keys), legacy=True)
-        values = host_vars(result)
-        self.assertEqual({name: values[name] for name in baseline}, baseline)
-        migrated = config.load_config(BORROWSER, legacy / "migrated.toml", REFS)
-        new_values = host_vars(config.inventory(*migrated[:2], ssh_file=ssh, keys=config.public_keys(keys)))
-        # Migration changes fixture approvals from known historical blob IDs to private SHA-256 pins.
-        self.assertEqual(values.keys(), new_values.keys())
-        for field in values.keys() - {"holy_backup_fixtures"}:
-            self.assertEqual(values[field], new_values[field], field)
-        for projection in (values, new_values):
-            for file in ("sshd.conf", "engineering-shell.sh", "holy-backup-storage.service"):
-                rendered = self.templates.get_template(file + ".j2").render(projection)
-                self.assertEqual(rendered, (legacy / file).read_text(), file)
-        custom = host_vars(config.inventory(*declarations()[:2]))
-        rendered = self.templates.get_template("holy-backup-storage.service.j2").render(custom)
-        self.assertIn(r"After=srv-example\x2dengineering.mount", rendered)
-        self.assertIn("ExecStart=/usr/local/sbin/holy-engineering-backup --check-credentials", rendered)
-
     def test_firewall_and_pre_mutation_task_order(self):
         root = ROOT / "playbooks"
         backup = self.yaml.safe_load((root / "backup.yml").read_text())[0]["tasks"]
@@ -646,28 +563,6 @@ class AnsibleConfiguration(unittest.TestCase):
         self.assertEqual(provision["vars"]["holy_cloud_rules"][0]["source_ips"], ["{{ holy_ssh_ipv4_cidr }}"])
         self.assertIn("{{ holy_ssh_ipv4_cidr }}", (ROOT / "tasks/host_firewall.yml").read_text())
         self.assertIn("holy_ssh_port", (ROOT / "tasks/verify_ssh_source.yml").read_text())
-
-    def test_explicit_legacy_apply_uses_the_same_wrapper(self):
-        baseline = (FIXTURES / "hs13-config/inventory.yml").read_text()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            ssh = root / "example ssh config"
-            ssh.write_text("Host holy-admin\n  StrictHostKeyChecking yes\n")
-            ssh.chmod(0o600)
-            legacy = root / "inventory.yml"
-            legacy.write_text(baseline.replace("/tmp/example ssh config", str(ssh)))
-            legacy.chmod(0o600)
-
-            def invoke(args, **_):
-                values = host_vars(json.loads(Path(args[2]).read_text()))
-                self.assertEqual(values["holy_hostname"], "holy-server")
-                self.assertTrue(values["holy_backup_schedule"])
-                self.assertEqual(args[-1], str(ROOT / "playbooks/backup.yml"))
-                return subprocess.CompletedProcess(args, 0)
-
-            with patch.object(config.shutil, "which", return_value="/synthetic/ansible-playbook"), \
-                    patch.object(config.subprocess, "run", side_effect=invoke):
-                self.assertEqual(config.make_apply("backup", {"INVENTORY": str(legacy)}), 0)
 
     def test_inventory_round_trip_and_template_syntax(self):
         executable = shutil.which("ansible-inventory")

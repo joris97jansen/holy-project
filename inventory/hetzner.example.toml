@@ -36,11 +36,8 @@ filesystem_uuid = "22222222-2222-4222-8222-222222222222"
 [paths]
 checkout = "checkouts/Borrowser Reference"
 
-[provider_instances]
-codex = "example-team-codex"
-
 [development]
-requirements_sha256 = "2cf16f2f983d2972b73a15b2f9640b5d11d8eecea7ac0469b78e647f80fe3838"
+requirements_sha256 = "b2a7f0c06878b67fd261dec83e9190cabebe61bab949bb117f9506bbe98f4920"
 
 [backup]
 region = "eu-central-1"

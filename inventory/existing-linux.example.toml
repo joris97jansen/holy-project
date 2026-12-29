@@ -1,5 +1,5 @@
 schema_version = 1
-project = "example-python"
+project = "borrowser"
 kind = "existing-linux"
 
 [host]
@@ -16,13 +16,13 @@ ssh_ipv4_cidr = "192.0.2.0/24"
 
 [storage]
 device = "/dev/disk/by-id/example-protected-disk"
-mapper = "example-python-data"
-mount = "/srv/python-data"
+mapper = "example-linux-data"
+mount = "/srv/engineering"
 luks_uuid = "33333333-3333-4333-8333-333333333333"
 filesystem_uuid = "44444444-4444-4444-8444-444444444444"
 
 [paths]
-checkout = "checkouts/Status Reporter"
+checkout = "checkouts/Borrowser Reference"
 
-[provider_instances]
-codex = "example-lab-codex"
+[development]
+requirements_sha256 = "b2a7f0c06878b67fd261dec83e9190cabebe61bab949bb117f9506bbe98f4920"

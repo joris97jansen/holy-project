@@ -29,11 +29,6 @@ TomlValidator = validators.extend(
 OPERATIONS = ("provision", "configure", "storage", "development", "backup")
 GRANTS = {"CREATE": "provision", "REPAIR_PROTECTION": "provision", "CONSOLE_VERIFIED": "configure"}
 GIT_PROTECTED = {".git", ".agents", ".codex", ".aws", ".ssh", "AGENTS.md", ".env", "secrets"}
-BORROWSER_ARTIFACTS = {
-    "streaming_integration", "streaming_head", "css_instrumented",
-    "aj9_debug", "aj9_release", "aj10_debug", "aj10_release", "ag2",
-}
-SPECIALISTS = ("architecture_scout", "regression_reviewer", "spec_conformance")
 
 
 class ConfigError(ValueError):
@@ -173,16 +168,15 @@ def validate_project(project):
     prefix = project["workflow"]["branch_prefix"]
     require(prefix.endswith("/"), "project.workflow.branch_prefix", "use a branch namespace ending in /")
     refname(prefix + "1-example", "project.workflow.branch_prefix")
-    for key in ("engineering", "guide", "role_prompts", "project_rules"):
-        if key in project["workflow"]:
-            field = f"project.workflow.{key}"
-            path = (ROOT / relative(project["workflow"][key], field)).resolve()
-            require(path.is_relative_to(ROOT / "workflow") and path.is_file(), field,
-                    "select an existing asset under the Holy release workflow directory")
-    for name, specialist in project.get("specialists", {}).items():
-        require(not specialist["enabled"] or
-                (specialist["max_invocations"] > 0 and engineering_policy(project)["specialist_limit"] > 0),
-                f"project.specialists.{name}", "enable a positive role limit and project specialist budget")
+    workflow = project["workflow"]
+    if "project_rules" in workflow:
+        field = "project.workflow.project_rules"
+        path = (ROOT / relative(workflow["project_rules"], field)).resolve()
+        require(path.is_relative_to(ROOT / "workflow") and path.is_file(), field,
+                "select an existing asset under workflow/")
+    for name in workflow.get("skills", []):
+        definition = ROOT / "workflow" / "skills" / name / "SKILL.md"
+        require(definition.is_file(), "project.workflow.skills", f"missing definition for {name}")
     for index, value in enumerate(project["policy"]["allowed_paths"]):
         project_path(value, f"project.policy.allowed_paths.{index}", directory=True)
     for index, command in enumerate(project["validation"]["reference_commands"]):
@@ -194,24 +188,6 @@ def validate_project(project):
     for i, path in enumerate(project.get("backup", {}).get("public_fixtures", [])):
         field = f"project.backup.public_fixtures.{i}"
         require(project_path(path, field).endswith(".pem"), field, "select an exact public .pem fixture")
-    ci = project["ci"]
-    borrowser = ci["contract"] == "borrowser"
-    needed = BORROWSER_ARTIFACTS if borrowser else {"integration"}
-    require(ci["artifacts"].keys() == needed and len(set(ci["artifacts"].values())) == len(needed),
-            "project.ci.artifacts", "supply the distinct artifact stems for the selected contract")
-    jobs = set(ci.get("qualification_jobs", [])) | set(ci["required_checks"])
-    if borrowser:
-        require(bool(ci.get("qualification_jobs")) and bool(ci.get("qualification_gate"))
-                and "required_steps" in ci and "allowed_skipped_jobs" in ci,
-                "project.ci", "supply the Borrowser prerequisite jobs, gate, steps and permitted skips")
-        jobs.add(ci["qualification_gate"])
-    require(ci["provenance_job"] in jobs, "project.ci.provenance_job", "name a required qualification job")
-    require(set(ci.get("required_steps", {})) <= jobs, "project.ci.required_steps", "name required jobs only")
-    require(not jobs.intersection(ci.get("allowed_skipped_jobs", [])), "project.ci.allowed_skipped_jobs",
-            "remove required jobs from the skip list")
-    publication = project["publication"]
-    require(("commit_author" in publication) == ("commit_email" in publication),
-            "project.publication", "set commit_author and commit_email together")
 
 
 def requirements_digest(project):
@@ -255,42 +231,10 @@ def validate_deployment(deployment):
         require(".." not in backup["bucket"], "deployment.backup.bucket", "use a valid S3 bucket name")
 
 
-def engineering_policy(project):
-    return DEFAULTS["engineering"] | project["policy"]
-
-
-def resolved_roles(project, deployment):
-    require(deployment["project"] == project["id"], "deployment.project", "select the supplied project id")
-
-    def bind(role, field):
-        require(role["provider_slot"] in deployment["provider_instances"], field,
-                "bind this slot in deployment.provider_instances")
-        return {**role, "provider_instance": deployment["provider_instances"][role["provider_slot"]]}
-
-    roles = project["roles"]
-    primary = {name: bind(role, f"project.roles.{name}.provider_slot") for name, role in roles.items()}
-    specialists = {}
-    for name in SPECIALISTS:
-        settings = project.get("specialists", {}).get(name, {"enabled": False, "max_invocations": 0})
-        inherited = roles[settings.get("inherit", "engineer")]
-        specialists[name] = bind(
-            inherited | settings, f"project.specialists.{name}.provider_slot",
-        )
-    return primary, specialists
-
-
 def resolve(project, deployment, credentials):
     validate_project(project)
     validate_deployment(deployment)
-    resolved_roles(project, deployment)
-    if project["publication"]["mode"] == "owner-review":
-        grant = credentials.get("publication", {})
-        identity = {key: project["repository"][key] for key in ("host", "owner", "name", "base_branch")}
-        identity["repository_id"] = project["repository"]["id"]
-        identity["branch_prefix"] = project["workflow"]["branch_prefix"]
-        for field, value in identity.items():
-            require(grant.get(field) == value, f"credentials.publication.{field}",
-                    "supply a private grant matching the selected repository and branch policy or disable publication")
+    require(deployment["project"] == project["id"], "deployment.project", "select the supplied project id")
     dev = project.get("development", {})
     approval = deployment.get("development", {}).get("requirements_sha256")
     requested = dev.get("rustup") or dev.get("ubuntu_packages")
@@ -323,31 +267,17 @@ def tool_settings(deployment):
     return DEFAULTS["tools"] | deployment.get("tools", {})
 
 
-def checkout_root(deployment):
-    return f"{deployment['storage']['mount']}/{deployment['host']['service_user']}/{deployment['paths']['checkout']}"
-
-
-def project_projection(project, deployment):
-    roles, specialists = resolved_roles(project, deployment)
-    return {
-        **project,
-        "checkout_root": checkout_root(deployment),
-        "roles": roles,
-        **({"specialists": specialists} if "specialists" in project else {}),
-    }
-
-
 def check_apply_network(deployment):
-    require(deployment["kind"] == "hetzner", "deployment.kind", "existing-linux apply is supported from HS19")
+    require(deployment["kind"] == "hetzner", "deployment.kind", "existing Linux is supported for offline validation and preview")
     for key in ("ssh_port", "ssh_ipv4_cidr", "public_ipv4", "public_ipv6"):
         require(network_settings(deployment)[key] == DEFAULTS["network"][key], f"deployment.network.{key}",
-                f"use the HS14 supported value {DEFAULTS['network'][key]} for apply")
+                f"use the supported value {DEFAULTS['network'][key]} for apply")
     host = deployment["host"]
-    require(host["architecture"] == "x86_64", "deployment.host.architecture", "use x86_64 for HS14 apply")
-    require(host["os_image"] == "ubuntu-24.04", "deployment.host.os_image", "use ubuntu-24.04 for HS14 apply")
+    require(host["architecture"] == "x86_64", "deployment.host.architecture", "use x86_64 for infrastructure apply")
+    require(host["os_image"] == "ubuntu-24.04", "deployment.host.os_image", "use ubuntu-24.04 for infrastructure apply")
 
 
-def inventory(project, deployment, *, ssh_file=None, keys=(), grants=(), legacy=False):
+def inventory(project, deployment, *, ssh_file=None, keys=(), grants=()):
     host, storage, cloud = deployment["host"], deployment["storage"], deployment.get("hetzner", {})
     network = network_settings(deployment)
     home = f"{storage['mount']}/{host['service_user']}"
@@ -358,7 +288,6 @@ def inventory(project, deployment, *, ssh_file=None, keys=(), grants=(), legacy=
         "holy_hostname": host["name"], "holy_admin_user": host["admin_user"],
         "holy_engineer_user": host["service_user"], "holy_engineer_home": home,
         "holy_checkout": deployment["paths"]["checkout"],
-        "holy_project_root": checkout_root(deployment),
         "holy_mountpoint": storage["mount"], "holy_mount_unit": mount_unit(storage["mount"]),
         "holy_mapper_name": storage["mapper"], "holy_mapper": f"/dev/mapper/{storage['mapper']}",
         "holy_volume_device": storage.get("device") or f"/dev/disk/by-id/scsi-0HC_Volume_{cloud.get('volume_id')}",
@@ -375,9 +304,8 @@ def inventory(project, deployment, *, ssh_file=None, keys=(), grants=(), legacy=
                                    if backup else ""),
         "holy_backup_region": backup.get("region", ""),
         "holy_backup_schedule": backup.get("enabled", False),
-        "holy_backup_calendar": backup.get("schedule", DEFAULTS["backup"]["schedule"]),
-        "holy_backup_fixtures": (DEFAULTS["legacy"]["public_fixture_blobs"] if legacy
-                                 else backup.get("public_fixture_sha256", {})),
+        "holy_backup_calendar": backup.get("schedule", "hourly"),
+        "holy_backup_fixtures": backup.get("public_fixture_sha256", {}),
         "holy_rustup_enabled": dev.get("rustup", False),
         "holy_project_packages": sorted(dev.get("ubuntu_packages", [])),
         "holy_rust_jobs": {key: str(dev.get(setting, 1)) for key, setting in
@@ -456,92 +384,6 @@ def preflight(operation, deployment, credentials, grants, env):
     return None
 
 
-def legacy_inventory(path):
-    # PyYAML is supplied by the normal Ansible dependencies. The TOML-only commands do not import it.
-    import yaml
-
-    class InventoryLoader(yaml.SafeLoader):
-        def construct_mapping(self, node, deep=False):
-            mapping = {}
-            for key, value in node.value:
-                name = self.construct_object(key)
-                require(isinstance(name, str) and name not in mapping, "legacy inventory",
-                        "use unique string keys and no YAML merges")
-                mapping[name] = self.construct_object(value, deep=deep)
-            return mapping
-
-    def fields(mapping, names, field):
-        require(isinstance(mapping, dict) and mapping.keys() <= set(names.split()), field,
-                "use only the fields in the documented HS13 inventory")
-        return mapping
-
-    try:
-        data = path.read_text()
-        require(not any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken))
-                        for token in yaml.scan(data)), "legacy inventory", "use plain YAML without aliases or tags")
-        document = yaml.load(data, Loader=InventoryLoader)
-        group = fields(fields(document, "all", "legacy inventory")["all"], "vars children", "legacy inventory.all")
-        old = fields(group["vars"], """
-            holy_server_type holy_location holy_volume_gb holy_server_id holy_firewall_id holy_volume_id
-            holy_hetzner_ssh_key_id holy_luks_uuid holy_filesystem_uuid holy_backup_repository holy_backup_schedule
-            holy_admin_key holy_engineer_key holy_ssh_kex
-        """, "legacy inventory.all.vars")
-        children = fields(group["children"], "holy_server", "legacy inventory.all.children")
-        hosts = fields(children["holy_server"], "hosts", "legacy inventory.holy_server")["hosts"]
-        target = fields(fields(hosts, "holy-server", "legacy inventory.hosts")["holy-server"],
-                        "ansible_host ansible_user ansible_ssh_common_args ansible_port", "legacy inventory.holy-server")
-        require(target["ansible_user"] == "holy-admin", "legacy inventory.ansible_user",
-                "use the HS13 administrator or migrate to TOML")
-        ssh_file = None
-        if "ansible_ssh_common_args" in target:
-            try:
-                ssh_args = shlex.split(target["ansible_ssh_common_args"])
-            except ValueError:
-                raise ConfigError("legacy inventory.ansible_ssh_common_args: fix the SSH config path quoting") from None
-            require(len(ssh_args) == 2 and ssh_args[0] == "-F", "legacy inventory.ansible_ssh_common_args",
-                    "specify a single private configuration file with -F")
-            ssh_file = controller_path(ssh_args[1], path.parent, "legacy inventory.ssh")
-        project = load_toml(ROOT / "profiles/borrowser.toml", "project")
-        # A local project edit cannot silently change the historical privileged package set.
-        require(requirements_digest(project) == DEFAULTS["legacy"]["requirements_sha256"],
-                "legacy inventory.development", "migrate and explicitly approve the revised package request")
-        deployment = {
-            "schema_version": 1, "project": "borrowser", "kind": "hetzner",
-            "host": {"name": "holy-server", "architecture": "x86_64", "os_image": "ubuntu-24.04",
-                     "admin_user": "holy-admin", "service_user": "holy-engineer"},
-            "network": {"ssh_alias": target["ansible_host"], "ssh_port": target.get("ansible_port", 22),
-                        "ssh_ipv4_cidr": DEFAULTS["network"]["ssh_ipv4_cidr"], "ssh_kex": old["holy_ssh_kex"]},
-            "hetzner": {"firewall_name": "holy-firewall", "volume_name": "holy-engineering",
-                        "region": old["holy_location"], "machine_class": old["holy_server_type"],
-                        **{key: old[f"holy_{key}"] for key in ("server_id", "firewall_id", "volume_id")
-                           if old.get(f"holy_{key}") is not None}},
-            "storage": {"volume_gb": old["holy_volume_gb"], "mapper": "holy-engineering",
-                        "mount": "/srv/engineering",
-                        **{key: old[f"holy_{key}"] for key in ("luks_uuid", "filesystem_uuid") if old.get(f"holy_{key}")}},
-            "paths": {"checkout": "borrowser"}, "provider_instances": {"codex": "legacy"},
-        }
-        if old.get("holy_hetzner_ssh_key_id") is not None:
-            deployment["hetzner"]["ssh_key_id"] = old["holy_hetzner_ssh_key_id"]
-        if uri := old.get("holy_backup_repository"):
-            match = re.fullmatch(r"s3:https://s3\.eu-central-1\.amazonaws\.com/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])/holy-server", uri)
-            require(match, "legacy inventory.holy_backup_repository", "use the HS13 S3 URI or migrate to TOML")
-            deployment["backup"] = {"region": "eu-central-1", "bucket": match[1], "prefix": "holy-server",
-                                    "enabled": old.get("holy_backup_schedule", False), **DEFAULTS["backup"]}
-        else:
-            require(not old.get("holy_backup_schedule"), "legacy inventory.holy_backup_schedule",
-                    "configure the legacy backup destination before enabling the timer")
-        schema_check("deployment", deployment)
-        validate_deployment(deployment)
-        credentials = {"hetzner": {"token_env": "HCLOUD_TOKEN"}, "backup": {"source": "protected-systemd-files"}}
-        keys = (
-            ("legacy inventory.holy_admin_key", lambda: old["holy_admin_key"]),
-            ("legacy inventory.holy_engineer_key", lambda: old["holy_engineer_key"]),
-        )
-        return project, deployment, credentials, ssh_file, keys
-    except (OSError, UnicodeError, yaml.YAMLError, KeyError, TypeError):
-        raise ConfigError("legacy inventory: use the documented HS13 inventory and SSH settings") from None
-
-
 def load_config(project, deployment, credentials):
     profile, host, refs = (load_toml(path, kind) for kind, path in
                            (("project", project), ("deployment", deployment), ("credentials", credentials)))
@@ -556,38 +398,31 @@ def make_apply(operation, env):
     require(not env.get("ARGS"), "ARGS", "use the documented typed operation flags")
     require(all(env.get(name, "") in ("", "1") for name in GRANTS), "operation flags", "use 1 to grant an operation")
     grants = {name for name in GRANTS if env.get(name)}
-    legacy = env.get("INVENTORY")
+    require(not env.get("INVENTORY"), "INVENTORY", "use PROJECT, DEPLOYMENT and CREDENTIALS (see docs/configuration.md)")
     selectors = [env.get(name) for name in ("PROJECT", "DEPLOYMENT", "CREDENTIALS")]
-    if legacy:
-        require(not any(selectors), "INVENTORY", "select either the HS13 inventory or all three TOML files")
-        path = Path(legacy).absolute()
-        private_file(path, "INVENTORY", secret=True)
-        project, deployment, credentials, ssh_file, key_files = legacy_inventory(path)
-    else:
-        require(all(selectors), "configuration", "set PROJECT, DEPLOYMENT and CREDENTIALS")
-        profile, host, refs = [Path(value).absolute() for value in selectors]
-        private_file(host, "DEPLOYMENT", secret=True)
-        private_file(refs, "CREDENTIALS", secret=True)
-        project, deployment, credentials = load_config(profile, host, refs)
+    require(all(selectors), "configuration", "set PROJECT, DEPLOYMENT and CREDENTIALS")
+    profile, host, refs = [Path(value).absolute() for value in selectors]
+    private_file(host, "DEPLOYMENT", secret=True)
+    private_file(refs, "CREDENTIALS", secret=True)
+    project, deployment, credentials = load_config(profile, host, refs)
     token = preflight(operation, deployment, credentials, grants, env)
     need_public_keys = operation in ("configure", "storage") or (
         operation == "provision" and "server_id" not in deployment["hetzner"]
     )
-    if not legacy:
-        ssh = credentials["ssh"]
-        ssh_file = Path(ssh["config_file"])
+    ssh = credentials["ssh"]
+    ssh_file = Path(ssh["config_file"])
+    keys = ()
+    if need_public_keys:
         key_files = []
-        if need_public_keys:
-            for field in ("admin_public_key_file", "service_public_key_file"):
-                name = f"credentials.ssh.{field}"
-                key = Path(ssh[field])
-                private_file(key, name)
-                key_files.append((name, key.read_text))
+        for field in ("admin_public_key_file", "service_public_key_file"):
+            name = f"credentials.ssh.{field}"
+            key = Path(ssh[field])
+            private_file(key, name)
+            key_files.append((name, key.read_text))
+        keys = public_keys(key_files)
     if operation != "provision":
-        require(ssh_file is not None, "credentials.ssh.config_file", "select the pinned administrator SSH configuration")
         private_file(ssh_file, "credentials.ssh.config_file", secret=True)
-    data = inventory(project, deployment, ssh_file=ssh_file, keys=public_keys(key_files) if need_public_keys else (),
-                     grants=grants, legacy=bool(legacy))
+    data = inventory(project, deployment, ssh_file=ssh_file, keys=keys, grants=grants)
     executable = shutil.which("ansible-playbook")
     require(executable, "ansible-playbook", "install the declared Ansible dependencies")
     child = {key: env[key] for key in ("PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG", "LC_ALL") if key in env}
@@ -604,7 +439,6 @@ def make_apply(operation, env):
 
 
 def public_view(project, deployment, credentials):
-    plan = project_projection(project, deployment)
     host, cloud = deployment["host"], deployment.get("hetzner", {})
     network = network_settings(deployment)
     backup = deployment.get("backup", {})
@@ -614,12 +448,12 @@ def public_view(project, deployment, credentials):
     except ConfigError as error:
         applicability = f"preview only ({error})"
     return {
-        "project": plan["id"],
+        "project": project["id"],
         "repository": "<redacted>",
-        "base_branch": plan["repository"]["base_branch"],
-        "workflow": {key: plan["workflow"][key] for key in ("id", "version", "branch_prefix")},
-        "roles": {name: {key: role[key] for key in ("model", "effort", "service_tier")}
-                  for name, role in plan["roles"].items()},
+        "base_branch": project["repository"]["base_branch"],
+        "workflow": {key: project["workflow"][key] for key in ("id", "branch_prefix")},
+        "roles": {name: {key: role[key] for key in ("provider", "model", "effort", "service_tier")}
+                  for name, role in project["roles"].items()},
         "deployment": deployment["kind"],
         "machine_class": cloud.get("machine_class"),
         "architecture": host["architecture"],
@@ -629,13 +463,10 @@ def public_view(project, deployment, credentials):
                     "public_ipv4": network["public_ipv4"], "public_ipv6": network["public_ipv6"]},
         "storage": {"volume_gb": deployment["storage"].get("volume_gb"), "identities": "<redacted>"},
         "checkout": "<redacted>",
-        "provider_instances": "<redacted>",
         "backup": {"enabled": backup.get("enabled", False), "destination": "<redacted>",
                    "schedule": backup.get("schedule"), "object_lock_days": backup.get("object_lock_days")},
-        "validation": {"strategy": plan["validation"]["strategy"], "contract": plan["ci"]["contract"]},
         "development_requirements": "approved in deployment" if deployment.get("development") else "none requested",
         "credential_references": "configured, unchecked" if credentials else "absent",
-        "publication": plan["publication"]["mode"],
         "apply": applicability,
         "preview_basis": "declared configuration",
     }
@@ -643,7 +474,7 @@ def public_view(project, deployment, credentials):
 
 def public_diff(before, after):
     def effective(project, deployment, credentials):
-        project = project_projection(project, deployment)
+        project = project.copy()
         if "development" in project:
             dev = project["development"]
             project["development"] = {**dev, "ubuntu_packages": sorted(dev["ubuntu_packages"])}
@@ -651,8 +482,6 @@ def public_diff(before, after):
                 for key in ("cargo_build_jobs", "clippy_jobs", "rust_test_threads"):
                     project["development"].setdefault(key, 1)
         deployment = {**deployment, "network": network_settings(deployment), "tools": tool_settings(deployment)}
-        if "backup" in deployment:
-            deployment["backup"] = DEFAULTS["backup"] | deployment["backup"]
         return project, deployment, credentials
 
     old_effective, new_effective = effective(*before), effective(*after)

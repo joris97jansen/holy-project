@@ -2,7 +2,7 @@
 """Stage engineering files and check Git worktrees before the slice thaws."""
 
 import filecmp
-from hashlib import sha1, sha256
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -54,9 +54,6 @@ def fixture_matches(path, digest):
         data = file.read(1024 * 1024 + 1)
     if len(data) != info.st_size:
         return False
-    if len(digest) == 40:
-        # HS13 transition: compare the ID of an explicitly reviewed public Git blob.
-        return sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest() == digest
     return sha256(data).hexdigest() == digest
 
 

@@ -1,4 +1,4 @@
-.PHONY: check lint test config-test deps provision configure storage development backup cuc-diff
+.PHONY: check lint test config-test backup-test deps provision configure storage development backup cuc-diff
 
 ANSIBLE_PLAYBOOK ?= ansible-playbook
 PYTHON ?= python3
@@ -6,10 +6,9 @@ HOST_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/stor
 
 check:
 	git diff HEAD --check
-	sh -n bootstrap.sh
 	bash -n scripts/ansible-vault-encryption-check.sh
 	ansible-inventory -i inventory/example.yml --graph
-	@set -e; for playbook in cloud.yml local.yml server.yml $(HOST_PLAYBOOKS); do \
+	@set -e; for playbook in $(HOST_PLAYBOOKS); do \
 		$(ANSIBLE_PLAYBOOK) -i inventory/example.yml --syntax-check "$$playbook"; \
 	done
 
@@ -21,15 +20,16 @@ config-test:
 	$(PYTHON) -IB scripts/test-holy-config.py -v
 	$(PYTHON) -IB scripts/test-holy-package.py -v
 
-test: config-test
+test: config-test backup-test
+
+backup-test:
 	$(PYTHON) -IB scripts/test-backup-capture.py -v
-	$(PYTHON) -IB scripts/test-legacy-recovery.py -v
 
 deps:
 	python -m pip install -r requirements.txt -r requirements-config.txt
 	ansible-galaxy collection install -r requirements.yml
 
-# These targets connect to real infrastructure. Supply an external inventory explicitly.
+# These targets connect to real infrastructure. Supply the private deployment and credential references.
 export PROJECT DEPLOYMENT CREDENTIALS INVENTORY ARGS CREATE REPAIR_PROTECTION CONSOLE_VERIFIED
 provision configure storage development backup:
 	$(PYTHON) -IB scripts/holy-config.py apply-from-make $@
