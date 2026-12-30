@@ -1,42 +1,32 @@
 ---
 name: wilson-architecture-review
-description: Review a Wilson implementation for acceptance, architectural ownership, compatibility, tests and maintainability before publication.
+description: Review an issue-scoped Wilson candidate against acceptance criteria, project boundaries, compatibility and validation evidence.
 ---
 
 # Review the Wilson candidate
 
-Compare the complete issue diff with its recorded base, original acceptance
-criteria, relevant epic context and implementation plan. Include new, staged,
-unstaged and untracked files. Trace behavior through real entry points and
-affected consumers. Check each criterion, scope, exclusions and plan changes.
+Compare the complete diff from the recorded base with the issue, epic context,
+criteria, exclusions and plan. Recheck the [route and evidence](../wilson-test-selector/SKILL.md)
+against actual changes. Apply the [project rules](../wilson-implement-issue/references/functional-services.md#project-rules)
+and accepted ADRs. For light changes check accuracy, links, configuration semantics,
+consumer impact and mandatory evidence. Escalate misclassified changes to full review.
 
-- **Ownership.** Read the relevant app and library guidance and accepted ADRs.
-  For backend changes use the DDD guide and documentation routing from
-  $wilson-issue-intake. Verify thin handlers, application orchestration, domain
-  rules, explicit persistence and integration mappings, and correct dependency
-  direction. Preserve documented legacy compatibility and inspect the enum
-  conventions when canonical or external representations change.
-- **Correctness.** Check explicit TypeScript types, input validation, exhaustive
-  mapping, authorization, error and resource handling, performance, and data
-  integrity. Verify the applicable business invariants, time and decimal
-  behavior, state transitions, ordering, transaction and retry semantics. For
-  schema or contract changes, check constraints, migrations, rollout, recovery
-  and compatibility for existing API, event and database consumers.
-- **Frontend.** Use current Angular configuration and local UI conventions.
-  Check data flow, lifecycle and cleanup, permissions, routing, accessibility,
-  error and edge states, and contract and formatting semantics across the UI
-  surfaces affected by the change.
-- **Evidence.** Use $wilson-test-selector. Check deterministic regression
-  coverage at the owning layer, real database evidence for persistence changes,
-  and mandatory checks. Compare the implementation with affected contracts,
-  schemas, docs, examples, runbooks and ADRs. Record a changed decision according
-  to the applicable ADR process.
-- **Maintenance.** Look for fixtures driving production behavior, one-case
-  hardcoding, duplicated business rules, unnecessary abstractions and unrelated
-  work. Treat needless complexity as a material finding when it makes the
-  actual change harder to verify or maintain.
+For full review trace actual callers through affected consumers.
 
-Report required findings with the location, evidence, impact and correction or
-missing validation. Distinguish an environmental limitation from a defect. The
-main agent fixes findings and reruns the affected checks. The independent
-reviewer follows the read-only reviewer instructions and returns its verdict.
+- **Ownership** — Thin handlers, application orchestration, domain invariants,
+  explicit repository and integration mappings. Inspect schema constraints,
+  indexes, migration design, rollback, event and legacy compatibility.
+- **Correctness** — Explicit TypeScript contracts, validated input, exhaustive
+  mapping, authorization, error and resource handling. Preserve decimal precision,
+  signs, units, delivery periods, timezones, DST, dealing windows, state transitions,
+  ordering, transaction boundaries, retries, idempotency and concurrency.
+- **Angular** — Follow local component, DI, signal and RxJS patterns. Check
+  lifecycle cleanup, routing, guards, accessibility, forms, loading, empty and
+  error states, races, currency/date formatting and zero versus missing values.
+- **Evidence** — Check mixed-version rollout evidence and regression tests at
+  the owning layer. Verify documentation, examples, runbooks and ADR updates.
+  Flag hardcoded cases, unsafe casts, test-only behavior, duplicated rules,
+  unrelated work and complexity with concrete maintenance or correctness costs.
+
+Give each material finding a location, evidence, impact and correction or missing
+proof. Distinguish environment blockers from implementation defects.

@@ -1,42 +1,78 @@
 ---
 name: wilson-test-selector
-description: Select and verify risk-based Wilson validation using the actual Nx, Angular, PostgreSQL and hosted CI targets in the issue worktree.
+description: Choose Wilson checks for the complete diff, verify affected Nx targets and audit GitLab CI through merge readiness.
 ---
 
 # Choose Wilson validation
 
-Start with the acceptance criteria and diff. Identify owning Nx projects and
-consumers of changed contracts. Read the root `package.json`, toolchain pins,
-`pnpm-workspace.yaml`, `nx.json`, app `project.json`, test configuration and
-app/host CI definitions. Discover inherited and inferred targets as well as
-explicit ones. With dependencies available, `pnpm nx show project <project>`
-can help confirm them. Use the pinned toolchain and the repository's existing
-install and Nx commands from the issue worktree.
+Use the [project rules and safety limits](../wilson-implement-issue/references/functional-services.md).
+Resolve targets from `nx.json`, project manifests, plugins, Jest configs and
+`pnpm nx show project <project> --json`. Configuration wins over prose.
+Root `.github/instructions/shared/general.instructions.md` is stale on test
+targets, `--test-file` and ESLint. Wilson's inferred `lint` runs oxlint.
 
-| Level | Select based on affected behavior |
+## Required on both routes
+
+From the checkout root run `pnpm nx show projects --affected --base="$base"`
+without `--head` to include local changes. Check the complete diff and consumers
+too. For API changes include the model library **and both apps** even if Nx
+misses a consumer. Inspect a recent relevant MR's `dte-run` trace (e.g.
+[apps](https://gitlab.essent.nl/integration/functional-services/-/jobs/49964942),
+[libraries](https://gitlab.essent.nl/integration/functional-services/-/jobs/49951870)).
+Use `glab ci trace <job-id>` and compare actual project/target rows with this minimum.
+
+| Every affected project | Mandatory Nx targets |
 | --- | --- |
-| L1 | Run focused deterministic tests for success, failure and boundaries. Use the actual runner's spec or test filter. Cover changed domain, service, handler, mapper, UI or adapter logic at its owning layer. |
-| L2 | Run the affected app or library's test, type checking, lint and build targets as applicable. Include Angular component and service coverage with local test helpers and API factories. |
-| L3 | Exercise changed API/event and frontend/backend contracts, database behavior, or infrastructure synthesis. For visible UI changes use practical browser or end-to-end checks when available and relevant, backed by deterministic tests. |
-| L4 | Run applicable affected-project and shared-consumer suites, mandatory repository checks and the hosted MR pipeline, including required child jobs. |
+| All | `lint`, `stylecheck`, `typecheck-cacheable` |
+| Frontend and libraries | `test` |
+| Backend | `docker-test`, `update-swagger` |
 
-- For the Energy Dealing backend read `apps/energy-dealing-backend/docs/testing.md`
-  and verify targets against current Nx and Jest configuration. Use the configured
-  `docker-test` lane when required. Check that the selected target actually
-  discovers the spec, especially integration suffixes. Confirm real isolated
-  PostgreSQL coverage for changed SQL, views, mappings, constraints, migrations,
-  transactions or database concurrency. Mocks are useful for service orchestration
-  and adapter behavior. Prove persistence against the database itself.
-- For the frontend read matching `.github/instructions/` files and the app's
-  test and build configurations. Check the installed Angular version and use
-  the app's targets. Keep local UI checks on safe fixtures or an isolated stack.
-- Check the code and configuration behind commands before running them. Use local
-  isolated databases and fixtures. Keep deploys, migrations, seeds and mutating
-  tests away from shared environments and production. Keep live trading and
-  operational integrations out of default validation.
+Run `pnpm nx run <project>:<target>` for each applicable pair. For Swagger use
+`UPDATE_SWAGGER_VALIDATE=true pnpm nx run energy-dealing-backend:update-swagger`
+to compare the checked-in spec without rewriting it. Include additional required
+jobs. Investigate missing targets and CI drift. Record commands, results and gaps.
+Missing required evidence blocks readiness. Skips and empty suites never count.
 
-Run the narrowest meaningful checks first, then expand with risk and policy.
-Skip unrelated expensive suites. Cover every mandatory lane. Record exact
-commands, outcomes and remaining evidence gaps. Diagnose failures and demonstrate
-any claimed pre-existing failure against the base. Missing database, CI or other
-required evidence blocks claiming the change is ready.
+## Select the route
+
+- **Light** — only docs or non-runtime configuration. Check affected links,
+  examples, syntax or schema plus the mandatory checks above and hosted CI.
+  One independent review. Skip extra suites and separate self-review.
+- **Full** — everything else, including production, runtime configuration,
+  mixed or uncertain scope. Self-review then independent review.
+
+Reclassify whenever the diff changes. Expand full validation by risk.
+
+1. **L1** — Focused success, failure and boundary tests. Append `--testFile=<spec>`
+   to the owning Jest target, e.g. `pnpm nx run energy-dealing-frontend:test --testFile=src/app2`.
+   Check discovery and scope coverage to the focus area only for this run.
+   Keep the full required target and its coverage thresholds.
+2. **L2** — Run mandatory project checks and relevant builds. In fresh or stale
+   checkouts build shared packages before Angular. Run
+   `pnpm nx run-many -t build-package --projects=energy-dealing-api-models,energy-dealing-shared`
+   then `pnpm nx run energy-dealing-frontend:buildng`. Nx follows `^build-package`.
+   Frontend `build` synthesizes CDK. Use the actual Angular version and each
+   app's `src/testing/README.md` for factories.
+3. **L3** — Prove [contract compatibility](../wilson-implement-issue/references/functional-services.md#project-rules),
+   events, persistence and UI behavior as affected. Backend `docker-test` starts
+   Testcontainers for all specs. Use real isolated PostgreSQL for SQL, views,
+   constraints, transactions and concurrency. The root Jest preset excludes
+   `*.integration.spec.ts`. Back browser checks with deterministic tests.
+4. **L4** — Check affected dependents, required CI and downstream results.
+
+## Verify the published head
+
+1. Read `glab mr view <iid> --output json`. Match `sha` to the pushed commit and
+   use `head_pipeline.id`. Verify pipeline SHA or the source parent for merged
+   results. Wait with `glab ci status --pipeline-id <id> --wait`.
+2. Even on success, use the MR's numeric project ID and page through
+   `glab api --paginate "projects/$project/pipelines/$id/jobs?include_retried=true"`
+   and `glab api --paginate "projects/$project/pipelines/$id/bridges"`.
+   Follow each `downstream_pipeline.project_id` and `id` recursively to completion.
+   Check `dte-run` against the required targets. Investigate and report **all**
+   failed jobs, including `allow_failure: true`. Distinguish superseded attempts
+   and optional manual jobs from blockers, missing results and active failures.
+3. Re-read the MR, `detailed_merge_status`, conflicts and
+   `glab api "projects/$project/merge_requests/$iid/approvals"` in the original
+   MR project. Repeat verification on head or pipeline changes. Report policy
+   and approval blockers. Pipeline success alone never establishes readiness.
