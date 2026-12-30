@@ -1,6 +1,9 @@
 # Private settings, provider state and credentials
 .t3/
 .codex/
+.copilot/
+.agents/
+providers.json
 .env
 .env.*
 .envrc

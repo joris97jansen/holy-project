@@ -9,6 +9,7 @@ base_branch = "master"
 
 [workflow]
 id = "borrowser-auto"
+concurrency = 2
 branch_prefix = "feat/"
 project_rules = "workflow/BORROWSER.md"
 skills = [
@@ -18,18 +19,26 @@ skills = [
   "borrowser-review-packet-v2",
 ]
 
-# Reference preferences only. Verify provider support before use.
+# T3 agent launch preferences for HL3. Both conversations start supervised.
 [roles.engineer]
-provider = "codex"
+runtimeMode = "approval-required"
+[roles.engineer.model]
+instanceId = "codex"
 model = "gpt-6.2-sol"
-effort = "high"
-service_tier = "default"
+options = [
+  { id = "reasoningEffort", value = "high" },
+  { id = "serviceTier", value = "default" },
+]
 
 [roles.reviewer]
-provider = "codex"
+runtimeMode = "approval-required"
+[roles.reviewer.model]
+instanceId = "codex"
 model = "gpt-6.2-sol"
-effort = "xhigh"
-service_tier = "default"
+options = [
+  { id = "reasoningEffort", value = "high" },
+  { id = "serviceTier", value = "default" },
+]
 
 [policy]
 # The approved issue plan can narrow this scope. Changes outside it need owner approval.
