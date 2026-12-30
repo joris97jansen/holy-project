@@ -5,9 +5,10 @@ description: Check Borrowser correctness, architecture and Rust quality during s
 
 # Inspect the implementation
 
-Trace the complete change from real inputs to observable behavior. Verify
-acceptance criteria, normative specifications, supported behavior and
-downstream effects. Check the owning subsystem before accepting a fix.
+Trace the complete change from real inputs to observable behavior. Check
+the original issue, milestone intent, acceptance criteria, normative
+specifications, supported behavior and downstream effects. Challenge scope
+creep and confirm the fix belongs in the owning subsystem.
 
 - CSS owns parsing, cascade and computed style. Layout consumes computed
   style and owns layout structures. Paint converts layout and visual data
@@ -15,7 +16,8 @@ downstream effects. Check the owning subsystem before accepting a fix.
   retained artifacts. Keep debug snapshots as internal regression contracts.
 - Inspect Rust ownership, types, fallibility, data flow and invariants.
   Check hostile inputs, determinism, resource bounds, cancellation, cleanup,
-  concurrency, hot paths and platform differences where relevant.
+  concurrency, hot paths and platform differences where relevant. Check
+  for unnecessary copying, repeated work and stale cached results.
 - Reject fixture-specific logic, hardcoded answers, silent degradation and
   shortcuts. Challenge duplicated behavior, unnecessary dependencies,
   premature generalization and abstractions without a current requirement.

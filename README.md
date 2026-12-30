@@ -1,15 +1,13 @@
 # Holy
 
-Holy keeps native T3 Code workflows, agent instructions and engineering skills
-in Git. Each project lives in `projects/<project>/`. Its `workflows/*.ts` files
-select models and load `agents/*.md` directly. Each skill lives in
-`skills/<project>-<skill>/SKILL.md`.
+Holy keeps reusable engineering skills and agent instructions in one checkout.
+Each project owns its `projects/<project>/skills/<project>-<skill>/SKILL.md`
+files and any `projects/<project>/agents/*.md` instructions.
 
 ## Install on macOS
 
-Use Git, Make, the system zsh and T3 Code with **Settings → Labs → Workflows**
-enabled. For Borrowser, register its checkout as a local T3 project and have
-`t3`, authenticated GitHub CLI (`gh`), Codex and the Borrowser toolchain on PATH.
+Use Git, Make and the system zsh. For Borrowser, have Codex, authenticated
+GitHub CLI (`gh`) and the Borrowser toolchain available in T3 Code.
 
 ```sh
 git clone https://github.com/joris97jansen/holy-project.git
@@ -18,84 +16,44 @@ make install
 make check
 ```
 
-Keep the checkout in place. Holy links each workflow into `~/.t3/workflows/`
-and each skill into `~/.agents/skills/`. Move conflicting files or foreign links
-aside yourself. `make check` verifies files, names and links locally. It does
-not start T3 or a provider.
+Keep the checkout in place. Holy links skill directories into
+`~/.agents/skills/`. Agent instructions stay in Holy. `make check` verifies
+local files, skill names and links. To update, run `git pull --ff-only`,
+`make install` and `make check` from Holy. Run `make uninstall` to remove
+this checkout's links. Limit any of these Make commands to one project
+with `PROJECT=borrowser`.
 
-Update from the Holy checkout with
+## Start a Borrowser issue
 
-```sh
-git pull --ff-only
-make install
-make check
+Open a new conversation in the Borrowser checkout in T3 Code. Choose
+**Codex** and **Full Access**. Send an issue number or GitHub issue URL.
+The agent reads the issue's milestone when available.
+
+```text
+$borrowser-implement-issue 1155
 ```
 
-Installation refreshes newer workflows with `touch -h`. After moving a
-workflow to a new path, fully quit and reopen T3 Code once. Version 0.1.18
-can cache the old path even when the link is correct.
+You can also supply the milestone explicitly.
 
-Omit `PROJECT` for all projects, or select one as needed.
+```text
+$borrowser-implement-issue
 
-```sh
-make install PROJECT=borrowser
-make check PROJECT=borrowser
-make uninstall PROJECT=borrowser
+Milestone: https://github.com/joris97jansen/borrowser/milestone/98
+Issue: https://github.com/joris97jansen/borrowser/issues/1155
 ```
 
-Uninstall removes only this checkout's links. To add a project, create its
-directory with just the resources it needs. Prefix workflow filenames and
-skill names with `<project>-`. Match each skill's `name:` in the Markdown
-frontmatter to its directory. Run install and check again.
+The agent works in a new Git worktree from `origin/master`, tests the change
+and delegates independent review to a separate native agent. The reviewer
+inspects the actual worktree using [reviewer.md](projects/borrowser/agents/reviewer.md).
+Publication requires independent approval. The main agent then commits,
+pushes, opens a non-draft PR against `master` and monitors CI. It fixes and
+resubmits changes for review as needed and reports the PR's readiness or
+any blocker. You merge manually.
 
-Use `make cuc-diff` to copy unstaged changes and untracked files to the
-macOS clipboard as a zero-context diff.
+## Add a project
 
-## Skill visibility
-
-Providers can discover globally linked skills across projects. In T3's
-[per-project settings](https://t3.codes/docs/tools#per-project), set
-`projectSettingsOverrides.<project-id>.disabledSkills` in
-`~/.t3/userdata/settings.json` by exact skill name. For example,
-`"borrowser-issue-intake-v2": true` hides that skill in the selected project.
-`false` restores a skill hidden at environment level. Codex supports this
-T3 setting. Other clients can still discover the links.
-
-## Start Borrowser Issue
-
-[borrowser-auto](projects/borrowser/workflows/borrowser-auto.ts) gives the
-engineer a fresh Git worktree from `origin/master`. An independent reviewer
-inspects the tested implementation. T3 reuses both threads for up to three
-corrections. Changes stay local and uncommitted. Use
-`$borrowser-milestone-planner-v2` separately for milestone proposals.
-
-Both roles use `gpt-6.2-sol` with High reasoning. T3 runs the engineer in Auto
-and the reviewer in Supervised. Verify tool permissions, read-only review,
-credential isolation and included usage before live work. Keep spendable
-credits at zero and automatic reload off.
-
-In **Settings → Projects → Borrowser → Actions → Add**, name the local
-action **Start Borrowser Issue**. Leave automatic triggers off. Set the command to
-
-```sh
-bash -c 'read -rp "Issue number? " n && [[ $n =~ ^[1-9][0-9]*$ ]] && t3 workflow start borrowser-auto --key "borrowser-$n" --input "{\"project\":\"$T3CODE_PROJECT_ROOT\",\"issue\":$n}"'
-```
-
-Open Borrowser, select **Start Borrowser Issue** from the command palette
-and enter the issue number in the terminal. Or run from the registered
-Borrowser root with the desired number.
-
-```sh
-n=123
-t3 workflow start borrowser-auto --key "borrowser-$n" --input "{\"project\":\"$PWD\",\"issue\":$n}"
-```
-
-Follow progress and inspect the result in **Workflows**. Reusing the key
-returns the existing run. To start fresh after a stopped run, use a new key
-each time. The new branch and worktree include a short T3 run ID, leaving
-the previous work intact.
-
-```sh
-n=123
-t3 workflow start borrowser-auto --key "borrowser-$n-fresh-1" --input "{\"project\":\"$PWD\",\"issue\":$n}"
-```
+Create its skill directories under `projects/<project>/skills/`. Use unique
+lowercase, hyphenated names prefixed with `<project>-`. Match each directory
+name in the `name` field of its skill's YAML frontmatter and include a
+`description`. Add agent instructions under `agents/` as needed. Run
+`make install` and `make check`.
