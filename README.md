@@ -21,7 +21,7 @@ Keep the checkout in place. Holy links skill directories into
 local files, skill names and links. To update, run `git pull --ff-only`,
 `make install` and `make check` from Holy. Run `make uninstall` to remove
 this checkout's links. Limit any of these Make commands to one project
-with `PROJECT=borrowser`.
+with `PROJECT=borrowser` or `PROJECT=wilson`.
 
 ## Start a Borrowser issue
 
@@ -49,6 +49,48 @@ Publication requires independent approval. The main agent then commits,
 pushes, opens a non-draft PR against `master` and monitors CI. It fixes and
 resubmits changes for review as needed and reports the PR's readiness or
 any blocker. You merge manually.
+
+## Start a Wilson issue
+
+Install and check Wilson from the Holy checkout.
+
+```sh
+make install PROJECT=wilson
+make check PROJECT=wilson
+```
+
+Open a new T3 Code conversation in the `functional-services` checkout. Use a
+work-approved AI provider with native subagents and permissions to run commands,
+edit the issue worktree and publish an MR. Have the existing `jira-onprem` MCP
+connection and Git hosting authentication available in that session. For GitLab,
+use authenticated `glab` or an existing approved integration that can create MRs
+and inspect pipelines.
+
+```text
+$wilson-implement-issue <JIRA-KEY>
+```
+
+For Claude Code, install the same skills into the Claude provider's skills
+folder. Use its configured folder if it differs from `~/.claude`.
+
+```sh
+make install PROJECT=wilson SKILL_DIR="$HOME/.claude/skills"
+make check PROJECT=wilson SKILL_DIR="$HOME/.claude/skills"
+```
+
+In T3 Code, run **Restart agent session** from the command palette. Select the
+skill from the `$` menu, or invoke it at the start of the message with
+`/wilson-implement-issue <JIRA-KEY>`.
+
+A Jira issue URL also works. Supply an explicit epic key or URL when needed, or
+paste the issue and relevant epic context during a Jira outage. Include the issue
+key for the MR reference.
+
+The agent works in an isolated Git worktree, tests the change, and obtains
+approval from a [separate reviewer](projects/wilson/agents/reviewer.md). It then
+opens a non-draft MR, follows CI, and fixes and resubmits changes for review as
+needed. The agent reports merge readiness and any outstanding required human
+reviews. You merge manually.
 
 ## Add a project
 
