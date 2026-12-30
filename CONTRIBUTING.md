@@ -19,11 +19,13 @@ git diff HEAD
 
 CI and the optional pre-commit hook run `make check`. It checks tracked content
 for whitespace errors and conflict markers, rejects tracked paths matching
-repository ignore rules and parses the role and profile TOML with Python's
-standard library. Run `pre-commit run --all-files` to exercise the hook if
-pre-commit is available.
+repository ignore rules and runs the offline profile and installation tests
+in [test_install.py](test_install.py). The tests use temporary homes and
+stand-in executables. Run `pre-commit run --all-files` to exercise the
+hook if pre-commit is available.
 
-Review new files separately because Git diff omits untracked files. Follow
+Review new files separately because Git diff omits untracked files. On macOS
+`make cuc-diff` copies unstaged and untracked changes to the clipboard. Follow
 changed links, match skill names to their folders and check that project rules,
 role instructions and model settings agree. Provide actual validation results
 and remaining limitations. See [Security](SECURITY.md) before sharing changes.

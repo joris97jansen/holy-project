@@ -1,12 +1,17 @@
-.PHONY: check cuc-diff check-private-files
+.DEFAULT_GOAL := check
+.PHONY: check cuc-diff check-private-files check-python install uninstall
+
+check-python:
+	@python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || \
+		{ echo 'Holy requires Python 3.11+ (python3)' >&2; exit 1; }
+
+install uninstall: check-python
+	@python3 install.py $@
 
 # Diff against the empty tree to check all tracked content in a clean CI checkout.
-check: check-private-files
+check: check-private-files check-python
 	git diff --check "$$(git hash-object -t tree /dev/null)" --
-	@for file in workflow/config.toml profiles/*.toml; do \
-		echo "Checking $$file"; \
-		python3 -c 'import sys, tomllib; tomllib.load(sys.stdin.buffer)' < "$$file" || exit 1; \
-	done
+	python3 test_install.py
 
 # Ignore unstaged deletions, but reject private files present on disk or staged for addition.
 check-private-files: SHELL := /bin/bash

@@ -1,10 +1,13 @@
 # Engineering methodology
 
 Each issue requires exactly two independent, persistent conversations. The
-engineer owns the changes. The reviewer works read-only and verifies the same
-source and changes independently. Keep both conversations through corrections
-and requests for evidence. The [role instructions](config.toml) apply alongside
-the project's rules.
+[engineer](skills/holy-engineer/SKILL.md) owns the changes. The independent
+[reviewer](skills/holy-reviewer/SKILL.md) works read-only and verifies the same
+source and changes. Keep both conversations through corrections and requests
+for evidence. Follow only the assigned role. From the Holy checkout, read
+`profiles/<project>.toml` for the assigned project and follow its
+`workflow.project_rules` and selected skills. Resolve paths from the checkout
+root. Stop if the project, role or required access boundaries are unclear.
 
 ## From issue to owner review
 
