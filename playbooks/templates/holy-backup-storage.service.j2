@@ -1,8 +1,0 @@
-[Unit]
-Description=Verify storage and credential sources for the engineering backup
-After={{ holy_mount_unit }}
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/holy-engineering-backup --check-credentials
-TimeoutStartSec=15s

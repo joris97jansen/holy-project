@@ -1,46 +1,41 @@
 # Holy
 
-Holy is a configuration, engineering and deployment layer around T3 Code for
-remote software engineering on Hetzner. Borrowser is the reference project.
-Ansible currently provisions and secures Ubuntu 24.04 x86-64 hosts, configures
-encrypted engineering storage, installs pinned Codex and development tooling,
-and sets up encrypted backups. This repository also holds the engineering
-methodology, role prompts, skills and project configuration.
+Holy keeps the engineering instructions and project settings for local
+development with T3 Code in Git. The first target is macOS on Apple Silicon.
+Borrowser, a Rust browser engine, is the reference project.
 
-[Holy v1](https://github.com/joris97jansen/holy-project/milestone/2) will add
-[native T3 installation and Mac/mobile access](https://github.com/joris97jansen/holy-project/issues/54),
-[a version-controlled T3 engineering workflow](https://github.com/joris97jansen/holy-project/issues/55)
-and [acceptance on a real Borrowser issue](https://github.com/joris97jansen/holy-project/issues/56).
-The current assets can be generated and inspected offline. T3 installation and
-autonomous execution are planned.
+## What is here
 
-## Preview configuration offline
+- The [engineering methodology](workflow/ENGINEERING.md) defines how the
+  [engineer and independent reviewer](workflow/config.toml) take an issue
+  from intake to owner review in two persistent conversations.
+- The [Borrowser rules](workflow/BORROWSER.md) and [four skills](workflow/skills/)
+  cover browser standards, planning, test selection, architecture and review.
+- The [Borrowser profile](profiles/borrowser.toml) records the source repository,
+  branch conventions, selected skills, role and model preferences, edit scope,
+  correction limits and examples of Borrowser checks.
 
-Use Git and Python 3.13. Install the public Python dependencies once, then
-preview the synthetic deployment without connecting to a provider or host.
+Run `make check` locally to check Git hygiene and TOML syntax. The workflow
+name and model settings are reference values. Holy does not yet install these
+assets, configure providers or run issues autonomously. Execution, conversation
+management, checkpoints, concurrency and recovery belong in native T3 Code.
+
+See [Contributing](CONTRIBUTING.md) for prerequisites and validation,
+[Security](SECURITY.md) for private data and access rules, and the
+[MIT License](LICENSE) for reuse.
+
+## Recover the previous source
+
+The archival tag `archive/holy-server-v1` identifies the last server version.
+The commit below also works in a full checkout without the tag. These commands
+show its README and export the source without switching branches. Choose an
+unused output filename outside the checkout.
 
 ```sh
-python3.13 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-config.txt
-python -B scripts/holy-config.py preview \
-  --project profiles/borrowser.toml \
-  --deployment inventory/hetzner.example.toml \
-  --credentials inventory/credentials.example.toml
+base=1ac95b6125c38d91302caa48298dcde0c3b4999a
+git show "${base}:README.md"
+git archive --format=tar --output=../holy-server-v1.tar "$base"
 ```
 
-Substitute `inventory/existing-linux.example.toml` to preview an existing Linux
-host. Use the [configuration guide](docs/configuration.md) to prepare private
-files and the [workflow guide](docs/workflow.md) to inspect the engineering package.
-
-## Install, operate and recover
-
-Follow the [installation guide](docs/installation.md) for a new infrastructure
-host. It covers the separate `make provision`, `make configure`, `make storage`,
-`make development` and `make backup` operations and their approvals.
-Use [host operations](docs/operations.md) for routine maintenance and reboot
-and [backup and recovery](docs/recovery.md) for restore, controller replacement
-and existing dispatcher deployments.
-
-See [Contributing](CONTRIBUTING.md) for offline checks and [Security](SECURITY.md)
-for access and disclosure practices. Holy uses the [MIT License](LICENSE).
+This recovers version-controlled files only. Private settings and runtime
+data are outside Git.

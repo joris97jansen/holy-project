@@ -1,25 +1,46 @@
 # Borrowser engineering rules
 
-Treat Borrowser as a production Rust browser engine. CSS owns parsing, cascade
-and computation of styles. Layout consumes computed styles and owns layout
-structures. Paint consumes layout and visual data. Browser/page orchestration
-owns invalidation and retained artifacts. Debug snapshots are internal
-regression contracts.
+Apply the [shared methodology](ENGINEERING.md) and
+[Borrowser profile](../profiles/borrowser.toml). Treat Borrowser as a
+production Rust browser engine. Fix defects in the owning subsystem. Reject
+demo-only behavior, fixture-specific branches, hardcoded test answers,
+temporary shortcuts and silent degradation.
 
-Check the applicable WHATWG, CSSWG, IETF or Unicode specification when
-normative behavior matters. Distinguish specification requirements, actual
-implementation and supported gaps. Update
-`docs/engine-feature-gap-tracker.md` when a capability gap or fallback changes.
+## Specifications and ownership
 
-Select L1 targeted regression, L2 subsystem or conformance, L3 runtime smoke
-and L4 full or hosted evidence by risk. For Rust changes require formatting,
-warnings-denied Clippy on affected targets and affected package tests,
-including integration and golden fixtures. Check downstream consumers and
-feature combinations where relevant. Use the profile's reference commands as
-applicable and the project's current CI contract for any hosted checks. Verify
-that expected tests actually ran. Manual browser tests and screenshots
-supplement deterministic regression evidence.
+When behavior is normative, cite the applicable section and version of the
+WHATWG, CSSWG, IETF, Unicode or other relevant specification. Distinguish the
+requirement, Borrowser's supported subset and observed behavior in other
+engines. Trace inputs, failures and downstream consumers across these boundaries.
 
-Use the bundled intake, test selector, architecture review and review packet
-skills. Use the current Borrowser contract and separate owner authorization for
-any credential-dependent operation.
+- CSS owns parsing, cascade and computed style.
+- Layout consumes computed style and owns layout structures.
+- Paint consumes layout and visual data and produces paint output.
+- Browser and page orchestration own runtime invalidation and retained artifacts.
+- Debug snapshots are internal regression contracts. Keep them out of public APIs.
+
+Preserve deterministic behavior and established contracts. Document new engine
+concepts. Account for hostile input, resource limits, cancellation and relevant
+platform differences. Avoid speculative abstractions and unnecessary dependencies.
+
+## Feature gaps
+
+Update `docs/engine-feature-gap-tracker.md` in Borrowser when a relevant gap or
+fallback is discovered or changes. Distinguish existing unrelated limits from
+new out-of-scope capabilities. Neither should block unrelated work. Investigate
+missing prerequisites and resolve them within scope or report the blocker.
+A tracker entry cannot satisfy an acceptance criterion or excuse an incorrect
+implementation.
+
+## Evidence
+
+Use the [intake skill](skills/borrowser-issue-intake-v2/SKILL.md) and
+[test selector](skills/borrowser-test-selector-v2/SKILL.md) before editing.
+Select checks by risk using current Borrowser contracts. The profile's CSS
+examples cover only one package. Back behavior changes with deterministic
+regressions. Manual inspection and screenshots are supplementary. Obtain
+separate owner authorization for any credential-dependent operation.
+
+Use the [architecture review](skills/borrowser-architecture-review-v2/SKILL.md)
+and [review packet](skills/borrowser-review-packet-v2/SKILL.md) skills to
+assess and present the final changes.
