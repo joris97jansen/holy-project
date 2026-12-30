@@ -2,20 +2,39 @@
 
 ## Report privately
 
-Use GitHub's private vulnerability reporting option when enabled. Otherwise ask the maintainer for a private channel without disclosing details. Provide the affected version, impact and a minimal redacted reproduction. Never post tokens, private keys, inventory, evidence, session IDs, server logs, screenshots of approvals or a real candidate patch.
+Use GitHub private vulnerability reporting when available. Otherwise request
+a private channel from the maintainer without disclosing details. Provide the
+affected revision, impact and a minimal redacted reproduction.
 
-## Trust boundaries
+## Protect local work
 
-- Treat administrator SSH and controller configuration as privileged. Verify host keys independently. Use distinct administrator and engineering identities. The engineering account must have no sudo grant.
-- Keep inventories, target settings, Vault data, recovery archives, host trust, account state and private operator records outside Git. Ignore rules and hooks cannot protect material already in history. Scan both the proposed tree and all refs before publishing.
-- Keep publication credentials outside the engineering workflow. Keep branch rules active and auto-merge disabled. The repository owner controls publication and merging.
-- Keep credentials out of issue text, source, prompts, process arguments, service logs and agent-accessible directories. Review third-party actions and dependency changes. Run local checks under managed permissions and verify the coverage of the completed tests.
-- Use only included subscription allowance with zero spendable credits. The owner must verify automatic reload is disabled. Never reinterpret an explicit denial as a transient outage.
+- Keep credentials, private endpoints, personal paths, proprietary instructions,
+  runtime state and conversation history outside Git. Keep secrets out of
+  prompts, logs, command arguments, screenshots and review material. Use
+  synthetic examples. Keep personal and professional data separate.
+- Limit access to the approved project and issue. Keep credentials and
+  publication rights outside agent access. Verify effective read-only review
+  and credential isolation across files and tools before enabling execution.
+  Instructions alone cannot enforce permissions. Stop the affected operation
+  if those boundaries cannot be verified.
+- Respect explicit denials and usage limits. Use only approved providers and
+  included allowance. Verify zero spendable credits and disabled automatic
+  reload. Never switch providers or incur charges automatically.
+- Review changes to permissions, dependencies and CI actions. Keep branch
+  protections active. The owner controls publication and merging.
 
-## Suspected exposure
+## Before publishing
 
-Restrict access and revoke exposed credentials at their issuer. Rotate affected credentials and audit provider activity. Preserve incident evidence privately. Removing a file in a later commit does not erase it from prior commits, forks or caches. Follow [GitHub's removal guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository) under separate authorization. Verify backup integrity before recovery.
+Review the complete proposed tree, including new files. Ignore rules and hooks
+cannot detect secrets in ordinary source files. Use Gitleaks v8 on a clean
+publication tree and all local refs. Investigate any findings privately.
 
-## Legacy deployments
+```sh
+gitleaks dir --redact=100 .
+gitleaks git --redact=100 --log-opts="--all --full-history" .
+```
 
-Use the [pinned recovery procedure](docs/recovery.md#legacy-deployments) for an existing dispatcher installation. Keep its credentials, evidence and runtime records private during inspection and recovery.
+If exposure is suspected, restrict access, revoke and rotate affected
+credentials at the issuer and audit activity. Preserve evidence privately.
+Deleting a file leaves earlier copies in history, forks and caches. Coordinate
+any history changes with the owner.

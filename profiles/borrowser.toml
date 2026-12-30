@@ -1,4 +1,3 @@
-schema_version = 1
 id = "borrowser"
 
 [repository]
@@ -12,8 +11,14 @@ base_branch = "master"
 id = "borrowser-auto"
 branch_prefix = "feat/"
 project_rules = "workflow/BORROWSER.md"
-skills = ["borrowser-issue-intake-v2", "borrowser-test-selector-v2", "borrowser-architecture-review-v2", "borrowser-review-packet-v2"]
+skills = [
+  "borrowser-issue-intake-v2",
+  "borrowser-test-selector-v2",
+  "borrowser-architecture-review-v2",
+  "borrowser-review-packet-v2",
+]
 
+# Reference preferences only. Verify provider support before use.
 [roles.engineer]
 provider = "codex"
 model = "gpt-6.2-sol"
@@ -27,30 +32,14 @@ effort = "xhigh"
 service_tier = "default"
 
 [policy]
+# The approved issue plan can narrow this scope. Changes outside it need owner approval.
 allowed_paths = ["crates/", "docs/", "tools/", "Cargo.toml", "Cargo.lock", "Makefile"]
 correction_limits = { intake = 5, plan = 5, implementation = 10, architecture = 5 }
 
 [validation]
+# Examples for CSS changes in Borrowser with dependencies cached locally.
 reference_commands = [
   ["cargo", "fmt", "--all", "--", "--check"],
   ["cargo", "clippy", "-p", "css", "--all-targets", "--locked", "--offline", "--", "-D", "warnings"],
   ["cargo", "test", "-p", "css", "--locked", "--offline"],
-]
-
-[development]
-rustup = true
-ubuntu_packages = [
-  "build-essential", "libegl1-mesa-dev", "libgl1-mesa-dev", "libssl-dev",
-  "libwayland-dev", "libx11-dev", "libxcursor-dev", "libxi-dev",
-  "libxkbcommon-dev", "libxrandr-dev", "pkg-config",
-]
-cargo_build_jobs = 1
-clippy_jobs = 1
-rust_test_threads = 1
-
-[backup]
-public_fixtures = [
-  "crates/net/testdata/localhost-cert.pem",
-  "crates/net/testdata/localhost-key.pem",
-  "crates/net/testdata/test-root-ca.pem",
 ]

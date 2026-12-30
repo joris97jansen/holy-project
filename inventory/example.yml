@@ -1,7 +1,0 @@
----
-# Public inventory for offline syntax checks. Make generates the live inventory.
-all:
-  children:
-    holy_server:
-      hosts:
-        holy-server:

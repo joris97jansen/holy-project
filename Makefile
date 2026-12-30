@@ -1,42 +1,27 @@
-.PHONY: check lint test config-test backup-test deps provision configure storage development backup cuc-diff
+.PHONY: check cuc-diff check-private-files
 
-ANSIBLE_PLAYBOOK ?= ansible-playbook
-PYTHON ?= python3
-HOST_PLAYBOOKS := playbooks/provision.yml playbooks/configure.yml playbooks/storage.yml playbooks/development.yml playbooks/backup.yml
-
-check:
-	git diff HEAD --check
-	bash -n scripts/ansible-vault-encryption-check.sh
-	ansible-inventory -i inventory/example.yml --graph
-	@set -e; for playbook in $(HOST_PLAYBOOKS); do \
-		$(ANSIBLE_PLAYBOOK) -i inventory/example.yml --syntax-check "$$playbook"; \
+# Diff against the empty tree to check all tracked content in a clean CI checkout.
+check: check-private-files
+	git diff --check "$$(git hash-object -t tree /dev/null)" --
+	@for file in workflow/config.toml profiles/*.toml; do \
+		echo "Checking $$file"; \
+		python3 -c 'import sys, tomllib; tomllib.load(sys.stdin.buffer)' < "$$file" || exit 1; \
 	done
 
-lint:
-	yamllint --strict -d '{extends: default, rules: {line-length: disable}}' requirements.yml inventory/example.yml playbooks/*.yml tasks/*.yml .github/workflows/*.yml
-	ansible-lint --offline $(HOST_PLAYBOOKS)
-
-config-test:
-	$(PYTHON) -IB scripts/test-holy-config.py -v
-	$(PYTHON) -IB scripts/test-holy-package.py -v
-
-test: config-test backup-test
-
-backup-test:
-	$(PYTHON) -IB scripts/test-backup-capture.py -v
-
-deps:
-	python -m pip install -r requirements.txt -r requirements-config.txt
-	ansible-galaxy collection install -r requirements.yml
-
-# These targets connect to real infrastructure. Supply the private deployment and credential references.
-export PROJECT DEPLOYMENT CREDENTIALS INVENTORY ARGS CREATE REPAIR_PROTECTION CONSOLE_VERIFIED
-provision configure storage development backup:
-	$(PYTHON) -IB scripts/holy-config.py apply-from-make $@
+# Ignore unstaged deletions, but reject private files present on disk or staged for addition.
+check-private-files: SHELL := /bin/bash
+check-private-files:
+	@set -e -o pipefail; \
+	git ls-files --cached --ignored --exclude-per-directory=.gitignore -z | \
+	while IFS= read -r -d '' file; do \
+		if [[ -e "$$file" || -L "$$file" ]] || ! git diff --cached --quiet -- "$$file"; then \
+			printf 'Tracked file matching .gitignore: %s\n' "$$file" >&2; exit 1; \
+		fi; \
+	done
 
 # Copy unstaged tracked changes and untracked files as zero-context diffs.
 cuc-diff: SHELL := /bin/bash
-cuc-diff:
+cuc-diff: check-private-files
 	@set -e -o pipefail; \
 	command -v pbcopy >/dev/null 2>&1 || { echo 'pbcopy not found' >&2; exit 1; }; \
 	tmp=$$(mktemp); \

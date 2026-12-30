@@ -22,9 +22,8 @@ show causality. Confirm the expected tests and feature variants ran on the
 reviewed source. Record actual outcomes, counts and skipped or unavailable
 checks. Existing semantic checks and regressions remain required.
 
-Use Borrowser's current conformance documentation for reference-engine
-comparisons. If disposable AWS Chromium is needed, identify the exact fixture,
-source, purpose, cost bounds and required cleanup using
-`docs/conformance/ag4-disposable-aws-chromium-runner.md` in Borrowser.
-Live operations require separate authorization. Report capture, comparison and
-verified cleanup individually.
+For reference-engine comparisons follow Borrowser's current conformance
+instructions. Identify the fixture, source and purpose. Record capture and
+comparison results separately. Obtain explicit owner authorization for live,
+credential-dependent or chargeable operations, agree cost limits and verify
+cleanup.

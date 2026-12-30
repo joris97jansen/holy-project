@@ -1,15 +1,20 @@
-# Local credentials and authentication state
+# Private settings, provider state and credentials
+.t3/
+.codex/
 .env
 .env.*
-!.env.example
 .envrc
+*.local.toml
 .netrc
+.git-credentials
 auth.json
+.credentials.json
 credentials.json
+credentials.toml
+secrets/
 .aws/
-.codex/
-.hcloud/
 .ssh/
+.hcloud/
 .vault[-_]pass*
 vault[-_]pass*
 
@@ -25,25 +30,14 @@ id_rsa
 *.p12
 *.pfx
 
-# Local development files
+# Private configuration and recovery material left in existing checkouts
 .ansible/
-.venv/
-__pycache__/
 *.retry
-.DS_Store
-
-# Keep only the named public examples in Git.
-inventory/*
-!inventory/example.yml
-!inventory/hetzner.example.toml
-!inventory/existing-linux.example.toml
-!inventory/credentials.example.toml
-
-# Private deployment files and recovery material
-/vars/
-/group_vars/
+inventory/
+vars/
+group_vars/
+host_vars/
 target.json
-credentials.toml
 deployment.toml
 known_hosts
 ssh_config
@@ -53,3 +47,8 @@ ssh_config
 *.tar.gz
 *.age
 *.vault
+
+# Local development files
+.venv/
+__pycache__/
+.DS_Store
