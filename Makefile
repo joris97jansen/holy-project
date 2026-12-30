@@ -26,7 +26,7 @@ install check uninstall: SHELL := /bin/zsh
 install check uninstall:
 	@set -e; \
 	fail() { print -ru2 -- "error: $$*"; exit 1; }; \
-	root=$$(pwd -P); dest=$$HOME/.agents/skills; \
+	root=$$(pwd -P); dest=$${SKILL_DIR:-$$HOME/.agents/skills}; \
 	dirs=("$$root"/projects/*(N/)); \
 	if [[ -n $$PROJECT ]]; then \
 		[[ $$PROJECT != */* && $$PROJECT != .* && -d $$root/projects/$$PROJECT ]] || fail "Unknown project: $$PROJECT"; \
@@ -44,8 +44,8 @@ install check uninstall:
 			owned[$$name]=$$target; \
 		done; \
 		[[ $@ != uninstall ]] || continue; \
-		if [[ $$project == borrowser ]]; then \
-			[[ -d $$dir/skills/borrowser-implement-issue ]] || fail "Missing borrowser-implement-issue"; \
+		if [[ $$project == borrowser || $$project == wilson ]]; then \
+			[[ -d $$dir/skills/$$project-implement-issue ]] || fail "Missing $$project-implement-issue"; \
 			[[ -f $$dir/agents/reviewer.md && -r $$dir/agents/reviewer.md ]] || fail "Missing reviewer in $$dir/agents"; \
 		fi; \
 		for src in "$$dir"/skills/*(N/); do \
